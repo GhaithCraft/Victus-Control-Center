@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the release from this source tree, reproducibly (see README, "Build").
+# Builds the release from this source tree, reproducibly (see DEVELOPMENT.md, "Build").
 # payload/ gets the program and its uninstaller; dist/ gets the setup that carries them,
 # the program on its own, and SHA256SUMS.txt.
 # Needs: cargo-zigbuild, python3 with ziglang, the x86_64-pc-windows-gnu standard library.

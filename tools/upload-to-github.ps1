@@ -1,10 +1,14 @@
 # Upload to GitHub: puts this project on GitHub the first time, and sends your changes after.
 # Start it with "Upload to GitHub.cmd" in the project folder (double-click).
 #
+# The folder is what GitHub gets: after the upload, the repository holds exactly the files
+# in it (except those .gitignore leaves out). This works from any copy of the project: a
+# newly unpacked folder takes over the repository's history and becomes its next version.
+#
 # Needs Git for Windows; if it is missing, the script offers to install it with winget.
-# With GitHub CLI (gh) installed, the script creates the repository for you. Without it,
-# you create an empty repository on github.com and paste its address here. On the first
-# upload, Git or gh asks you to sign in to GitHub in the browser.
+# The repository's address is kept in tools\github-remote.txt. Without one, the script
+# creates the repository with GitHub CLI (gh) if it is installed, or you create an empty one
+# on github.com and paste its address. On the first upload, sign in to GitHub in the browser.
 #
 # Written for Windows PowerShell 5.1 (part of Windows) and PowerShell 7.
 
@@ -170,7 +174,65 @@ if ([string]::IsNullOrWhiteSpace($name) -or [string]::IsNullOrWhiteSpace($email)
     & git config --global user.email $email
 }
 
-# 5. Commit what changed
+# 5. Where it goes: the address kept in tools\github-remote.txt, a new repository, or yours
+$RemoteFile = Join-Path $Root 'tools\github-remote.txt'
+$remote = [string](& git remote get-url origin 2> $null)
+if ($LASTEXITCODE -ne 0 -or -not $remote) {
+    $known = ''
+    if (Test-Path -LiteralPath $RemoteFile) {
+        $known = [string](Get-Content -LiteralPath $RemoteFile | Where-Object { $_.Trim() } | Select-Object -First 1)
+        $known = $known.Trim()
+    }
+    if ($known -and (Confirm-Choice "Upload to $known ?" $true)) {
+        if (-not (Invoke-Git remote add origin $known)) { Stop-Upload 'The address could not be added (git remote add).' }
+    } elseif (Get-Command gh -ErrorAction SilentlyContinue) {
+        New-RepoWithGh
+    } else {
+        Connect-EmptyRepo
+    }
+    $remote = [string](& git remote get-url origin)
+}
+# Kept with the project, so a new copy of it knows where to go.
+$saved = ''
+if (Test-Path -LiteralPath $RemoteFile) { $saved = [string](Get-Content -LiteralPath $RemoteFile -Raw) }
+if ($saved.Trim() -ne $remote.Trim()) {
+    [System.IO.File]::WriteAllText($RemoteFile, $remote.Trim() + "`n")
+}
+
+# 6. What GitHub already has. A new copy of the folder takes over the history; the folder's
+# files become the next version (files missing here are removed there too).
+$branch = ([string](& git symbolic-ref --short HEAD)).Trim()
+if (-not $branch) { $branch = 'main' }
+Say 'Checking what GitHub already has...'
+& git fetch --quiet origin
+if ($LASTEXITCODE -eq 0) {
+    & git rev-parse --verify --quiet "refs/remotes/origin/$branch" > $null 2> $null
+    if ($LASTEXITCODE -eq 0) {
+        & git rev-parse --verify --quiet HEAD > $null 2> $null
+        $HasLocal = ($LASTEXITCODE -eq 0)
+        $Contains = $false
+        if ($HasLocal) {
+            & git merge-base --is-ancestor "origin/$branch" HEAD > $null 2> $null
+            $Contains = ($LASTEXITCODE -eq 0)
+        }
+        if (-not $Contains) {
+            if ($HasLocal) {
+                Say 'GitHub has changes that are not in this folder (made on the website, say).' 'Yellow'
+                if (-not (Confirm-Choice 'Upload this folder anyway? Its files replace them.' $true)) {
+                    Stop-Upload 'Nothing was uploaded.'
+                }
+            } else {
+                Say 'The repository is already on GitHub: this folder becomes its next version.'
+            }
+            & git reset --quiet --soft "origin/$branch"
+            if ($LASTEXITCODE -ne 0) { Stop-Upload 'The history from GitHub could not be taken over (git reset).' }
+        }
+    }
+} else {
+    Say 'GitHub could not be reached to check; trying the upload anyway.' 'Yellow'
+}
+
+# 7. Save what changed, as one version
 if (-not (Invoke-Git add --all)) { Stop-Upload 'git add failed.' }
 & git rev-parse --verify --quiet HEAD > $null 2> $null
 $HasCommits = ($LASTEXITCODE -eq 0)
@@ -187,25 +249,17 @@ if ($changes) {
     Say 'No changes since the last upload.'
 }
 
-# 6. Where it goes
-$remote = [string](& git remote get-url origin 2> $null)
-if ($LASTEXITCODE -ne 0 -or -not $remote) {
-    if (Get-Command gh -ErrorAction SilentlyContinue) { New-RepoWithGh } else { Connect-EmptyRepo }
-    $remote = [string](& git remote get-url origin)
-}
-
-# 7. Upload
-$branch = ([string](& git rev-parse --abbrev-ref HEAD)).Trim()
+# 8. Upload
 Say ''
 Say "Uploading to $remote ..." 'Cyan'
 Say '(The first time, sign in to GitHub in the window that opens.)'
 if (-not (Invoke-Git push -u origin $branch)) {
     Say ''
     Say 'The upload did not go through.' 'Red'
-    Say 'If GitHub says the repository is not empty, it was created with a README or license.'
-    Say 'Create a new, empty repository, then run this in the folder:'
-    Say '  git remote set-url origin <the new address>'
-    Say 'and run Upload to GitHub again.'
+    Say 'Check the internet connection and the GitHub sign-in, then run Upload to GitHub again.'
+    Say 'For a new repository that GitHub created with a README or license: create a new, empty'
+    Say 'repository, put its address in tools\github-remote.txt, and run this again in a new copy'
+    Say 'of the folder.'
     exit 1
 }
 

@@ -17,7 +17,7 @@ name = "victus-control-center"
 path = "src/main.rs"
 
 # The installer and uninstaller: `--features setup`, after tools/release.sh has built the
-# payload they carry (see README).
+# payload they carry (see DEVELOPMENT.md).
 [[bin]]
 name = "victus-setup"
 path = "src/bin/setup.rs"

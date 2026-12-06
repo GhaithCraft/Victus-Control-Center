@@ -30,7 +30,7 @@ and setting, in the dark design. Go stays in use until 12.0.0 is complete and ve
 | builtin_sensors.go | src/policy/builtin_sensors.rs | done (7) |
 | hwinfo_check.go | src/policy/hwinfo_check.rs | done (9, incl. deferred report tests) |
 | adaptive_policy.go | src/policy/adaptive.rs || done: sensors.rs (12) + adaptive.rs (19, simulations on gorand.rs = Go math/rand bit-exact) |
-| *_windows.go, device.go, ui.go | src/win/{app,auto,device,power,hwinfo,builtin,window,entry}.rs | done (Wine end to end, see README) |
+| *_windows.go, device.go, ui.go | src/win/{app,auto,device,power,hwinfo,builtin,window,entry}.rs | done (Wine end to end, see DEVELOPMENT.md) |
 | common.go, setup.go, uninstall.go | src/win/{install,wizard}.rs, src/bin/ | done (Wine end to end) |
 
 ## Notes for continuing
@@ -44,6 +44,9 @@ and setting, in the dark design. Go stays in use until 12.0.0 is complete and ve
 - 2026-12-06: GitHub upload: `Upload to GitHub.cmd` runs tools/upload-to-github.ps1 (first
   upload with gh or an empty repository, then updates), with .gitignore and .gitattributes
   (LF everywhere, CRLF for .cmd and .ps1). No program change: the files build the same 12.0.7.
+  Then: the README rewritten for users with screenshots of the program (history moved to
+  CHANGELOG.md, build and tests to DEVELOPMENT.md), and the script updates the repository
+  from any copy of the folder (address in tools/github-remote.txt, fetch + soft reset).
 - 2026-12-05: 12.0.7: Windows lights the screen for a swallowed key (before any hook) and for
   devices and the charger: with the shortcut-only setting, a black topmost layer on its own
   thread (watchdog as the hooks) covers every screen while the guard has it off, and the
@@ -75,7 +78,7 @@ and setting, in the dark design. Go stays in use until 12.0.0 is complete and ve
 - 2026-12-04: 12.0.1: a mouse plugged in again while the display guard is armed no longer
   ends the guard (arrival notifications in the worker; raw input tells input sources apart).
 - 2026-12-04: 12.0.0 complete: Windows layer, Control Center UI (7 pages), installer; tests,
-  clippy and Wine end-to-end runs listed in README.md.
+  clippy and Wine end-to-end runs listed in DEVELOPMENT.md.
 - 2026-12-04: logic layer complete: 98 Rust tests, all 88 Go tests matched by name and passing
   (`cargo test --lib policy`). Next: Windows layers (settings file, power settings, device
   guard worker, sleep/display orchestration, HWiNFO read/launch, sensors, Auto CPU loop), then

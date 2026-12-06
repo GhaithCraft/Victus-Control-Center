@@ -329,11 +329,11 @@ fn demo_view(page: Page, csv: Option<&str>) -> ui::View {
     }
     let form = ProfileForm::show(&global);
     ui::View {
-        version: "12.0.0".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
         guard_word: if page == Page::Guard { "Armed".into() } else { "Ready".into() },
         guard_tone: if page == Page::Guard { Tone::Busy } else { Tone::Good },
         guard_state: if page == Page::Guard {
-            "Guard armed. F9/F12 or keyboard wakes. Move mouse to test.".into()
+            "Guard armed. Only Ctrl+Alt+F9 or Ctrl+Alt+F12 wakes the screen; keys and the touchpad do nothing while it is off.".into()
         } else {
             "Ready: 1 external USB mouse interface(s) detected automatically. No selection needed.".into()
         },

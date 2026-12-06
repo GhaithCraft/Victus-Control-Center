@@ -133,7 +133,7 @@ pub fn on_ac() -> bool {
 }
 
 /// Logical processors with their efficiency class (SYSTEM_CPU_SET_INFORMATION).
-pub fn read_cpu_sets() -> Result<Vec<CpuSetEntry>, String> {
+pub fn read_cpu_sets() -> Result<Vec<CpuSetEntry>, String> { #[cfg(feature = "fakedev")] if let Some(v) = fake_cpu_sets() { return Ok(v); }
     unsafe {
         let mut n = 0u32;
         GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut n, std::ptr::null_mut(), 0);
@@ -147,4 +147,22 @@ pub fn read_cpu_sets() -> Result<Vec<CpuSetEntry>, String> {
         let bytes = std::slice::from_raw_parts(b.as_ptr().cast::<u8>(), (n as usize).min(b.len() * 8));
         Ok(parse_cpu_sets(bytes))
     }
+}
+
+/// Test build only: with C:\fakedev\cpu.txt, the Victus 16's i7-13700H (6 performance cores
+/// with two threads each, 8 efficient cores), for screenshots under Wine, which reports a
+/// single efficiency class. (Kept at the end of the file, and its call on the line above, so
+/// the release build is unchanged to the byte.)
+#[cfg(feature = "fakedev")]
+fn fake_cpu_sets() -> Option<Vec<CpuSetEntry>> {
+    std::fs::metadata(r"C:\fakedev\cpu.txt").ok()?;
+    let mut v = Vec::new();
+    for core in 0..6u8 {
+        v.push(CpuSetEntry { group: 0, core, class: 1 });
+        v.push(CpuSetEntry { group: 0, core, class: 1 });
+    }
+    for core in 6..14u8 {
+        v.push(CpuSetEntry { group: 0, core, class: 0 });
+    }
+    Some(v)
 }
