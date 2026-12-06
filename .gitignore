@@ -1,0 +1,19 @@
+# Build output (tools/release.sh makes these)
+/target/
+/dist/
+/payload/
+/assets/VictusDashboard.ico
+/assets/VictusPointerGuard.ico
+
+# Programs, packages and logs copied into the folder
+*.exe
+*.zip
+*.log
+
+# Editors and the system
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store

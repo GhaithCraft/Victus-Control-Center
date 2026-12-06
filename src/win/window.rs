@@ -1,0 +1,1282 @@
+//! The Control Center window (the window part of ui.go): drawing the scene from crate::ui with
+//! GDI+, mouse and keyboard, the notification-area icon and its balloons, hotkeys, power,
+//! display, session and device notifications, and the startup and shutdown sequence.
+//!
+//! Every message that touches the program state goes through `dispatch`: handled at once when
+//! the state is free, or queued when the state is in use further up the stack (Windows can
+//! deliver a message while a call such as Shell_NotifyIconW waits). Dialogs (effects) run with
+//! the state free, so power and display notifications are handled even while one is open.
+
+use crate::draw::palette;
+use crate::forms::{self, Field};
+use crate::logf;
+use crate::policy::hwinfo_launch::HwinfoEvent;
+use crate::ui::{self, Act, Btn, Drop, Frame, List, LiveView, Page, Scroller, Tog, Tone, View};
+use crate::win::app::*;
+use crate::win::gdip::Gdip;
+use crate::win::sys::wide;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Power::{RegisterSuspendResumeNotification, UnregisterPowerSettingNotification, UnregisterSuspendResumeNotification, POWERBROADCAST_SETTING};
+use windows_sys::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
+use windows_sys::Win32::UI::Controls::Dialogs::{CommDlgExtendedError, GetOpenFileNameW, OPENFILENAMEW};
+use windows_sys::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETCUEBANNER, WM_MOUSELEAVE};
+use windows_sys::Win32::UI::HiDpi::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Input::{GetRawInputData, GetRawInputDeviceInfoW, HRAWINPUT, RAWINPUTHEADER, RIDI_DEVICENAME, RID_HEADER, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
+use crate::policy::display_guard::{explains_wake, input_source, Ident, InputSource};
+use windows_sys::Win32::UI::Shell::{ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub const CLASS: &str = "VictusPointerGuardV11Window";
+pub const WINDOW_TITLE: &str = "Victus Pointer Guard | Control Center";
+const TRAY_MESSAGE: u32 = 0x8001;
+const EDIT_ID: usize = 300;
+const MENU_OPEN: usize = 1;
+const MENU_OFF: usize = 2;
+const MENU_WAKE: usize = 3;
+const MENU_EXIT: usize = 4;
+
+/// What the window tells the program.
+#[derive(Debug)]
+pub enum Event {
+    Act(Act),
+    Hover(Option<Act>),
+    Down(Option<Act>),
+    Up(Option<Act>),
+    Wheel(Scroller, i32),
+    Escape,
+    Timer(usize),
+    /// A hotkey id, and for the key lock's shortcut its HELD_* flags (None: RegisterHotKey).
+    Hotkey(i32, Option<usize>),
+    Display(u32),
+    Power(u32),
+    Session(u32),
+    /// WM_DEVICECHANGE; while a guard is armed, the device: (arrival, interface path).
+    DeviceChange(Option<(bool, String)>),
+    /// WM_INPUT_DEVICE_CHANGE: (arrival, raw input handle).
+    RawDevice(bool, isize),
+    QueryEnd,
+    Close,
+    TaskbarCreated,
+    TrayOpen,
+    TrayCommand(usize),
+    Shown,
+    Answer(Then, bool),
+    GamePicked(Result<Option<String>, String>),
+    HwinfoPicked(Result<Option<String>, String>),
+}
+
+struct Gfx {
+    gdip: Gdip,
+    frame: Option<Frame>,
+    /// (scale, x offset, y offset) of the last drawing, for mapping the mouse.
+    transform: (f32, f32, f32),
+    painted: Option<(View, ui::Ui)>,
+    edit_font: HFONT,
+    edit_font_px: i32,
+    edit_rect: Option<RECT>,
+    tracking: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static PENDING: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
+    static GFX: RefCell<Option<Gfx>> = const { RefCell::new(None) };
+    static HWND_MAIN: Cell<HWND> = const { Cell::new(null_mut()) };
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    static TRAY_ICON: Cell<HICON> = const { Cell::new(null_mut()) };
+    static EDIT_BRUSH: Cell<HBRUSH> = const { Cell::new(null_mut()) };
+}
+
+fn colorref(c: crate::draw::Color) -> u32 {
+    c.0 as u32 | (c.1 as u32) << 8 | (c.2 as u32) << 16
+}
+
+pub(crate) fn visible(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+}
+
+// ------------------------------------------------------------------ dispatch
+
+/// Handles an event now, or queues it when the program state is in use further up the stack.
+pub fn dispatch(ev: Event) {
+    let queued = APP.with(|a| match a.try_borrow_mut() {
+        Ok(mut g) => {
+            if let Some(app) = g.as_mut() {
+                handle(app, ev);
+            }
+            None
+        }
+        Err(_) => Some(ev),
+    });
+    if let Some(ev) = queued {
+        PENDING.with(|q| q.borrow_mut().push_back(ev));
+        return;
+    }
+    drain();
+}
+
+/// Handles events queued meanwhile, then runs the dialogs they asked for, with the state free.
+fn drain() {
+    loop {
+        while let Some(ev) = PENDING.with(|q| q.borrow_mut().pop_front()) {
+            let back = APP.with(|a| match a.try_borrow_mut() {
+                Ok(mut g) => {
+                    if let Some(app) = g.as_mut() {
+                        handle(app, ev);
+                    }
+                    None
+                }
+                Err(_) => Some(ev),
+            });
+            if let Some(ev) = back {
+                PENDING.with(|q| q.borrow_mut().push_front(ev));
+                return;
+            }
+        }
+        let effects = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|app| std::mem::take(&mut app.effects)))).unwrap_or_default();
+        if effects.is_empty() {
+            break;
+        }
+        for e in effects {
+            run_effect(e);
+        }
+    }
+    repaint_if_changed();
+}
+
+fn handle(app: &mut App, ev: Event) {
+    match ev {
+        Event::Act(a) => act(app, a),
+        Event::Hover(a) => app.ui.hover = a,
+        Event::Down(a) => app.ui.pressed = a,
+        Event::Up(a) => {
+            let pressed = app.ui.pressed.take();
+            if let Some(a) = a.filter(|a| Some(*a) == pressed) {
+                act(app, a);
+            }
+        }
+        Event::Wheel(s, notches) => {
+            let delta = -notches * 3;
+            let max = s.rows.saturating_sub(s.visible) as i64;
+            let slot = match s.list {
+                Some(l) => &mut app.ui.scroll[l as usize],
+                None => &mut app.ui.drop_scroll,
+            };
+            *slot = ((*slot as i64).min(max) + delta as i64).clamp(0, max) as usize;
+        }
+        Event::Escape => app.ui.open = None,
+        Event::Timer(id) => match id {
+            TIMER_AUTO_CPU => app.auto_cpu_tick(),
+            TIMER_POLL => app.poll(),
+            crate::win::app::TIMER_WAKE => app.wake_tick(),
+            TIMER_HWINFO_TEST => app.hwinfo_test_tick(),
+            TIMER_REFRESH => app.refresh_tick(),
+            _ => {}
+        },
+        Event::Hotkey(id, lock) => app.shortcut(id, lock),
+        Event::Display(v) => app.on_display(v),
+        Event::Power(wp) => app.on_power(wp),
+        Event::Session(wp) => app.on_session(wp),
+        Event::DeviceChange(notice) => app.on_device_change(notice),
+        Event::RawDevice(arrival, h) => app.raw_device_change(arrival, h),
+        Event::QueryEnd => {
+            if let Err(e) = app.finish_auto_session() {
+                logf!("Shutdown CPU recovery pending: {e}");
+            }
+            if app.active {
+                app.stop("Windows shutdown", false);
+            }
+        }
+        Event::Close => {
+            if app.active && !app.protected_sleep {
+                app.stop("window closed", true);
+            }
+            hide_window(app);
+        }
+        Event::TaskbarCreated => {
+            app.tray_added = tray(app.hwnd, NIM_ADD);
+            if !app.tray_added {
+                unsafe { ShowWindow(app.hwnd, SW_MINIMIZE) };
+            }
+        }
+        Event::TrayOpen => reveal(app),
+        Event::Shown => {
+            app.set_timer(TIMER_REFRESH, 150);
+        }
+        Event::TrayCommand(c) => match c {
+            MENU_OPEN => reveal(app),
+            MENU_OFF => app.begin(false),
+            MENU_WAKE => app.manual_restore(),
+            MENU_EXIT => exit(app),
+            _ => {}
+        },
+        Event::Answer(then, yes) => app.answered(then, yes),
+        Event::GamePicked(r) => app.game_picked(r),
+        Event::HwinfoPicked(r) => app.hwinfo_picked(r),
+    }
+}
+
+fn exit(app: &mut App) {
+    if let Err(e) = app.finish_auto_session() {
+        app.alert(format!("Cannot restore CPU profile: {e}"));
+        return;
+    }
+    app.hwinfo_act(HwinfoEvent::AppExit);
+    let active = app.active;
+    app.stop("exit", active);
+    app.effects.push(Effect::Destroy);
+}
+
+fn act(app: &mut App, a: Act) {
+    match a {
+        Act::Nav(p) => {
+            app.ui.page = Some(p);
+            app.ui.open = None;
+            match p {
+                Page::Events => app.load_events(),
+                Page::Cpu if !app.active => app.refresh_thermal(),
+                _ => {}
+            }
+        }
+        Act::Btn(b) => match b {
+            Btn::Exit => exit(app),
+            Btn::RefreshDevices => app.refresh(),
+            Btn::Test => app.begin(true),
+            Btn::DisplayOff => app.begin(false),
+            Btn::Wake => app.manual_restore(),
+            Btn::BrowseGame => app.effects.push(Effect::PickGame),
+            Btn::RemoveGame => app.remove_game(),
+            Btn::ResetGames => app.reset_games(),
+            Btn::AddGame => app.add_game_name(),
+            Btn::EditGame | Btn::SaveGlobal | Btn::LoadGlobal | Btn::LoadGame | Btn::SaveGame | Btn::ClearGame => app.auto_profile_command(b),
+            Btn::Preset(k) => app.thermal_command(Some(k as usize)),
+            Btn::ThermalRefresh => app.thermal_command(None),
+            Btn::ChooseHwinfo => app.effects.push(Effect::PickHwinfo),
+            Btn::TestHwinfo => app.hwinfo_test_command(),
+            Btn::CheckSensors => app.hwinfo_check_command(),
+            Btn::ReloadEvents => app.load_events(),
+            Btn::OpenFolder => {
+                let root = root();
+                let fallback = format!("The program's data folder is:\n{}", root.display());
+                app.effects.push(Effect::Open(root, fallback));
+            }
+        },
+        Act::Toggle(t) => match t {
+            Tog::KeepAwake => {
+                app.saved.keep_awake = !app.saved.keep_awake;
+                app.sleep_options_changed();
+            }
+            Tog::WakeShortcut => {
+                // Applies from the next guard.
+                app.saved.wake_shortcut_only = !app.saved.wake_shortcut_only;
+                let _ = app.save_settings();
+            }
+            Tog::AutoSleep => {
+                app.saved.auto_sleep = !app.saved.auto_sleep;
+                app.sleep_options_changed();
+            }
+            Tog::AutoCpu => app.toggle_auto_cpu(),
+            Tog::Notifications => app.form.notifications = !app.form.notifications,
+            Tog::Adaptive => app.form.adaptive = !app.form.adaptive,
+        },
+        Act::Open(d) => {
+            if app.ui.open == Some(d) {
+                app.ui.open = None;
+            } else {
+                app.ui.open = Some(d);
+                let current = match d {
+                    Drop::Field(Field::HwinfoStart) => app.saved.hwinfo_start.max(0) as usize,
+                    Drop::Field(f) => app.form.get(f),
+                    Drop::Game => app.selected_game.unwrap_or(0),
+                };
+                app.ui.drop_scroll = current.saturating_sub(3);
+            }
+        }
+        Act::Pick(d, i) => {
+            app.ui.open = None;
+            match d {
+                Drop::Field(Field::HwinfoStart) => app.hwinfo_start_changed(i),
+                Drop::Field(f) => {
+                    app.form.set(f, i);
+                    app.auto_preview();
+                }
+                Drop::Game => app.selected_game = Some(i),
+            }
+        }
+        Act::Row(List::Games, i) => app.selected_game = Some(i),
+        Act::Row(..) | Act::Inert => {}
+        Act::Dismiss => app.ui.open = None,
+    }
+}
+
+// ------------------------------------------------------------------ the view
+
+fn view_of(a: &App) -> View {
+    let names = a.sorted_games();
+    let (word, tone) = if a.active && (a.releasing || a.worker_restoring) {
+        ("Restoring", Tone::Busy)
+    } else if a.active && a.last_status == "ARMED" {
+        ("Armed", Tone::Busy)
+    } else if a.active {
+        ("Starting", Tone::Busy)
+    } else if a.record_pending {
+        ("Recovery pending", Tone::Bad)
+    } else if a.targets_found == Some(0) {
+        ("No USB mouse", Tone::Neutral)
+    } else if !a.hot_ok {
+        ("Ready", Tone::Warn)
+    } else {
+        ("Ready", Tone::Good)
+    };
+    let selected = a.selected_game.and_then(|i| names.get(i));
+    let selected_note = match selected {
+        None => "Select a game in the list to see which profile it uses.".to_string(),
+        Some(n) => match a.saved.game_profiles.get(n) {
+            Some(c) => format!("Has its own profile: {}", forms::profile_summary(c)),
+            None => format!("Uses the global profile: {}", forms::profile_summary(&a.saved.auto_profile)),
+        },
+    };
+    let session = a.auto_session.as_ref().map(|s| format!("{} · {}", s.game, forms::cap_name(s.target[0]))).unwrap_or_default();
+    let cpu_title = match (&a.auto_session, a.applied) {
+        (Some(s), _) => format!("Game session · {}", forms::cap_name(s.target[0])),
+        (None, None) => "Not available".to_string(),
+        (None, Some(_)) => String::new(),
+    };
+    let target = match &a.auto_session {
+        Some(s) if s.adaptive => Some(s.target_temp),
+        Some(_) => None,
+        None if a.saved.auto_profile.adaptive => Some(a.saved.auto_profile.target_temp),
+        None => None,
+    };
+    let l = &a.live;
+    let last = l.last.as_ref();
+    let fin = |v: f64| v.is_finite().then_some(v);
+    let recent: Vec<f64> = l.points.iter().filter(|p| p.0 > l.now - 20).map(|p| p.1).collect();
+    let (cap, cap_note) = a.cap_text();
+    let live = LiveView {
+        now: l.now,
+        points: l.points.iter().copied().collect(),
+        avg: (!recent.is_empty() && last.is_some()).then(|| recent.iter().sum::<f64>() / recent.len() as f64),
+        temp: last.and_then(|s| fin(s.temp)),
+        watts: last.and_then(|s| fin(s.watts)),
+        gpu: last.and_then(|s| fin(s.gpu)),
+        gpu_load: last.and_then(|s| fin(s.gpu_usage)),
+        fps: last.and_then(|s| fin(s.fps)),
+        fps_note: if last.and_then(|s| fin(s.fps)).is_some() { "PresentMon in HWiNFO".into() } else { String::new() },
+        source: l.source.clone(),
+        note: if l.note.is_empty() { "Readings start when the window opens".into() } else { l.note.clone() },
+        target,
+        cap,
+        cap_note,
+    };
+    View {
+        version: crate::policy::hwinfo_check::APP_VERSION.into(),
+        guard_word: word.into(),
+        guard_tone: tone,
+        guard_state: a.status.clone(),
+        guard_active: a.active,
+        devices: a.device_labels(),
+        keep_awake: a.saved.keep_awake,
+        wake_shortcut: a.saved.wake_shortcut_only,
+        auto_sleep: a.saved.auto_sleep,
+        hotkeys_ok: a.hot_ok,
+        auto_cpu: a.saved.auto_cpu,
+        auto_message: a.auto_message.clone(),
+        sensor_status: a.sensor_status.clone(),
+        session,
+        games: forms::game_captions(&names, &a.saved.game_profiles),
+        game_count: forms::game_count(names.len()),
+        selected_game: a.selected_game.filter(|&i| i < names.len()),
+        selected_note,
+        form: a.form,
+        types: a.types.clone(),
+        profile_status: a.profile_status.clone(),
+        preview: a.profile_preview(),
+        cpu_title,
+        thermal_text: a.thermal_text.clone(),
+        preset: a.preset,
+        processor: format!("Processor: {}", a.types.describe()),
+        hwinfo_path: a.saved.hwinfo_path.clone(),
+        hwinfo_note: hwinfo_note(a),
+        hwinfo_start: a.saved.hwinfo_start.max(0) as usize,
+        check_note: if a.check_note.is_empty() { "Not checked since the program started.".into() } else { a.check_note.clone() },
+        calibration: a.saved.sensor_cal.describe(),
+        live,
+        events: a.events.clone(),
+    }
+}
+
+fn hwinfo_note(a: &App) -> String {
+    let p = &a.saved.hwinfo_path;
+    if p.is_empty() {
+        "Not found yet: start HWiNFO once, or press Choose HWiNFO... (free for personal use from hwinfo.com).".into()
+    } else if !crate::win::hwinfo::file_exists(p) {
+        "This file no longer exists: press Choose HWiNFO... to select its new folder.".into()
+    } else if a.saved.hwinfo_chosen {
+        "Chosen by you.".into()
+    } else {
+        "Found automatically (remembered from a running copy or the installer).".into()
+    }
+}
+
+fn repaint_if_changed() {
+    let hwnd = HWND_MAIN.with(|h| h.get());
+    if hwnd.is_null() {
+        return;
+    }
+    let now = APP.with(|a| a.try_borrow().ok().and_then(|g| g.as_ref().map(|app| (view_of(app), app.ui.clone()))));
+    let Some(now) = now else { return };
+    let changed = GFX.with(|g| g.try_borrow().ok().and_then(|g| g.as_ref().map(|x| x.painted.as_ref() != Some(&now))).unwrap_or(true));
+    if changed {
+        unsafe { InvalidateRect(hwnd, null(), 0) };
+    }
+}
+
+// ------------------------------------------------------------------ notification area
+
+fn tray(hwnd: HWND, op: u32) -> bool {
+    unsafe {
+        let mut d: NOTIFYICONDATAW = zeroed();
+        d.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        d.hWnd = hwnd;
+        d.uID = 1;
+        d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        d.uCallbackMessage = TRAY_MESSAGE;
+        let icon = TRAY_ICON.with(|i| i.get());
+        d.hIcon = if icon.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { icon };
+        copy_wide(&mut d.szTip, "Victus Control Center | Ctrl+Alt+F9 toggle / F12 restore");
+        Shell_NotifyIconW(op, &d) != 0
+    }
+}
+
+fn copy_wide(dst: &mut [u16], s: &str) {
+    // Leave a trailing NUL even if the text is very long.
+    let last = dst.len() - 1;
+    for (d, c) in dst.iter_mut().take(last).zip(s.encode_utf16().chain(std::iter::repeat(0))) {
+        *d = c;
+    }
+    dst[last] = 0;
+}
+
+/// A Windows notification from the notification-area icon (Windows decides how to show it).
+fn balloon(app: &mut App, kind: &str, title: &str, body: &str) {
+    logf!("{kind}: {title} | {body}");
+    if !app.tray_added {
+        app.tray_added = tray(app.hwnd, NIM_ADD);
+    }
+    if !app.tray_added {
+        logf!("{kind} unavailable: tray icon not registered");
+        return;
+    }
+    unsafe {
+        let mut d: NOTIFYICONDATAW = zeroed();
+        d.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        d.hWnd = app.hwnd;
+        d.uID = 1;
+        d.uFlags = NIF_INFO;
+        d.dwInfoFlags = NIIF_INFO;
+        copy_wide(&mut d.szInfo, body);
+        copy_wide(&mut d.szInfoTitle, title);
+        if Shell_NotifyIconW(NIM_MODIFY, &d) == 0 {
+            logf!("{kind}: Shell_NotifyIconW rejected message");
+        }
+    }
+}
+
+/// CPU notices (game profile applied, restored, adaptive engine warnings).
+pub fn profile_notice(app: &mut App, title: &str, body: &str) {
+    balloon(app, "CPU notification", title, body);
+}
+
+/// Tells the user when sleep or display protection could not run, so a hidden window never
+/// hides a skipped protection.
+pub fn guard_notice(app: &mut App, title: &str, body: &str) {
+    balloon(app, "Protection notification", title, body);
+}
+
+fn reveal(app: &mut App) {
+    unsafe {
+        ShowWindow(app.hwnd, SW_RESTORE);
+        SetForegroundWindow(app.hwnd);
+    }
+    if !app.active {
+        app.refresh();
+    }
+    app.read_live();
+    if app.ui.page() == Page::Events {
+        app.load_events();
+    }
+    app.set_timer(TIMER_REFRESH, 2000);
+}
+
+fn hide_window(app: &App) {
+    unsafe { ShowWindow(app.hwnd, if app.tray_added { SW_HIDE } else { SW_MINIMIZE }) };
+}
+
+// ------------------------------------------------------------------ dialogs
+
+fn message_box(text: &str, title: &str, flags: u32) -> i32 {
+    let hwnd = HWND_MAIN.with(|h| h.get());
+    let (t, c) = (wide(text), wide(title));
+    unsafe { MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), flags) }
+}
+
+fn pick_file(title: &str, filter: &[(&str, &str)], initial_dir: Option<String>) -> Result<Option<String>, String> {
+    let hwnd = HWND_MAIN.with(|h| h.get());
+    let mut buf = vec![0u16; 32768];
+    let mut f: Vec<u16> = Vec::new();
+    for (name, pattern) in filter {
+        f.extend(name.encode_utf16().chain(Some(0)));
+        f.extend(pattern.encode_utf16().chain(Some(0)));
+    }
+    f.push(0);
+    let title = wide(title);
+    let dir = initial_dir.map(|d| wide(&d));
+    unsafe {
+        let mut o: OPENFILENAMEW = zeroed();
+        o.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+        o.hwndOwner = hwnd;
+        o.lpstrFilter = f.as_ptr();
+        o.nFilterIndex = 1;
+        o.lpstrFile = buf.as_mut_ptr();
+        o.nMaxFile = buf.len() as u32;
+        o.lpstrInitialDir = dir.as_ref().map_or(null(), |d| d.as_ptr());
+        o.lpstrTitle = title.as_ptr();
+        // Explorer style, the file and its path must exist, keep the current folder.
+        o.Flags = 0x0008_0000 | 0x1000 | 0x800 | 0x8;
+        if GetOpenFileNameW(&mut o) == 0 {
+            let e = CommDlgExtendedError();
+            if e != 0 {
+                return Err(format!("File picker error 0x{e:x}"));
+            }
+            return Ok(None);
+        }
+    }
+    Ok(Some(crate::win::sys::from_wide(&buf)))
+}
+
+fn run_effect(e: Effect) {
+    let hwnd = HWND_MAIN.with(|h| h.get());
+    match e {
+        Effect::Alert(s) => {
+            message_box(&s, TITLE, MB_ICONWARNING);
+        }
+        Effect::Message(text, title, flags) => {
+            message_box(&text, &title, flags);
+        }
+        Effect::Ask(text, title, flags, then) => {
+            let yes = message_box(&text, &title, flags) == IDYES;
+            dispatch(Event::Answer(then, yes));
+        }
+        Effect::PickGame => {
+            let r = pick_file("Select the game's executable (EXE)", &[("Executable files", "*.exe")], None);
+            dispatch(Event::GamePicked(r));
+        }
+        Effect::PickHwinfo => {
+            let dir = APP.with(|a| {
+                a.try_borrow().ok().and_then(|g| {
+                    g.as_ref().and_then(|app| {
+                        let p = std::path::Path::new(&app.saved.hwinfo_path);
+                        p.parent().filter(|d| !app.saved.hwinfo_path.is_empty() && d.is_dir()).map(|d| d.to_string_lossy().into_owned())
+                    })
+                })
+            });
+            let r = pick_file("Select HWiNFO64.exe", &[("HWiNFO (HWiNFO64.exe)", "HWiNFO*.exe"), ("All programs (*.exe)", "*.exe")], dir);
+            dispatch(Event::HwinfoPicked(r));
+        }
+        Effect::Open(path, fallback) => {
+            let (verb, p) = (wide("open"), crate::win::sys::wide_path(&path));
+            let r = unsafe { ShellExecuteW(hwnd, verb.as_ptr(), p.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+            if (r as isize) <= 32 {
+                message_box(&fallback, TITLE, MB_ICONWARNING);
+            }
+        }
+        Effect::Destroy => unsafe {
+            DestroyWindow(hwnd);
+        },
+    }
+}
+
+/// The notification-area icon's menu.
+fn tray_menu(hwnd: HWND) {
+    unsafe {
+        let m = CreatePopupMenu();
+        if m.is_null() {
+            return;
+        }
+        for (id, label) in [(MENU_OPEN, "Open Control Center"), (MENU_OFF, "Turn display off"), (MENU_WAKE, "Wake / restore")] {
+            let l = wide(label);
+            AppendMenuW(m, MF_STRING, id, l.as_ptr());
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
+        let l = wide("Exit completely");
+        AppendMenuW(m, MF_STRING, MENU_EXIT, l.as_ptr());
+        SetMenuDefaultItem(m, MENU_OPEN as u32, 0);
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, null());
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(m);
+        if cmd > 0 {
+            dispatch(Event::TrayCommand(cmd as usize));
+        }
+    }
+}
+
+// ------------------------------------------------------------------ input sources (12.0.1, 12.0.2)
+
+/// Raw input while a display guard is armed: told apart by source, without redrawing.
+fn raw_input(kind: u32, device: HANDLE) {
+    APP.with(|a| {
+        let Ok(mut g) = a.try_borrow_mut() else { return };
+        let Some(app) = g.as_mut() else { return };
+        if !app.active || !app.raw_input || !app.seen_off {
+            return;
+        }
+        let keyboard = match kind {
+            RIM_TYPEKEYBOARD => true,
+            RIM_TYPEMOUSE => false,
+            _ => return,
+        };
+        let source = if device.is_null() {
+            // Software input, and touchpad gestures Windows turns into mouse input: you.
+            if keyboard {
+                InputSource::Keyboard
+            } else {
+                InputSource::Other
+            }
+        } else {
+            let now = crate::win::sys::mono_ms();
+            let h = device as isize;
+            let ident = *app.raw_devices.entry(h).or_insert_with(|| identify(device));
+            let known = app.raw_known.as_ref().is_none_or(|k| k.contains(&h));
+            let arrived = if known { now } else { *app.raw_arrived.entry(h).or_insert(now) };
+            let changed = explains_wake(app.changed_at, now);
+            input_source(keyboard, ident, known, arrived, changed, now)
+        };
+        app.input_from(source);
+    });
+}
+
+/// The device's name, as raw input reports it (a device interface path).
+fn raw_device_name(device: HANDLE) -> Option<String> {
+    unsafe {
+        let mut n = 0u32;
+        GetRawInputDeviceInfoW(device, RIDI_DEVICENAME, null_mut(), &mut n);
+        if n == 0 || n > 4096 {
+            return None;
+        }
+        let mut b = vec![0u16; n as usize + 1];
+        let r = GetRawInputDeviceInfoW(device, RIDI_DEVICENAME, b.as_mut_ptr().cast(), &mut n);
+        (r != u32::MAX && r > 0).then(|| crate::win::sys::from_wide(&b))
+    }
+}
+
+/// What a keyboard or mouse that sent input is, logged once per device and guard.
+fn identify(device: HANDLE) -> Ident {
+    let Some(name) = raw_device_name(device) else {
+        logf!("Guard: input from a device that is no longer present");
+        return Ident::Gone;
+    };
+    let Some(id) = crate::policy::selection::instance_id_from_interface(&name) else {
+        logf!("Guard: input from {name}, not a USB device");
+        return Ident::NotUsb;
+    };
+    let ident = match crate::win::device::external_usb_mouse(&id) {
+        Some(true) => Ident::ExternalUsbMouse,
+        Some(false) => match crate::win::device::on_usb(&id) {
+            Some(true) => Ident::Usb,
+            Some(false) => Ident::NotUsb,
+            None => Ident::Gone,
+        },
+        None => Ident::Gone,
+    };
+    let what = match ident {
+        Ident::ExternalUsbMouse => "an external USB mouse",
+        Ident::Usb => "a USB device",
+        Ident::NotUsb => "not a USB device",
+        Ident::Gone => "no longer present",
+    };
+    logf!("Guard: input from {id}, {what}");
+    ident
+}
+
+/// The device named by WM_DEVICECHANGE: (arrival, device interface path), for the device
+/// notifications a guard registers; volumes and the unnamed DBT_DEVNODES_CHANGED give None.
+unsafe fn device_notice(wp: WPARAM, lp: LPARAM) -> Option<(bool, String)> {
+    let arrival = match wp as u32 {
+        DBT_DEVICEARRIVAL => true,
+        DBT_DEVICEREMOVECOMPLETE => false,
+        _ => return None,
+    };
+    if lp == 0 {
+        return None;
+    }
+    let hdr = &*(lp as *const DEV_BROADCAST_HDR);
+    let head = std::mem::offset_of!(DEV_BROADCAST_DEVICEINTERFACE_W, dbcc_name);
+    if hdr.dbch_devicetype != DBT_DEVTYP_DEVICEINTERFACE || (hdr.dbch_size as usize) < head + 2 {
+        return None;
+    }
+    let units = ((hdr.dbch_size as usize - head) / 2).min(1024);
+    let name = std::slice::from_raw_parts((lp as *const u8).add(head).cast::<u16>(), units);
+    Some((arrival, crate::win::sys::from_wide(name)))
+}
+
+// ------------------------------------------------------------------ painting
+
+fn to_logical(lp: LPARAM) -> (f32, f32) {
+    let (x, y) = ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32);
+    GFX.with(|g| match g.try_borrow().ok().as_deref().and_then(|g| g.as_ref()) {
+        Some(g) => {
+            let (s, ox, oy) = g.transform;
+            ((x - ox) / s.max(0.01), (y - oy) / s.max(0.01))
+        }
+        None => (-1.0, -1.0),
+    })
+}
+
+fn hit(x: f32, y: f32) -> Option<Act> {
+    GFX.with(|g| g.try_borrow().ok().and_then(|g| g.as_ref().and_then(|g| g.frame.as_ref().and_then(|f| f.hit(x, y)))))
+}
+
+unsafe fn paint(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let state = APP.with(|a| a.try_borrow().ok().and_then(|g| g.as_ref().map(|app| (view_of(app), app.ui.clone(), app.edit))));
+    if let Some((view, ui_state, edit)) = state {
+        let mut rc: RECT = zeroed();
+        GetClientRect(hwnd, &mut rc);
+        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+        if w > 0 && h > 0 {
+            let mem = CreateCompatibleDC(hdc);
+            let bmp = CreateCompatibleBitmap(hdc, w, h);
+            let old = SelectObject(mem, bmp);
+            let frame = ui::build(&view, &ui_state);
+            GFX.with(|g| {
+                if let Some(g) = g.borrow_mut().as_mut() {
+                    g.transform = g.gdip.draw_fit(mem, w, h, (ui::WIDTH, ui::HEIGHT), &frame.cmds);
+                    place_edit(g, edit, frame.input);
+                    g.frame = Some(frame);
+                    g.painted = Some((view, ui_state));
+                }
+            });
+            BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+        }
+    }
+    EndPaint(hwnd, &ps);
+}
+
+/// Puts the game-name text box over its place in the scene (Games page only).
+unsafe fn place_edit(g: &mut Gfx, edit: HWND, r: Option<crate::draw::Rect>) {
+    if edit.is_null() {
+        return;
+    }
+    let (s, ox, oy) = g.transform;
+    let want = r.map(|r| {
+        let pad = 12.0;
+        let h = (16.0 * s).round();
+        RECT {
+            left: (ox + (r.x + pad) * s).round() as i32,
+            top: (oy + r.y * s + (r.h * s - h) / 2.0).round() as i32,
+            right: (ox + (r.x + r.w - pad) * s).round() as i32,
+            bottom: (oy + r.y * s + (r.h * s + h) / 2.0).round() as i32,
+        }
+    });
+    let px = (12.5 * s).round() as i32;
+    if px != g.edit_font_px {
+        let face = wide("Segoe UI");
+        let f = CreateFontW(-px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        if !f.is_null() {
+            SendMessageW(edit, WM_SETFONT, f as WPARAM, 1);
+            if !g.edit_font.is_null() {
+                DeleteObject(g.edit_font);
+            }
+            g.edit_font = f;
+            g.edit_font_px = px;
+        }
+    }
+    if want.map(|r| (r.left, r.top, r.right, r.bottom)) == g.edit_rect.map(|r| (r.left, r.top, r.right, r.bottom)) {
+        return;
+    }
+    g.edit_rect = want;
+    match want {
+        Some(r) => {
+            SetWindowPos(edit, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        None => {
+            ShowWindow(edit, SW_HIDE);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ window procedure
+
+/// Test build only (feature "fakedev", for Wine, which sends no display notifications): the
+/// message "VictusFakeEvent" stands in for them. wParam 1: display state lParam; 2: input from
+/// lParam 1 keyboard, 2 external USB mouse, 3 other, 4 a device connected during the guard;
+/// 3: a device change (lParam 1 connected, 2 removed, else unnamed); 4: the charger (lParam 1
+/// plugged in, 0 unplugged).
+#[cfg(feature = "fakedev")]
+fn fake_event(wp: WPARAM, lp: LPARAM) {
+    match wp {
+        1 => dispatch(Event::Display(lp as u32)),
+        2 => {
+            let s = match lp {
+                1 => InputSource::Keyboard,
+                2 => InputSource::UsbMouse,
+                4 => InputSource::NewDevice,
+                _ => InputSource::Other,
+            };
+            APP.with(|a| {
+                if let Ok(mut g) = a.try_borrow_mut() {
+                    if let Some(app) = g.as_mut() {
+                        app.input_from(s);
+                    }
+                }
+            });
+        }
+        3 => dispatch(Event::DeviceChange(match lp {
+            1 | 2 => Some((lp == 1, r"\\?\USB#VID_0781&PID_5581#4C530001#{a5dcbf10-6530-11d2-901f-00c04fb951ed}".to_string())),
+            _ => None,
+        })),
+        4 => {
+            let ac = lp != 0;
+            APP.with(|a| {
+                if let Ok(mut g) = a.try_borrow_mut() {
+                    if let Some(app) = g.as_mut() {
+                        app.power_status_changed(ac);
+                    }
+                }
+            });
+        }
+        // A hotkey as RegisterHotKey delivers it (Wine never delivers Ctrl+Alt+F-keys).
+        5 => dispatch(Event::Hotkey(lp as i32, None)),
+        // The window thread stops answering for lp ms (the key lock's watchdog).
+        6 => std::thread::sleep(std::time::Duration::from_millis(lp as u64)),
+        _ => {}
+    }
+}
+
+#[cfg(feature = "fakedev")]
+thread_local! {
+    static FAKE_EVENT: Cell<u32> = const { Cell::new(0) };
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    #[cfg(feature = "fakedev")]
+    if msg != 0 && msg == FAKE_EVENT.with(|f| f.get()) {
+        fake_event(wp, lp);
+        return 0;
+    }
+    let taskbar = TASKBAR_CREATED.with(|t| t.get());
+    if taskbar != 0 && msg == taskbar {
+        dispatch(Event::TaskbarCreated);
+        return 0;
+    }
+    match msg {
+        TRAY_MESSAGE => {
+            match lp as u32 {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => dispatch(Event::TrayOpen),
+                WM_RBUTTONUP => tray_menu(hwnd),
+                _ => {}
+            }
+            0
+        }
+        WM_ERASEBKGND => 1, // everything is painted in WM_PAINT, double-buffered
+        WM_PAINT => {
+            paint(hwnd);
+            0
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = wp as HDC;
+            SetTextColor(hdc, colorref(palette::TEXT));
+            SetBkColor(hdc, colorref(palette::BG));
+            EDIT_BRUSH.with(|b| b.get()) as LRESULT
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = to_logical(lp);
+            let a = hit(x, y);
+            let track = GFX.with(|g| g.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|g| !std::mem::replace(&mut g.tracking, true)))).unwrap_or(false);
+            if track {
+                let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                TrackMouseEvent(&mut t);
+            }
+            let current = APP.with(|a| a.try_borrow().ok().and_then(|g| g.as_ref().map(|app| app.ui.hover)));
+            if current != Some(a) {
+                dispatch(Event::Hover(a));
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            GFX.with(|g| {
+                if let Ok(mut g) = g.try_borrow_mut() {
+                    if let Some(g) = g.as_mut() {
+                        g.tracking = false;
+                    }
+                }
+            });
+            dispatch(Event::Hover(None));
+            0
+        }
+        WM_SETCURSOR if (lp & 0xFFFF) as u32 == HTCLIENT => {
+            let hover = APP.with(|a| a.try_borrow().ok().and_then(|g| g.as_ref().and_then(|app| app.ui.hover)));
+            let hand = matches!(hover, Some(a) if !matches!(a, Act::Dismiss | Act::Inert | Act::Row(List::Events, _) | Act::Row(List::Devices, _)));
+            SetCursor(LoadCursorW(null_mut(), if hand { IDC_HAND } else { IDC_ARROW }));
+            1
+        }
+        WM_LBUTTONDOWN => {
+            SetFocus(hwnd);
+            SetCapture(hwnd);
+            let (x, y) = to_logical(lp);
+            dispatch(Event::Down(hit(x, y)));
+            0
+        }
+        WM_LBUTTONUP => {
+            ReleaseCapture();
+            let (x, y) = to_logical(lp);
+            dispatch(Event::Up(hit(x, y)));
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let mut pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+            ScreenToClient(hwnd, &mut pt);
+            let (x, y) = to_logical(((pt.y as u32 & 0xFFFF) << 16 | (pt.x as u32 & 0xFFFF)) as LPARAM);
+            let s = GFX.with(|g| g.try_borrow().ok().and_then(|g| g.as_ref().and_then(|g| g.frame.as_ref().and_then(|f| f.scroller(x, y)))));
+            if let Some(s) = s {
+                let notches = ((wp >> 16) & 0xFFFF) as i16 as i32 / 120;
+                if notches != 0 {
+                    dispatch(Event::Wheel(s, notches));
+                }
+            }
+            0
+        }
+        WM_INPUT => {
+            let mut header: RAWINPUTHEADER = zeroed();
+            let mut size = size_of::<RAWINPUTHEADER>() as u32;
+            let n = GetRawInputData(lp as HRAWINPUT, RID_HEADER, (&mut header as *mut RAWINPUTHEADER).cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32);
+            if n == size_of::<RAWINPUTHEADER>() as u32 {
+                raw_input(header.dwType, header.hDevice);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
+            dispatch(Event::Escape);
+            0
+        }
+        WM_COMMAND => {
+            // Exit completely, sent by setup before it replaces the program (Go's idExit = 104).
+            // Notifications from the text box (lParam = its handle) are not needed.
+            if lp == 0 && wp & 0xFFFF == 104 {
+                logf!("Exit requested by setup");
+                dispatch(Event::Act(Act::Btn(Btn::Exit)));
+            }
+            0
+        }
+        WM_SHOWWINDOW => {
+            // Shown from outside (a second start, the tray): refresh soon.
+            if wp != 0 {
+                dispatch(Event::Shown);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_DEVICECHANGE => {
+            dispatch(Event::DeviceChange(device_notice(wp, lp)));
+            1
+        }
+        WM_INPUT_DEVICE_CHANGE => {
+            dispatch(Event::RawDevice(wp as u32 == GIDC_ARRIVAL, lp));
+            0
+        }
+        WM_QUERYENDSESSION => {
+            dispatch(Event::QueryEnd);
+            1
+        }
+        WM_HOTKEY => {
+            dispatch(Event::Hotkey(wp as i32, None));
+            0
+        }
+        crate::win::input_lock::WM_GUARD_SHORTCUT => {
+            dispatch(Event::Hotkey(wp as i32, Some(lp as usize)));
+            0
+        }
+        WM_TIMER => {
+            dispatch(Event::Timer(wp));
+            0
+        }
+        WM_POWERBROADCAST => {
+            if wp == PBT_POWERSETTINGCHANGE as usize && lp != 0 {
+                let s = &*(lp as *const POWERBROADCAST_SETTING);
+                if crate::win::power::guid_eq(&s.PowerSetting, &DISPLAY_GUID) && s.DataLength >= 4 {
+                    let v = std::ptr::read_unaligned(s.Data.as_ptr() as *const u32);
+                    dispatch(Event::Display(v));
+                }
+            } else {
+                dispatch(Event::Power(wp as u32));
+            }
+            1
+        }
+        WM_WTSSESSION_CHANGE => {
+            dispatch(Event::Session(wp as u32));
+            0
+        }
+        WM_DPICHANGED => {
+            let r = &*(lp as *const RECT);
+            SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_SIZE => {
+            if wp as u32 != SIZE_MINIMIZED {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_CLOSE => {
+            dispatch(Event::Close);
+            0
+        }
+        WM_DESTROY => {
+            tray(hwnd, NIM_DELETE);
+            APP.with(|a| {
+                if let Ok(mut g) = a.try_borrow_mut() {
+                    if let Some(app) = g.as_mut() {
+                        app.tray_added = false;
+                    }
+                }
+            });
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+// ------------------------------------------------------------------ startup and shutdown
+
+/// Dark title bar (Windows 10 20H1 and later; attribute 19 before that) and, on Windows 11,
+/// a caption colored like the window's background.
+pub(crate) unsafe fn dark_frame(hwnd: HWND) {
+    let on: BOOL = 1;
+    let p = &on as *const BOOL as *const _;
+    if DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, p, 4) != 0 {
+        DwmSetWindowAttribute(hwnd, 19, p, 4);
+    }
+    let caption = colorref(palette::BG);
+    DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR as u32, &caption as *const u32 as *const _, 4);
+}
+
+const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+
+unsafe fn outer_size(cw: i32, ch: i32, dpi: u32) -> (i32, i32) {
+    let mut r = RECT { left: 0, top: 0, right: cw, bottom: ch };
+    AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, dpi);
+    (r.right - r.left, r.bottom - r.top)
+}
+
+/// Sizes the window for the scene at the screen's scaling, shrunk if it would not fit in 94%
+/// of the work area, and centres it.
+unsafe fn fit_window(hwnd: HWND) {
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
+        return;
+    }
+    let work = mi.rcWork;
+    let (ww, wh) = ((work.right - work.left) as f32, (work.bottom - work.top) as f32);
+    let s = dpi as f32 / 96.0;
+    let (cw, ch) = (ui::WIDTH * s, ui::HEIGHT * s);
+    let (fw, fh) = outer_size(cw as i32, ch as i32, dpi);
+    let (frame_w, frame_h) = (fw as f32 - cw, fh as f32 - ch);
+    let fit = ((ww * 0.94 - frame_w) / cw).min((wh * 0.94 - frame_h) / ch).min(1.0);
+    let (w, h) = outer_size((cw * fit) as i32, (ch * fit) as i32, dpi);
+    let x = work.left + (work.right - work.left - w) / 2;
+    let y = work.top + (work.bottom - work.top - h) / 2;
+    SetWindowPos(hwnd, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+unsafe fn set_icons(hwnd: HWND, gdip: &mut Gdip) -> Vec<HICON> {
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let mut out = Vec::new();
+    for (which, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+        let px = GetSystemMetricsForDpi(metric, dpi).max(16);
+        let icon = gdip.icon(px);
+        if !icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, which as WPARAM, icon as LPARAM);
+            if which == ICON_SMALL {
+                TRAY_ICON.with(|t| t.set(icon));
+            }
+            out.push(icon);
+        }
+    }
+    out
+}
+
+/// The main program: one window, the notification-area icon, hotkeys and notifications.
+/// `auto_start`: started by the scheduled task at sign-in (stays in the notification area).
+pub fn run(mut app: App, auto_start: bool) {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let Some(mut gdip) = Gdip::start() else {
+            let (t, c) = (wide("GDI+ could not be started."), wide(TITLE));
+            MessageBoxW(null_mut(), t.as_ptr(), c.as_ptr(), MB_ICONERROR);
+            return;
+        };
+        let instance = GetModuleHandleW(null());
+        let class = wide(CLASS);
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: CreateSolidBrush(colorref(palette::BG)),
+            lpszClassName: class.as_ptr(),
+            ..zeroed()
+        };
+        if RegisterClassExW(&wc) == 0 {
+            let (t, c) = (wide("Window registration failed"), wide(TITLE));
+            MessageBoxW(null_mut(), t.as_ptr(), c.as_ptr(), MB_ICONWARNING);
+            return;
+        }
+        let title = wide(WINDOW_TITLE);
+        let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), STYLE, CW_USEDEFAULT, CW_USEDEFAULT, 1160, 720, null_mut(), null_mut(), instance, null());
+        if hwnd.is_null() {
+            let (t, c) = (wide("Window creation failed"), wide(TITLE));
+            MessageBoxW(null_mut(), t.as_ptr(), c.as_ptr(), MB_ICONWARNING);
+            return;
+        }
+        HWND_MAIN.with(|h| h.set(hwnd));
+        dark_frame(hwnd);
+        let icons = set_icons(hwnd, &mut gdip);
+        fit_window(hwnd);
+        EDIT_BRUSH.with(|b| b.set(CreateSolidBrush(colorref(palette::BG))));
+        let edit_class = wide("EDIT");
+        let empty = wide("");
+        // ES_AUTOHSCROLL, no border: the scene draws the box.
+        let edit = CreateWindowExW(0, edit_class.as_ptr(), empty.as_ptr(), WS_CHILD | WS_TABSTOP | 0x80, 0, 0, 10, 10, hwnd, EDIT_ID as HMENU, instance, null());
+        if !edit.is_null() {
+            SendMessageW(edit, EM_LIMITTEXT, 259, 0);
+            let cue = wide("Or enter name, e.g. game.exe");
+            SendMessageW(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
+        }
+        GFX.with(|g| *g.borrow_mut() = Some(Gfx { gdip, frame: None, transform: (1.0, 0.0, 0.0), painted: None, edit_font: null_mut(), edit_font_px: 0, edit_rect: None, tracking: false }));
+        app.hwnd = hwnd;
+        app.edit = edit;
+
+        // As Go's main, in the same order.
+        app.refresh_thermal();
+        app.load_games();
+        app.update_auto_timer();
+        app.ensure_hotkeys("startup");
+        app.refresh_display_notifications("");
+        let suspend_notify = RegisterSuspendResumeNotification(hwnd as _, 0);
+        if suspend_notify == 0 {
+            logf!("Suspend registration failed; ordinary power broadcasts may still be delivered");
+        }
+        let session_registered = WTSRegisterSessionNotification(hwnd, 0) != 0;
+        app.refresh();
+        let mut pending = false;
+        if crate::win::device::journal_present() {
+            app.manual_restore();
+            if crate::win::device::journal_present() {
+                pending = true;
+                app.state("Recovery pending. Use Wake / restore; reconnect original port if needed.");
+            }
+        }
+        let tc = wide("TaskbarCreated");
+        TASKBAR_CREATED.with(|t| t.set(RegisterWindowMessageW(tc.as_ptr())));
+        #[cfg(feature = "fakedev")]
+        {
+            let fe = wide("VictusFakeEvent");
+            FAKE_EVENT.with(|f| f.set(RegisterWindowMessageW(fe.as_ptr())));
+        }
+        app.tray_added = tray(hwnd, NIM_ADD);
+        app.set_timer(TIMER_REFRESH, 2000);
+        if !app.hot_ok {
+            app.state("Ctrl+Alt+F9 / F12 are in use by another program. The guard tries them again each time it starts.");
+        }
+        let hide = auto_start && app.hot_ok && !pending;
+        if !hide {
+            app.read_live();
+        }
+        APP.with(|a| *a.borrow_mut() = Some(app));
+        if hide {
+            dispatch_with(|app| hide_window(app));
+        } else {
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+            UpdateWindow(hwnd);
+        }
+        dispatch_with(|app| app.hwinfo_act(HwinfoEvent::AppStart));
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.hwnd == edit && msg.message == WM_KEYDOWN && msg.wParam as u16 == VK_RETURN {
+                dispatch(Event::Act(Act::Btn(Btn::AddGame)));
+                continue;
+            }
+            if msg.message == WM_KEYDOWN && msg.wParam as u16 == VK_ESCAPE && msg.hwnd == edit {
+                dispatch(Event::Escape);
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        // Shutdown, as Go's main after its message loop.
+        let app = APP.with(|a| a.borrow_mut().take());
+        if let Some(app) = app {
+            if app.active {
+                let _ = std::fs::write(app.session_dir.join("release"), "release");
+            }
+            windows_sys::Win32::System::Power::SetThreadExecutionState(windows_sys::Win32::System::Power::ES_CONTINUOUS);
+            if app.notify != 0 {
+                UnregisterPowerSettingNotification(app.notify);
+            }
+        }
+        if session_registered {
+            WTSUnRegisterSessionNotification(hwnd);
+        }
+        UnregisterHotKey(hwnd, HOT_TOGGLE);
+        UnregisterHotKey(hwnd, HOT_WAKE);
+        if suspend_notify != 0 {
+            UnregisterSuspendResumeNotification(suspend_notify);
+        }
+        for icon in icons {
+            DestroyIcon(icon);
+        }
+        GFX.with(|g| {
+            if let Some(g) = g.borrow_mut().take() {
+                if !g.edit_font.is_null() {
+                    DeleteObject(g.edit_font);
+                }
+            }
+        });
+    }
+}
+
+/// Runs `f` on the program state as an event would (queued work and dialogs follow).
+fn dispatch_with(f: impl FnOnce(&mut App)) {
+    let ran = APP.with(|a| match a.try_borrow_mut() {
+        Ok(mut g) => {
+            if let Some(app) = g.as_mut() {
+                f(app);
+            }
+            true
+        }
+        Err(_) => false,
+    });
+    if ran {
+        drain();
+    }
+}

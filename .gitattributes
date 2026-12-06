@@ -1,0 +1,5 @@
+# Every text file keeps LF line endings, on Windows too: the release build hashes them.
+* text=auto eol=lf
+# Windows scripts need CRLF.
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

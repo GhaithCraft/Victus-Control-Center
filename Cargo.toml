@@ -1,0 +1,83 @@
+[package]
+name = "victus-control-center"
+version = "12.0.7"
+edition = "2021"
+description = "Victus Pointer Guard / Control Center: USB mouse sleep guard and CPU thermal control for the HP Victus 16"
+license = "MIT"
+publish = false
+autobins = false
+
+[lib]
+name = "victus"
+path = "src/lib.rs"
+
+# The program (installed as VictusPointerGuardV11.exe, the name Go 11.x used).
+[[bin]]
+name = "victus-control-center"
+path = "src/main.rs"
+
+# The installer and uninstaller: `--features setup`, after tools/release.sh has built the
+# payload they carry (see README).
+[[bin]]
+name = "victus-setup"
+path = "src/bin/setup.rs"
+required-features = ["setup"]
+
+[[bin]]
+name = "victus-uninstall"
+path = "src/bin/uninstall.rs"
+required-features = ["setup"]
+
+[features]
+# Test build for Wine only: one simulated USB mouse (src/win/device.rs). Never released.
+fakedev = []
+setup = [
+    "windows-sys/Win32_Security_Authorization",
+    "windows-sys/Win32_System_Com",
+]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_RemoteDesktop",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tiny-skia = "0.11"
+fontdue = "0.9"
+
+# Only the fake_hwinfo test tool creates shared memory and mutexes; the program never does.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Security"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
