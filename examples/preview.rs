@@ -10,6 +10,7 @@
 //! (cap, class1cap, target, game, start). The samples CSV (t,temp,watts,throttle,gpu_temp,
 //! gpu_load,fps,...) fills the Overview's live readings; without it they show no data.
 
+use victus::policy::setup_check::{battery, game_mode, hags, memory_compression, own_use, page_file, pcie, refresh, resizable_bar, resolution, scaling, summary, trim, Baseline, Fact};
 use fontdue::{Font, FontSettings};
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform};
 use victus::draw::{icon, palette, Align, Cmd, Color, Rect, ICON};
@@ -323,11 +324,29 @@ fn demo_view(page: Page, csv: Option<&str>) -> ui::View {
             live.gpu_load = num(&last[5]);
             live.fps = num(&last[6]);
             live.fps_note = "PresentMon in HWiNFO".into();
-            live.source = "HWiNFO · live, read every 2 s while this window is open".into();
+            live.source = "HWiNFO · live, read every 2 s while this window is in view".into();
         }
-        None => live.note = "No live data: HWiNFO is not running (readings are taken only while this window is open)".into(),
+        None => live.note = "No live data: HWiNFO is not running (readings are taken only while this window is in view)".into(),
     }
     let form = ProfileForm::show(&global);
+    let gb = 1u64 << 30;
+    let setup = vec![
+        Fact::same("display.resolution", "Resolution", resolution(1920, 1080)),
+        Fact::with("display.refresh", "Refresh rate", refresh(144, 144)),
+        Fact::same("display.scaling", "Display scaling", scaling(120)),
+        Fact::same("display.gpu", "Screen driven by", Ok("NVIDIA GeForce RTX 4060 Laptop GPU".into())),
+        Fact::same("gpu.driver", "NVIDIA driver", Ok("581.57".into())),
+        Fact::with("gpu.rebar", "Resizable BAR", resizable_bar(8 * gb, 8 * gb)),
+        Fact::with("gpu.pcie", "GPU link (PCIe)", pcie(4, 8, 1, 8)),
+        Fact::same("windows.hags", "Hardware-accelerated GPU scheduling", hags(Some(2))),
+        Fact::same("windows.gamemode", "Game Mode", game_mode(None)),
+        Fact::same("windows.memory", "Memory compression", memory_compression(Some(true))),
+        Fact::same("windows.pagefile", "Page file", page_file(&["?:\\pagefile.sys".into()])),
+        Fact::same("windows.trim", "TRIM for the SSD", trim(Some(0))),
+        Fact::same("windows.plan", "Power plan", Ok("Balanced".into())),
+        Fact::info("battery", "Battery wear", battery(83_000, 74_600, 112)),
+    ];
+    let saved = Baseline::from_facts(&setup, "06/12 17:04");
     ui::View {
         version: env!("CARGO_PKG_VERSION").into(),
         guard_word: if page == Page::Guard { "Armed".into() } else { "Ready".into() },
@@ -355,6 +374,11 @@ fn demo_view(page: Page, csv: Option<&str>) -> ui::View {
         games: game_captions(&names, &profiles),
         selected_game: Some(2),
         selected_note: "Has its own profile: 3.4 GHz cap, boost Aggressive, adaptive target 78 °C (minimum 2800 MHz). Other games use the global profile.".into(),
+        selected_report: [
+            "Last session: 08/12 21:40 · 1 h 12 min · comfortable".into(),
+            "CPU 72 °C (P95 76) · GPU 66 °C (P95 69)".into(),
+            "87 FPS (lowest 81) · CPU+GPU 118 W · 0.74 FPS/W · GPU-bound".into(),
+        ],
         form,
         types: types.clone(),
         profile_status: "Editing global profile. Changes apply next game session.".into(),
@@ -368,11 +392,55 @@ fn demo_view(page: Page, csv: Option<&str>) -> ui::View {
         hwinfo_start: 1,
         check_note: "Last check 21:04: HWiNFO data usable; Windows sensor not calibrated yet.".into(),
         calibration: "Not calibrated yet. The program learns how a Windows thermal zone follows the CPU during adaptive sessions with HWiNFO running; afterwards the engine can work without HWiNFO.".into(),
+        setup_rows: ui::setup_rows(&setup, &saved),
+        setup_note: summary(&setup, &saved, "08/12 21:04", ""),
+        setup_saved: true,
+        setup_drift: false,
+        own_use: own_use(41_000, 11_520_000, 20, 9_017_000),
+        own_note: "Running for 3 h 12 min. As Windows measures this program's own process, across all 20 processor threads. The setup check above only reads: it never changes a setting.".into(),
+        health: victus::policy::health::health(&demo_reports(), "rdr2.exe", 180),
         live,
         events: (0..40)
             .map(|k| format!("2026-12-04T21:{:02}:{:02}+03:00 Adaptive change: 3400 -> 3300 MHz (above target) | CPU 81 C, 20 s average 79.2 C, throttling 0% | package 26.1 W | source HWiNFO", k / 2, (k * 7) % 60))
             .collect(),
     }
+}
+
+/// Eight weeks of rdr2.exe sessions, as the Health page would sum them up.
+fn demo_reports() -> Vec<victus::policy::session_report::Report> {
+    use victus::policy::session_report::{BatteryUse, CapStat, Fps, GpuLimits, Report, Temps, Vram};
+    let level = |cap: u32, n: usize, fps: f64, bound: f64, cpu_w: f64, cpu_t: f64, gpu_w: f64| {
+        let k = n as f64;
+        CapStat { cap, n, fps_sum: fps * k, fps_n: n, bound: (bound * k) as usize, load_n: n, cpu_w_sum: cpu_w * k, cpu_w_n: n, cpu_t_sum: cpu_t * k, cpu_t_n: n, gpu_w_sum: gpu_w * k, gpu_w_n: n, ..Default::default() }
+    };
+    let t = |m: f64, p: f64, x: f64| Some(Temps { mean: m, p95: p, max: x });
+    (0..8)
+        .map(|w| {
+            let wobble = [0.0, 0.4, -0.3, 0.2, 0.5, -0.2, 0.3, 0.1][w];
+            Report {
+                game: "rdr2.exe".into(),
+                start: 1_795_868_820 + w as i64 * 7 * 86_400,
+                seconds: 4_320,
+                samples: 864,
+                cpu: t(76.4 + wobble, 79.0, 82.0),
+                gpu: t(70.8 + wobble, 73.0, 75.0),
+                cpu_watts: Some(41.5),
+                gpu_watts: Some(104.0),
+                fps: Some(Fps { mean: 89.6, median: 90.0, lowest: 78.0 }),
+                throttling: 0.0,
+                cap: 3290.0,
+                limit: "GPU".into(),
+                by_cap: vec![level(3400, 420, 90.1, 0.95, 44.2, 78.1, 101.0), level(3300, 260, 89.8, 0.96, 41.0, 76.2, 104.0), level(3200, 140, 89.5, 0.95, 38.3, 74.4, 106.0), level(3100, 44, 86.0, 0.81, 35.9, 72.9, 106.0)],
+                hotspot: t(82.1 + wobble, 85.0, 88.0),
+                gpu_limits: Some(GpuLimits { n: 850, power: 0.64, heat: 0.0, hardware: 0.0 }),
+                vram: Some(Vram { peak: 6.9, mean: 6.2, total: 8.0 }),
+                start_temp: Some(46.0),
+                battery: Some(BatteryUse { n: 864, mean_pct: 100.0, full: 0.97, plugged: 1.0, charging: 0.03, temp: None, full_wh: Some(74.6 - w as f64 * 0.05) }),
+                own_cpu: Some(0.000_08),
+                fps_followed: String::new(),
+            }
+        })
+        .collect()
 }
 
 fn page_by_name(name: &str) -> Page {
@@ -383,6 +451,8 @@ fn page_by_name(name: &str) -> Page {
         "profile" => Page::Profile,
         "cpu" => Page::Cpu,
         "sensors" => Page::Sensors,
+        "system" => Page::System,
+        "health" => Page::Health,
         "events" => Page::Events,
         other => panic!("unknown page {other}"),
     }
@@ -416,6 +486,12 @@ fn main() {
             x += size + 12.0;
         }
         px.save_png(&args[2]).expect("write png");
+        return;
+    }
+    if args.len() == 3 && args[1] == "reports" {
+        // The demo sessions as session-reports.json, to seed a test install for screenshots.
+        std::fs::write(&args[2], serde_json::to_string_pretty(&demo_reports()).expect("json")).expect("write reports");
+        println!("wrote {}", args[2]);
         return;
     }
     if args.len() < 5 {

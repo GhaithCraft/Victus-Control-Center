@@ -338,6 +338,72 @@ impl Nvml {
     }
 }
 
+/// The primary screen's scaling as it is now (dots per inch; 120 at 125 %), through shcore.dll,
+/// loaded only for this (GetDpiForSystem keeps the value from sign-in).
+pub fn primary_dpi() -> Option<u32> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+    type GetDpiForMonitor = unsafe extern "system" fn(*mut c_void, i32, *mut u32, *mut u32) -> i32;
+    let lib = Library::load(&system32("shcore.dll"))?;
+    let f = lib.proc("GetDpiForMonitor")?;
+    unsafe {
+        let f: GetDpiForMonitor = std::mem::transmute::<unsafe extern "system" fn() -> isize, GetDpiForMonitor>(f);
+        let m = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let (mut x, mut y) = (0u32, 0u32);
+        // 0: MDT_EFFECTIVE_DPI, what Settings shows as the scale.
+        (f(m, 0, &mut x, &mut y) == 0 && x >= 48).then_some(x)
+    }
+}
+
+/// Read-only facts about the GPU for the setup check (12.1.0).
+#[derive(Debug, Clone, Default)]
+pub struct NvFacts {
+    pub driver: String,
+    pub vram: u64,
+    pub bar1: u64,
+    pub max_gen: u32,
+    pub max_width: u32,
+    pub gen: u32,
+    pub width: u32,
+}
+
+impl Nvml {
+    /// The driver version, video memory and BAR1 sizes, and the PCIe link (the most it runs at
+    /// and now). Reading only.
+    pub fn setup_facts(&self) -> Result<NvFacts, String> {
+        if !self.ok {
+            return Err(self.err.clone().unwrap_or_else(|| "the NVIDIA driver did not answer".into()));
+        }
+        let mut f = NvFacts::default();
+        unsafe {
+            let mut b = [0u8; 96];
+            if self.call("nvmlSystemGetDriverVersion", &[b.as_mut_ptr() as usize, b.len()]) == 0 {
+                let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+                f.driver = String::from_utf8_lossy(&b[..end]).into_owned();
+            }
+            let mut mem = [0u64; 3];
+            if self.call("nvmlDeviceGetMemoryInfo", &[self.h, mem.as_mut_ptr() as usize]) == 0 {
+                f.vram = mem[0];
+            }
+            let mut bar = [0u64; 3];
+            if self.call("nvmlDeviceGetBAR1MemoryInfo", &[self.h, bar.as_mut_ptr() as usize]) == 0 {
+                f.bar1 = bar[0];
+            }
+            for (name, slot) in [
+                ("nvmlDeviceGetMaxPcieLinkGeneration", &mut f.max_gen),
+                ("nvmlDeviceGetMaxPcieLinkWidth", &mut f.max_width),
+                ("nvmlDeviceGetCurrPcieLinkGeneration", &mut f.gen),
+                ("nvmlDeviceGetCurrPcieLinkWidth", &mut f.width),
+            ] {
+                if self.call(name, &[self.h, slot as *mut u32 as usize]) != 0 {
+                    *slot = 0;
+                }
+            }
+        }
+        Ok(f)
+    }
+}
+
 impl Drop for Nvml {
     fn drop(&mut self) {
         if self.ok {

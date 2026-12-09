@@ -5,14 +5,16 @@
 
 use crate::forms::{self, cap_name, ProfileForm, PRESETS};
 use crate::logf;
-use crate::policy::adaptive::{ControlConfig, SessionStats, ThermalController, CTL_DEAD_DOWN, CTL_RECOVER_DUTY_IN, CTL_RECOVER_MARGIN, SOURCE_HWINFO, SOURCE_WINDOWS};
+use crate::policy::adaptive::{ControlConfig, SessionStats, ThermalController, CTL_DEAD_DOWN, CTL_RECOVER_DUTY_IN, CTL_RECOVER_MARGIN, GUARD_MARGIN, SOURCE_HWINFO, SOURCE_WINDOWS};
+use crate::policy::health::{alert_notice, alerts, game_cuts_little, to_tell};
 use crate::policy::auto_cpu::{change_game, parse_games, AutoCpuState, AutoNoticeState, DEFAULT_GAMES};
 use crate::policy::auto_profile::{apply_profile, choose_game, game_profile, new_auto_session, AutoProfileConfig, AutoProfileSession, ProfileStore};
-use crate::policy::builtin_sensors::{effective_target, merge_calibration, pick_source, wait_reason, Calibrator, SOURCE_NONE};
+use crate::policy::builtin_sensors::{effective_target, hwinfo_starting, merge_calibration, pick_source, wait_reason, Calibrator, HWINFO_STARTING, SOURCE_NONE};
 use crate::policy::cpu_topology::{ClockCheck, I7_13700H};
 use crate::policy::hwinfo_check::HwinfoCheck;
 use crate::policy::hwinfo_launch::{check_hwinfo_choice, choose_hwinfo_path, hwinfo_plan, hwinfo_test_message, valid_hwinfo_start, HwinfoEvent, HwinfoTestResult, HWINFO_START_LABELS, HWINFO_TEST_WAIT, HWINFO_WITH_APP};
 use crate::policy::sample::SensorSample;
+use crate::policy::session_report::{gpu_strain, keep, Extras, Recorder, Report};
 use crate::policy::sensors::{fps_source, metric, read_sensors};
 use crate::policy::thermal::{apply_thermal, thermal_preset, ThermalStore};
 use crate::policy::{format_clock, Ms};
@@ -20,10 +22,10 @@ use crate::store::write_atomic;
 use crate::ui::{Btn, Page};
 use crate::win::app::{root, session_path, App, Effect, Then, TIMER_AUTO_CPU, TIMER_HWINFO_TEST};
 use crate::win::builtin::{Nvml, PdhQuery};
-use crate::win::hwinfo::{self, file_exists, installed, process_info, process_path, read_shared_memory, unix_secs};
+use crate::win::hwinfo::{self, file_exists, installed, process_age, process_info, process_path, read_shared_memory, unix_secs};
 use crate::win::power::{balanced_active, on_ac, WindowsProfile, WindowsThermal};
 use crate::win::sys::{from_wide, io_text, last_error_text, now_ms, utc_offset_min, Handle};
-use crate::win::window::profile_notice;
+use crate::win::window::{profile_notice, quiet_notice};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextW, SetWindowTextW, MB_ICONINFORMATION, MB_ICONWARNING, MB_YESNO};
 
@@ -361,7 +363,57 @@ impl App {
         self.auto_session = Some(s);
         self.session_started = now_ms();
         self.session_verified = false;
+        let mut rec = Recorder::new(name, unix_secs(self.session_started));
+        rec.own_cpu_start = Some(crate::win::setup_check::own_use().0);
+        self.report = Some(rec);
+        self.extras_due = 0;
         Ok(())
+    }
+
+    /// The session reports kept from earlier sessions (12.1.0).
+    pub fn load_reports(&mut self) {
+        if let Ok(b) = std::fs::read(reports_path()) {
+            match serde_json::from_slice::<Vec<Report>>(&b) {
+                Ok(r) => self.reports = r,
+                Err(e) => logf!("Session reports could not be read ({e}); new ones are kept from now"),
+            }
+        }
+    }
+
+    /// After a session, what is worth a look (12.3.0): logged, and told in a notification that
+    /// makes no sound, once until it clears. Never during play: the game has ended.
+    fn health_alerts(&mut self, game: &str, notify: bool) {
+        let current = alerts(&self.reports, game, utc_offset_min());
+        let told: Vec<String> = std::fs::read(alerts_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let (new, keep, cleared) = to_tell(&current, &told, game);
+        for k in &cleared {
+            logf!("Health: no longer seen after {game}: {}", k.split('|').nth(1).unwrap_or(k));
+        }
+        for a in &new {
+            logf!("Health alert after {game}: {}", a.text);
+        }
+        if keep != told {
+            let saved = serde_json::to_string_pretty(&keep).map_err(|e| e.to_string()).and_then(|b| write_atomic(&alerts_path(), b.as_bytes()).map_err(|e| io_text(&e)));
+            if let Err(e) = saved {
+                logf!("Health alerts could not be saved: {e}");
+            }
+        }
+        if notify {
+            if let Some((title, body)) = alert_notice(game, &new) {
+                quiet_notice(self, &title, &body);
+            }
+        }
+    }
+
+    fn save_reports(&self) {
+        match serde_json::to_string_pretty(&self.reports) {
+            Ok(b) => {
+                if let Err(e) = write_atomic(&reports_path(), b.as_bytes()) {
+                    logf!("Session reports could not be saved: {}", io_text(&e));
+                }
+            }
+            Err(e) => logf!("Session reports could not be saved: {e}"),
+        }
     }
 
     /// Restores the settings saved when the game session began and ends the session.
@@ -397,6 +449,17 @@ impl App {
                 }
             }
         }
+        if let Some(mut rec) = self.report.take() {
+            rec.battery_full_wh = self.session_battery.as_mut().and_then(|b| b.full_wh());
+            rec.own_cpu_end = Some(crate::win::setup_check::own_use().0);
+            rec.threads = crate::win::setup_check::cpu_threads();
+            if let Some(rep) = rec.finish(unix_secs(now_ms())) {
+                logf!("{}", rep.log_line());
+                keep(&mut self.reports, rep);
+                self.save_reports();
+                self.health_alerts(&s.game, s.notifications);
+            }
+        }
         self.close_windows_sensors();
         self.hwinfo_act(HwinfoEvent::SessionEnd);
         self.auto_session = None;
@@ -418,14 +481,40 @@ impl App {
 
     pub fn close_windows_sensors(&mut self) {
         self.session_pdh = None;
-        self.session_gpu = None;
+        self.session_battery = None;
+    }
+
+    /// What a session step keeps beside the sensors, for the Health page: why the GPU holds its
+    /// clocks and its video memory, and the battery. The GPU's come from HWiNFO's readings at
+    /// every step (12.3.1; 12.2.x asked the NVIDIA driver itself, which can stall a frame on
+    /// current drivers): this program makes no calls into the NVIDIA driver while a game runs.
+    /// The battery's charge state, from Windows, every 30 s (12.2.1).
+    fn session_extras(&mut self, now: Ms, sample: &SensorSample) -> Extras {
+        let (gpu_reasons, vram) = gpu_strain(sample);
+        let mut e = Extras { gpu_reasons, vram, ..Default::default() };
+        if now >= self.extras_due {
+            self.extras_due = now + EXTRAS_EVERY_MS;
+            (e.battery_pct, e.plugged, e.charging, e.battery_temp) = self.session_battery.get_or_insert_with(Default::default).read();
+        }
+        e
     }
 
     /// One step of the adaptive engine for the running session.
     pub fn adjust_session(&mut self, now: Ms) -> Result<(), String> {
         let Some(mut s) = self.auto_session.clone() else { return Ok(()) };
         if !s.adaptive {
-            self.sensor_status("Fixed profile | no sensor polling");
+            // A fixed profile needs no readings. HWiNFO's, when it runs, still go into the
+            // session report (12.1.0), with the GPU's strain and the battery (12.2.0).
+            let (sample, err) = hwinfo::live_sensors(unix_secs(now));
+            if err.is_none() {
+                let e = self.session_extras(now, &sample);
+                if let Some(r) = self.report.as_mut() {
+                    r.add(&sample, s.target[0], &e);
+                }
+                self.sensor_status("Fixed profile | HWiNFO read for the session report");
+            } else {
+                self.sensor_status("Fixed profile | no sensor polling");
+            }
             return Ok(());
         }
         if !on_ac() {
@@ -436,6 +525,29 @@ impl App {
         if self.adaptive_game.as_ref() != Some(&id) {
             self.close_windows_sensors();
             self.adaptive = ThermalController::default();
+            // What a cut bought in this game's earlier sessions (12.3.0).
+            if let Some((b, little, kept)) = game_cuts_little(&self.reports, &s.game) {
+                self.adaptive.weak_cuts = little;
+                logf!(
+                    "Adaptive: in earlier {} sessions each 100 MHz of cap bought {:.2} C (within {:.2}) and {:.2} W at the same GPU power, and the GPU drew {:.0}% of the power of both ({} readings at {} caps). {}",
+                    s.game,
+                    b.degrees,
+                    2.0 * b.se,
+                    b.watts,
+                    100.0 * b.gpu_share,
+                    b.n,
+                    b.caps,
+                    if little {
+                        format!(
+                            "Cuts buy little here{}: while the GPU makes most of the heat, the cap holds and gives back speed it took, 100 MHz a minute; it still cuts from {} C, with throttling or on a spike, and after a short burst speed comes back only to 100 MHz below it for 15 min or more.",
+                            if kept { " (kept from earlier sessions: the estimate is still under 0.25 C, only its range grew)" } else { "" },
+                            s.target_temp as f64 + GUARD_MARGIN
+                        )
+                    } else {
+                        "Cuts as usual.".to_string()
+                    }
+                );
+            }
             self.adaptive_stats = SessionStats::default();
             self.adaptive_clocks = ClockCheck::default();
             self.adaptive_wait_since = None;
@@ -450,18 +562,20 @@ impl App {
         // thermal zone calibrated against HWiNFO in an earlier session.
         let (mut sample, hw_err) = hwinfo::live_sensors(unix_secs(now));
         let pdh = self.session_pdh.get_or_insert_with(PdhQuery::open);
-        let mut win = pdh.read();
+        let win = pdh.read();
         let (source, estimate) = pick_source(hw_err.as_ref(), &self.saved.sensor_cal, &win);
         if source == SOURCE_NONE {
-            let running = process_info().map(|(n, _)| !n.is_empty()).unwrap_or(false);
-            let why = wait_reason(running, hw_err.as_ref(), &self.saved.sensor_cal, &self.missing_hwinfo());
+            let found = process_info().ok().filter(|(n, _)| !n.is_empty());
+            let starting = hwinfo_starting(found.as_ref().and_then(|(_, pid)| process_age(*pid)), self.owned.started_secs());
+            let why = wait_reason(found.is_some(), hw_err.as_ref(), &self.saved.sensor_cal, &self.missing_hwinfo(), starting);
             self.adaptive_stats.wait(&why);
             let since = *self.adaptive_wait_since.get_or_insert(now);
             if why != self.adaptive_wait_logged {
                 self.adaptive_wait_logged = why.clone();
                 logf!("Adaptive has no temperature data: {why}. The fixed cap stays applied.");
             }
-            if !self.adaptive_wait_notified && now - since >= 60_000 {
+            // No notice while HWiNFO is starting: it is no fault (12.5.0).
+            if !self.adaptive_wait_notified && now - since >= 60_000 && why != HWINFO_STARTING {
                 self.adaptive_wait_notified = true;
                 if s.notifications {
                     profile_notice(self, "Adaptive engine has no temperature data", &format!("{why}. The fixed cap stays applied."));
@@ -472,9 +586,9 @@ impl App {
             return Ok(());
         }
         if source == SOURCE_WINDOWS {
-            let gpu = self.session_gpu.get_or_insert_with(Nvml::open);
-            gpu.read(&mut win);
-            sample = SensorSample { poll: unix_secs(now), temp: estimate, watts: f64::NAN, gpu: win.gpu_temp, gpu_usage: win.gpu_load, fps: f64::NAN, p_clock: f64::NAN, e_clock: f64::NAN, ..Default::default() };
+            // The calibrated Windows sensor only: no call into the NVIDIA driver while a game
+            // runs (12.3.1), so the GPU's readings stay unknown on this path.
+            sample = SensorSample { poll: unix_secs(now), temp: estimate, watts: f64::NAN, gpu: f64::NAN, gpu_usage: f64::NAN, gpu_watts: f64::NAN, fps: f64::NAN, p_clock: f64::NAN, e_clock: f64::NAN, ..Default::default() };
         }
         self.last_session_sample = Some(sample.clone());
         if self.adaptive_wait_since.is_some() {
@@ -483,6 +597,10 @@ impl App {
             self.adaptive_wait_logged.clear();
         }
         self.adaptive_stats.add(&sample, s.target[0], s.floor, s.target[3], &s.game, source);
+        let e = self.session_extras(now, &sample);
+        if let Some(r) = self.report.as_mut() {
+            r.add(&sample, s.target[0], &e);
+        }
         if source == SOURCE_HWINFO && self.types.detected {
             let (p, e) = I7_13700H.core_limits(s.target[0], s.target[1], s.target[2]);
             self.adaptive_clocks.add(&sample, p, e, I7_13700H.bus_mhz);
@@ -507,12 +625,13 @@ impl App {
             self.auto_session = Some(s.clone());
             let epp = if s.epp_assist > 0 && v[3] != old[3] { format!(" | EPP {} -> {}", old[3], v[3]) } else { String::new() };
             logf!(
-                "Adaptive change: {} -> {} MHz ({}) | CPU {:.0} C, 20 s average {:.1} C, throttling {:.0}% | package {}{} | source {source}",
+                "Adaptive change: {} -> {} MHz ({}) | CPU {:.0} C, 20 s average {:.1} C, 3 min average {:.1} C, throttling {:.0}% | package {}{} | source {source}",
                 old[0],
                 v[0],
                 dec.reason,
                 sample.temp,
                 dec.filtered,
+                dec.comfort,
                 100.0 * dec.duty,
                 metric(sample.watts, |w| format!("{w:.1} W")),
                 epp
@@ -533,9 +652,10 @@ impl App {
             );
         } else {
             status += &format!(
-                " | CPU {:.0} °C, average {:.1} | throttling {:.0}% | {} | GPU {} | FPS {}{}",
+                " | CPU {:.0} °C, average {:.1}, 3 min {:.1} | throttling {:.0}% | {} | GPU {} | FPS {}{}",
                 sample.temp,
                 dec.filtered,
+                dec.comfort,
                 100.0 * dec.duty,
                 metric(sample.watts, |w| format!("{w:.1} W")),
                 metric(sample.gpu, |g| format!("{g:.0} °C")),
@@ -545,6 +665,46 @@ impl App {
         }
         if dec.fresh && dec.recovering {
             self.adaptive_stats.recovery(dec.best);
+        }
+        if dec.held {
+            self.adaptive_stats.held();
+        }
+        if dec.fresh {
+            self.adaptive_stats.limit(dec.limit, dec.limit_note);
+        }
+        match dec.paused {
+            "" => {}
+            why => logf!(
+                "Adaptive: hold paused, cutting as usual: {}",
+                match why {
+                    "spike" => format!("a {:.0} C reading", sample.temp),
+                    "throttling" => format!("throttling in {:.0}% of readings", 100.0 * dec.duty),
+                    _ => format!("20 s average {:.1} C, {:.0} C above the target", dec.filtered, GUARD_MARGIN),
+                }
+            ),
+        }
+        let clock = |ms: Ms| format_clock(ms, utc_offset_min())[..5].to_string();
+        let minutes = |ms: Ms| ms / 60_000;
+        match dec.limit_note {
+            "burst" => logf!(
+                "Adaptive: short burst at {} ({:.0} C, 3 min average {:.1} C): speed comes back only up to {} until {}, {} min without another (bursts peak higher at a higher cap)",
+                cap_name(old[0]),
+                sample.temp,
+                dec.comfort,
+                cap_name(dec.limit),
+                clock(dec.limit_until),
+                minutes(dec.limit_wait)
+            ),
+            "lower" => logf!("Adaptive: another short burst, at {}: the limit goes down to {} until {}, {} min without another", cap_name(old[0]), cap_name(dec.limit), clock(dec.limit_until), minutes(dec.limit_wait)),
+            "again" => logf!(
+                "Adaptive: another short burst, at {}: the limit stays at {}, as low as it goes (300 MHz below the profile's cap), until {}",
+                cap_name(old[0]),
+                cap_name(dec.limit),
+                clock(dec.limit_until)
+            ),
+            "raised" if dec.limit == 0 => logf!("Adaptive: no short burst for {} min: speed may come back up to the profile's {}", minutes(dec.limit_wait), cap_name(s.upper)),
+            "raised" => logf!("Adaptive: no short burst for {} min: the limit rises to {} until {}", minutes(dec.limit_wait), cap_name(dec.limit), clock(dec.limit_until)),
+            _ => {}
         }
         if dec.reason == "recovery-start" {
             logf!(
@@ -556,6 +716,8 @@ impl App {
         }
         if dec.recovering {
             status += &format!(" | speed recovery (best {:.1} °C at min cap)", dec.best);
+        } else if dec.held {
+            status += &format!(" | cap held: cuts buy little here (CPU {:.0} W, GPU {:.0} W)", dec.cpu_w, dec.gpu_w);
         } else if s.target[0] <= s.floor && dec.fresh && dec.error > CTL_DEAD_DOWN {
             status += " | at minimum cap";
             if !self.warned_floor {
@@ -570,6 +732,9 @@ impl App {
                     logf!("Adaptive: at the minimum cap, {:.1} C average without throttling: the target is out of reach; speed recovery starts if this holds for two minutes", dec.filtered);
                 }
             }
+        }
+        if dec.limit > 0 {
+            status += &format!(" | after a short burst: up to {} until {}", cap_name(dec.limit), clock(dec.limit_until));
         }
         self.sensor_status(status);
         Ok(())
@@ -965,10 +1130,7 @@ impl App {
                 q.read()
             }
         };
-        match &self.session_gpu {
-            Some(g) => g.read(&mut c.win),
-            None => Nvml::open().read(&mut c.win),
-        }
+        Nvml::open().read(&mut c.win);
         c
     }
 
@@ -1010,4 +1172,17 @@ impl App {
 /// Go's %v of a []uint32 slice: "[3500 3500 2]".
 pub fn go_values(v: &[u32]) -> String {
     format!("[{}]", v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" "))
+}
+
+/// How often a session reads the battery's charge state (12.2.1).
+const EXTRAS_EVERY_MS: Ms = 30_000;
+
+/// Where the session reports are kept (12.1.0).
+fn reports_path() -> std::path::PathBuf {
+    crate::win::app::root().join("session-reports.json")
+}
+
+/// The alerts told after sessions, until they clear (12.3.0).
+fn alerts_path() -> std::path::PathBuf {
+    crate::win::app::root().join("health-alerts.json")
 }

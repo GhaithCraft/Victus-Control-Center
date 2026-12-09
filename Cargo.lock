@@ -299,7 +299,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "victus-control-center"
-version = "12.0.7"
+version = "12.5.0"
 dependencies = [
  "fontdue",
  "serde",

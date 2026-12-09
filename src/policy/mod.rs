@@ -18,6 +18,9 @@ pub mod power;
 pub mod protected;
 pub mod sample;
 pub mod selection;
+pub mod health;
+pub mod session_report;
+pub mod setup_check;
 pub mod sensors;
 pub mod thermal;
 

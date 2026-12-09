@@ -4,6 +4,11 @@
 //! path run without HWiNFO. Not part of the program.
 //!
 //! fake_hwinfo <samples.csv> [process name for the PresentMon group] [freeze]
+//! The CSV's columns: t,temp,watts,throttle,gpu_temp,gpu_load,fps,fps_process,p_clock,e_clock,
+//! and optionally gpu_watts (published as the GPU's "GPU Power", 12.1.0), gpu_hotspot ("GPU Hot
+//! Spot Temperature", 12.2.0), then gpu_limit_power and gpu_limit_thermal (0 or 1, "Performance
+//! Limit - Power" and "- Thermal"), vram_mb ("GPU Memory Allocated") and vram_pct ("GPU Memory
+//! Usage"), 12.3.1.
 //! fake_hwinfo idle        runs without sharing anything (name the exe HWiNFO64.exe to test that)
 //! "freeze" publishes the first row once and never updates it (stale data).
 
@@ -46,7 +51,7 @@ fn main() {
         for r in rows.iter().cycle() {
             // t,temp,watts,throttle,gpu_temp,gpu_load,fps,fps_process,p_clock,e_clock
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
-            let readings = [
+            let mut readings = vec![
                 Reading(0, "CPU Package", DEG_C, r[1] - 1.0),
                 Reading(0, "Core Max", DEG_C, r[1]),
                 Reading(0, "Core Thermal Throttling", b"Yes/No", r[3]),
@@ -57,6 +62,22 @@ fn main() {
                 Reading(4, "P-core 0 Clock", b"MHz", r[8]),
                 Reading(4, "E-core 6 Clock", b"MHz", r[9]),
             ];
+            if let Some(&w) = r.get(10).filter(|w| w.is_finite()) {
+                readings.push(Reading(1, "GPU Power", b"W", w));
+            }
+            if let Some(&t) = r.get(11).filter(|t| t.is_finite()) {
+                readings.push(Reading(1, "GPU Hot Spot Temperature", DEG_C, t));
+            }
+            for (i, label, unit) in [
+                (12, "Performance Limit - Power", &b"Yes/No"[..]),
+                (13, "Performance Limit - Thermal", &b"Yes/No"[..]),
+                (14, "GPU Memory Allocated", &b"MB"[..]),
+                (15, "GPU Memory Usage", &b"%"[..]),
+            ] {
+                if let Some(&v) = r.get(i).filter(|v| v.is_finite()) {
+                    readings.push(Reading(1, label, unit, v));
+                }
+            }
             let image = layout(now, b"HWiS", 2, 392, 460, &groups, &readings);
             WaitForSingleObject(mutex, INFINITE);
             std::ptr::copy_nonoverlapping(image.as_ptr(), view.Value as *mut u8, image.len().min(SIZE));

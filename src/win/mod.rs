@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod auto;
+pub mod battery;
 pub mod builtin;
 pub mod device;
 pub mod display_off;
@@ -13,6 +14,7 @@ pub mod hwinfo;
 #[cfg(feature = "setup")]
 pub mod install;
 pub mod power;
+pub mod setup_check;
 pub mod sys;
 pub mod window;
 #[cfg(feature = "setup")]

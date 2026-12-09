@@ -202,7 +202,7 @@ pub fn used_len(b: &[u8]) -> Option<usize> {
 /// what was read even when an error says it cannot be used.
 pub fn read_sensors(b: &[u8], now: i64, mut t: Option<&mut SensorTrace>) -> (SensorSample, Option<SmError>) {
     let nan = f64::NAN;
-    let mut s = SensorSample { temp: nan, watts: nan, gpu: nan, fps: nan, gpu_usage: nan, p_clock: nan, e_clock: nan, ..Default::default() };
+    let mut s = SensorSample { temp: nan, watts: nan, gpu: nan, fps: nan, gpu_usage: nan, gpu_watts: nan, gpu_hotspot: nan, p_clock: nan, e_clock: nan, ..Default::default() };
     if b.len() < HW_HEADER_SIZE {
         return (s, Some(SmError::Truncated));
     }
@@ -300,6 +300,34 @@ pub fn read_sensors(b: &[u8], now: i64, mut t: Option<&mut SensorTrace>) -> (Sen
         if gpu && l == "gpu temperature" && finite(v, 0.0, 120.0) && unit.ends_with('c') {
             role = "gpu-temp";
             s.gpu = v;
+        }
+        // The GPU's hot spot for session reports (12.2.0), where HWiNFO shows it.
+        if gpu && l == "gpu hot spot temperature" && finite(v, 0.0, 150.0) && unit.ends_with('c') {
+            role = "gpu-hotspot";
+            s.gpu_hotspot = v;
+        }
+        // The GPU's limits and video memory for session reports (12.3.1), from what HWiNFO
+        // reads anyway: this program makes no calls into the NVIDIA driver while a game runs.
+        if gpu && l == "performance limit - power" && finite(v, 0.0, 1.0) {
+            role = "gpu-limit-power";
+            s.gpu_limit_power = Some(v > 0.0);
+        }
+        if gpu && l == "performance limit - thermal" && finite(v, 0.0, 1.0) {
+            role = "gpu-limit-heat";
+            s.gpu_limit_heat = Some(v > 0.0);
+        }
+        if gpu && l == "gpu memory allocated" && unit == "mb" && finite(v, 1.0, 1_000_000.0) {
+            role = "vram-mb";
+            s.vram_mb = Some(v);
+        }
+        if gpu && l == "gpu memory usage" && unit == "%" && finite(v, 0.1, 100.0) {
+            role = "vram-pct";
+            s.vram_pct = Some(v);
+        }
+        // GPU power for session reports: "GPU Power", else the board's total.
+        if gpu && (l == "gpu power" || (l == "total board power" && s.gpu_watts.is_nan())) && unit == "w" && finite(v, 0.0, 400.0) {
+            role = "gpu-power";
+            s.gpu_watts = v;
         }
         // Prefer GPU Core Load (overall utilization); D3D Usage is a fallback.
         if gpu && (l == "gpu core load" || (l == "gpu d3d usage" && !core_load)) && finite(v, 0.0, 100.0) {
@@ -507,7 +535,46 @@ mod tests {
     }
 
     #[test]
+    fn sensor_gpu_limits_and_memory() {
+        // 12.3.1: the GPU's limits and video memory, as HWiNFO shows them, only from the GPU's
+        // group: the session report needs no call into the NVIDIA driver.
+        let read = |rs: Vec<Reading>| {
+            let mut all = vec![Reading(0, "CPU Package", DEG_C, 80.0)];
+            all.extend(rs);
+            parse_sensors(&layout(NOW, b"HWiS", 2, 392, 460, &LIVE_GROUPS[..2], &all), NOW).unwrap()
+        };
+        let s = read(vec![
+            Reading(1, "Performance Limit - Power", b"Yes/No", 1.0),
+            Reading(1, "Performance Limit - Thermal", b"Yes/No", 0.0),
+            Reading(1, "GPU Memory Allocated", b"MB", 7_700.0),
+            Reading(1, "GPU Memory Usage", b"%", 94.0),
+        ]);
+        assert_eq!((s.gpu_limit_power, s.gpu_limit_heat, s.vram_mb, s.vram_pct), (Some(true), Some(false), Some(7_700.0), Some(94.0)));
+        let none = read(vec![Reading(0, "Performance Limit - Power", b"Yes/No", 1.0), Reading(1, "GPU Memory Allocated", b"%", 50.0)]);
+        assert_eq!((none.gpu_limit_power, none.gpu_limit_heat, none.vram_mb, none.vram_pct), (None, None, None, None));
+    }
+
+    #[test]
     fn sensor_gpu_load_prefers_core_load() {
+        // GPU power (12.1.0): "GPU Power", else the board's total; either order.
+        let power = |gpu: Vec<Reading>| {
+            let mut rs = vec![Reading(0, "CPU Package", DEG_C, 80.0)];
+            rs.extend(gpu);
+            parse_sensors(&layout(NOW, b"HWiS", 2, 392, 460, &LIVE_GROUPS[..2], &rs), NOW).unwrap().gpu_watts
+        };
+        assert_eq!(power(vec![Reading(1, "GPU Power", b"W", 85.0), Reading(1, "Total Board Power", b"W", 95.0)]), 85.0);
+        assert_eq!(power(vec![Reading(1, "Total Board Power", b"W", 95.0), Reading(1, "GPU Power", b"W", 85.0)]), 85.0);
+        assert_eq!(power(vec![Reading(1, "Total Board Power", b"W", 95.0)]), 95.0);
+        assert!(power(vec![Reading(1, "GPU Temperature", DEG_C, 70.0)]).is_nan());
+        // The GPU's hot spot (12.2.0), only from the GPU's group.
+        let hot = |rs: Vec<Reading>| {
+            let mut all = vec![Reading(0, "CPU Package", DEG_C, 80.0)];
+            all.extend(rs);
+            parse_sensors(&layout(NOW, b"HWiS", 2, 392, 460, &LIVE_GROUPS[..2], &all), NOW).unwrap().gpu_hotspot
+        };
+        assert_eq!(hot(vec![Reading(1, "GPU Temperature", DEG_C, 70.0), Reading(1, "GPU Hot Spot Temperature", DEG_C, 81.5)]), 81.5);
+        assert!(hot(vec![Reading(1, "GPU Temperature", DEG_C, 70.0)]).is_nan());
+        assert!(hot(vec![Reading(0, "GPU Hot Spot Temperature", DEG_C, 81.5)]).is_nan());
         for order in [[Reading(1, "GPU Core Load", b"%", 94.0), Reading(1, "GPU D3D Usage", b"%", 70.0)], [Reading(1, "GPU D3D Usage", b"%", 70.0), Reading(1, "GPU Core Load", b"%", 94.0)]] {
             let mut rs = vec![Reading(0, "CPU Package", DEG_C, 80.0)];
             rs.extend(order);

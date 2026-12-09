@@ -127,6 +127,20 @@ pub fn process_info() -> Result<(String, u32), String> {
     }
 }
 
+/// Seconds since a process started (None if that cannot be read).
+pub fn process_age(pid: u32) -> Option<i64> {
+    unsafe {
+        let h = Handle::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid))?;
+        let (mut c, mut e, mut k, mut u, mut now): (FILETIME, FILETIME, FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
+        if GetProcessTimes(h.0, &mut c, &mut e, &mut k, &mut u) == 0 {
+            return None;
+        }
+        windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut now);
+        let ft = |f: &FILETIME| ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64;
+        Some((ft(&now) - ft(&c)) / 10_000_000)
+    }
+}
+
 /// Full path of a process's executable ("" if it cannot be read).
 pub fn process_path(pid: u32) -> String {
     unsafe {
@@ -212,6 +226,8 @@ fn parent_dir(path: &str) -> String {
 pub struct Owned {
     process: Option<Handle>,
     pid: u32,
+    /// When this program last started it.
+    started: Option<std::time::Instant>,
 }
 
 impl Owned {
@@ -237,13 +253,20 @@ impl Owned {
                 let h = shell_start(path).map_err(|err| format!("{}; the Windows shell could not start it either: {err}", errno(e)))?;
                 self.pid = GetProcessId(h.0);
                 self.process = Some(h);
+                self.started = Some(std::time::Instant::now());
                 return Ok(Some(format!("Start HWiNFO: started through the Windows shell (a direct start needs elevation handling): {path}")));
             }
             CloseHandle(pi.hThread);
             self.process = Handle::new(pi.hProcess);
             self.pid = pi.dwProcessId;
+            self.started = Some(std::time::Instant::now());
             Ok(None)
         }
+    }
+
+    /// Seconds since this program last started HWiNFO.
+    pub fn started_secs(&self) -> Option<i64> {
+        self.started.map(|t| t.elapsed().as_secs() as i64)
     }
 
     /// Whether the copy this program started is still running.

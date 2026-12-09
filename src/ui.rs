@@ -4,12 +4,15 @@
 //!
 //! Every control of the Go program (11.11.3) is here, grouped by page:
 //! Overview, Sleep guard (panel 01), Games (02), Game profile (04 + 05), CPU power (03),
-//! Sensors (HWiNFO, checks, calibration) and Events (events.log).
+//! Sensors (HWiNFO, checks, calibration), System (the setup check, 12.1.0), Health (what games
+//! cost the laptop, 12.2.0) and Events (events.log).
 
 use crate::draw::palette::*;
 use crate::draw::{icon, rect, Align, Cmd, Color, Rect, GAUGE_MAX, GAUGE_MIN, GAUGE_START, GAUGE_SWEEP, ICON};
 use crate::forms::{Field, ProfileForm, PRESETS};
 use crate::policy::cpu_topology::CoreTypes;
+use crate::policy::health::{Health, Mark};
+use crate::policy::setup_check::{row, Baseline, Fact, Status};
 
 pub const WIDTH: f32 = 1160.0;
 pub const HEIGHT: f32 = 720.0;
@@ -31,12 +34,14 @@ pub enum Page {
     Guard,
     Games,
     Profile,
+    Health,
     Cpu,
     Sensors,
+    System,
     Events,
 }
 
-pub const PAGES: [Page; 7] = [Page::Overview, Page::Guard, Page::Games, Page::Profile, Page::Cpu, Page::Sensors, Page::Events];
+pub const PAGES: [Page; 9] = [Page::Overview, Page::Guard, Page::Games, Page::Profile, Page::Health, Page::Cpu, Page::Sensors, Page::System, Page::Events];
 
 impl Page {
     pub fn title(self) -> &'static str {
@@ -45,8 +50,10 @@ impl Page {
             Page::Guard => "Sleep guard",
             Page::Games => "Games",
             Page::Profile => "Game profile",
+            Page::Health => "Health",
             Page::Cpu => "CPU power",
             Page::Sensors => "Sensors",
+            Page::System => "System",
             Page::Events => "Events",
         }
     }
@@ -56,8 +63,10 @@ impl Page {
             Page::Guard => "USB mice are switched off while the display is off or Windows sleeps",
             Page::Games => "Your games, and the automatic CPU profile while one runs",
             Page::Profile => "What Auto applies while a listed game runs",
+            Page::Health => "What your games cost the laptop: comfort, the GPU, cooling over time, the battery",
             Page::Cpu => "Manual CPU profiles in the Windows Balanced plan",
             Page::Sensors => "HWiNFO and the Windows sensors the adaptive engine uses",
+            Page::System => "Checks your Windows and GPU setup against the one you saved; changes nothing",
             Page::Events => "What the program did (events.log), newest last",
         }
     }
@@ -86,6 +95,8 @@ pub enum Btn {
     ChooseHwinfo,
     TestHwinfo,
     CheckSensors,
+    CheckSetup,
+    SaveSetup,
     ReloadEvents,
     OpenFolder,
 }
@@ -176,6 +187,35 @@ pub struct LiveView {
     pub cap_note: String,
 }
 
+/// One fact on the System page: what it is, what it is now, and how it compares with your
+/// saved setup (12.1.0).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SetupRow {
+    pub label: String,
+    pub value: String,
+    /// "As saved", "Changed", "Not saved", "Info" or "Unknown".
+    pub status: String,
+    pub tone: Tone,
+    /// The value is why it could not be read.
+    pub dim: bool,
+}
+
+/// The System page's rows for the facts a check read.
+pub fn setup_rows(facts: &[Fact], b: &Baseline) -> Vec<SetupRow> {
+    facts
+        .iter()
+        .map(|f| {
+            let (value, word, st) = row(f, b);
+            let tone = match st {
+                Status::Same => Tone::Good,
+                Status::Changed(_) => Tone::Warn,
+                _ => Tone::Neutral,
+            };
+            SetupRow { label: f.label.to_string(), value, status: word.to_string(), tone, dim: matches!(st, Status::Unknown(_)) }
+        })
+        .collect()
+}
+
 /// Everything the window shows, prepared by the program.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct View {
@@ -202,6 +242,8 @@ pub struct View {
     pub selected_game: Option<usize>,
     /// What the selected game uses ("Its own profile: ..." / "The global profile").
     pub selected_note: String,
+    /// The selected game's last session report: a heading and two lines (12.1.0).
+    pub selected_report: [String; 3],
     // Profile editor
     pub form: ProfileForm,
     pub types: CoreTypes,
@@ -219,6 +261,20 @@ pub struct View {
     pub hwinfo_start: usize,
     pub check_note: String,
     pub calibration: String,
+    // System (12.1.0)
+    /// The setup check's facts, in order; empty before the first check.
+    pub setup_rows: Vec<SetupRow>,
+    /// When it was saved and checked, and what changed.
+    pub setup_note: String,
+    /// Whether a setup is saved (until it is, saving is the main button).
+    pub setup_saved: bool,
+    /// A change you were told about is still there (a dot by System in the navigation).
+    pub setup_drift: bool,
+    /// The program's own CPU and memory use, and how it was measured.
+    pub own_use: String,
+    pub own_note: String,
+    // Health (12.2.0)
+    pub health: Health,
     // Overview and events
     pub live: LiveView,
     pub events: Vec<String>,
@@ -540,6 +596,19 @@ fn glyph(c: &mut Vec<Cmd>, page: Page, x: f32, y: f32, color: Color) {
             stroke(c, rect(7.0, 0.0, 6.0, 14.0), 3.0);
             c.push(Cmd::Circle { center: (x + 10.0, y + 15.5), radius: 4.0, color });
         }
+        Page::Health => {
+            let pts = [(0.0, 10.0), (5.0, 10.0), (8.0, 3.0), (12.0, 17.0), (15.0, 10.0), (20.0, 10.0)];
+            for w in pts.windows(2) {
+                line(c, w[0], w[1]);
+            }
+        }
+        Page::System => {
+            stroke(c, rect(0.0, 1.0, 20.0, 13.0), 2.5);
+            line(c, (10.0, 14.0), (10.0, 18.0));
+            line(c, (5.0, 18.5), (15.0, 18.5));
+            line(c, (6.0, 7.5), (9.0, 10.5));
+            line(c, (9.0, 10.5), (14.5, 4.5));
+        }
         Page::Events => {
             for k in [2.0, 9.0, 16.0] {
                 c.push(Cmd::Circle { center: (x + 2.0, y + k), radius: 1.6, color });
@@ -568,6 +637,9 @@ fn sidebar(p: &mut P, v: &View) {
         let color = if on { ACCENT } else { MUTED };
         glyph(&mut p.c, pg, r.x + 18.0, r.y + 10.0, color);
         p.text(rect(r.x + 50.0, r.y, r.w - 60.0, r.h), pg.title(), 13.5, on, if on { TEXT } else { BODY }, Align::Left);
+        if pg == Page::System && v.setup_drift {
+            p.c.push(Cmd::Circle { center: (r.x + r.w - 20.0, r.y + r.h / 2.0), radius: 4.0, color: WARM });
+        }
         p.hit(r, a);
     }
     // The guard's state, always visible.
@@ -615,8 +687,10 @@ pub fn build(v: &View, ui: &Ui) -> Frame {
         Page::Guard => guard(&mut p, v),
         Page::Games => games(&mut p, v),
         Page::Profile => profile(&mut p, v),
+        Page::Health => health(&mut p, v),
         Page::Cpu => cpu(&mut p, v),
         Page::Sensors => sensors(&mut p, v),
+        Page::System => system(&mut p, v),
         Page::Events => events(&mut p, v),
     }
     p.overlay(v);
@@ -779,7 +853,7 @@ fn live(p: &mut P, v: &View) {
     if l.points.is_empty() {
         let r = rect(plot.x + plot.w / 2.0 - 210.0, plot.y + plot.h / 2.0 - 16.0, 420.0, 32.0);
         p.fill(r, 10.0, CARD);
-        p.text(r, "Readings appear here while this window is open", 12.0, false, MUTED, Align::Center);
+        p.text(r, "Readings appear here while this window is in view", 12.0, false, MUTED, Align::Center);
     }
 }
 
@@ -837,7 +911,13 @@ fn games(p: &mut P, v: &View) {
         None => ("None selected".to_string(), MUTED),
     };
     p.text(rect(c.x + 20.0, c.y + 40.0, c.w - 40.0, 28.0), name, 16.0, true, nc, Align::Left);
-    p.para(rect(c.x + 20.0, c.y + 76.0, c.w - 40.0, 140.0), v.selected_note.clone(), 12.0, BODY);
+    p.para(rect(c.x + 20.0, c.y + 76.0, c.w - 40.0, 58.0), v.selected_note.clone(), 12.0, BODY);
+    let [head, temps, perf] = &v.selected_report;
+    if !head.is_empty() {
+        p.text(rect(c.x + 20.0, c.y + 140.0, c.w - 40.0, 18.0), head.clone(), 11.5, true, TEXT, Align::Left);
+        p.text(rect(c.x + 20.0, c.y + 160.0, c.w - 40.0, 18.0), temps.clone(), 11.5, false, BODY, Align::Left);
+        p.para(rect(c.x + 20.0, c.y + 180.0, c.w - 40.0, 48.0), perf.clone(), 11.5, BODY);
+    }
     p.button(rect(c.x + 20.0, c.y + 238.0, 200.0, 40.0), "Edit its profile", Kind::Normal, Act::Btn(Btn::EditGame));
 
     let c = rect(X0 + 556.0, 400.0, 348.0, 300.0);
@@ -878,7 +958,7 @@ fn profile(p: &mut P, v: &View) {
     field(p, v, Field::Assist, x1, c.y + 184.0, w);
     field(p, v, Field::Class1Cap, x2, c.y + 184.0, w);
     field(p, v, Field::Class1Epp, x1, c.y + 258.0, w);
-    p.para(rect(x2, c.y + 244.0, w, 70.0), "Keeps the CPU near the target by moving the cap between the minimum and the profile's cap.", 10.5, MUTED);
+    p.para(rect(x2, c.y + 244.0, w, 70.0), "Holds the target on a 3-minute average, so a battle keeps its speed; cuts at once 5 °C above it or when the CPU throttles, and stays 100 MHz lower after a short burst.", 10.5, MUTED);
 
     let c = rect(X0, 568.0, CW, 132.0);
     p.card(c, "SAVE");
@@ -953,6 +1033,119 @@ fn sensors(p: &mut P, v: &View) {
     p.para(rect(c.x + 20.0, c.y + 40.0, c.w - 40.0, 82.0), v.sensor_status.clone(), 12.5, TEXT);
 }
 
+fn mark_color(m: Mark) -> Color {
+    match m {
+        Mark::Neutral => TEXT,
+        Mark::Good => COOL,
+        Mark::Watch => WARM,
+        Mark::Look => HOT,
+    }
+}
+
+/// A Health card: heading, label/value rows from `y`, and the note below them.
+fn health_card(p: &mut P, c: Rect, title: &str, card: &crate::policy::health::Card, y: f32) -> f32 {
+    p.card(c, title);
+    p.text(rect(c.x + 20.0, c.y + 36.0, c.w - 40.0, 22.0), card.head.clone(), 13.5, true, mark_color(card.mark), Align::Left);
+    let mut y = y;
+    for (label, value) in card.rows.iter().take(6) {
+        p.text(rect(c.x + 20.0, y, 108.0, 19.0), label.clone(), 11.0, false, MUTED, Align::Left);
+        p.text(rect(c.x + 130.0, y, c.w - 150.0, 19.0), value.clone(), 11.5, false, TEXT, Align::Left);
+        y += 19.0;
+    }
+    y
+}
+
+fn health(p: &mut P, v: &View) {
+    let h = &v.health;
+    let bar = rect(X0, 84.0, CW, 52.0);
+    p.card(bar, "");
+    let name = if h.game.is_empty() { "No game chosen".to_string() } else { h.game.clone() };
+    p.text(rect(bar.x + 20.0, bar.y, 300.0, bar.h), name, 15.0, true, TEXT, Align::Left);
+    p.text(rect(bar.x + 330.0, bar.y, 290.0, bar.h), h.scope.clone(), 11.5, false, MUTED, Align::Left);
+    let value = if v.selected_game.is_some() { drop_value(v, Drop::Game) } else if h.game.is_empty() { ("Choose a game".into(), false) } else { (h.game.clone(), true) };
+    p.dropdown(rect(bar.x + bar.w - 280.0, bar.y + 8.0, 260.0, 36.0), "", value, Drop::Game);
+
+    let (w, hh) = (444.0, 268.0);
+    let (top, low) = (148.0, 148.0 + hh + 16.0);
+    let c = rect(X0, top, w, hh);
+    let y = health_card(p, c, "LAST SESSION", &h.last, c.y + 66.0);
+    p.para(rect(c.x + 20.0, y + 6.0, c.w - 40.0, c.y + c.h - y - 14.0), h.last.note.clone(), 11.0, MUTED);
+
+    let c = rect(X0 + w + 16.0, top, w, hh);
+    health_card(p, c, "WHAT EACH CAP BUYS", &h.cost, c.y + 66.0);
+    let cols = [20.0, 104.0, 160.0, 226.0, 300.0];
+    let mut y = c.y + 64.0;
+    if !h.cost_table.is_empty() {
+        for (k, head) in ["Cap", "FPS", "CPU", "CPU °C", "GPU-bound"].iter().enumerate() {
+            p.text(rect(c.x + cols[k], y, 100.0, 18.0), *head, 10.5, false, MUTED, Align::Left);
+        }
+        y += 18.0;
+        for row in h.cost_table.iter().take(4) {
+            for (k, cell) in row.iter().enumerate() {
+                p.text(rect(c.x + cols[k], y, 100.0, 18.0), cell.clone(), 11.5, k == 0, TEXT, Align::Left);
+            }
+            y += 18.0;
+        }
+    }
+    p.para(rect(c.x + 20.0, y + 6.0, c.w - 40.0, c.y + c.h - y - 14.0), h.cost.note.clone(), 11.0, MUTED);
+
+    let c = rect(X0, low, w, hh);
+    let mut y = health_card(p, c, "COOLING OVER TIME", &h.cooling, c.y + 66.0);
+    if h.cooling_points.iter().any(|s| s.len() >= 2) {
+        let g = rect(c.x + 20.0, y + 8.0, c.w - 40.0, 52.0);
+        let to_y = |v: f64| g.y + g.h / 2.0 - (v as f32 / 0.3) * (g.h / 2.0);
+        p.c.push(Cmd::Line { from: (g.x, to_y(0.0)), to: (g.x + g.w, to_y(0.0)), width: 1.0, color: GRID, dashed: false });
+        p.c.push(Cmd::Line { from: (g.x, to_y(0.1)), to: (g.x + g.w, to_y(0.1)), width: 1.0, color: WARM.alpha(90), dashed: true });
+        for (s, color) in h.cooling_points.iter().zip([ACCENT, CAP]) {
+            let n = s.len();
+            for k in 1..n {
+                let x = |i: usize| g.x + g.w * i as f32 / (n - 1) as f32;
+                p.c.push(Cmd::Line { from: (x(k - 1), to_y(s[k - 1])), to: (x(k), to_y(s[k])), width: 1.6, color, dashed: false });
+            }
+        }
+        p.text(rect(g.x, to_y(0.1) - 14.0, 60.0, 12.0), "+10 %", 9.0, false, MUTED, Align::Left);
+        p.text(rect(g.x + g.w - 96.0, g.y - 2.0, 40.0, 14.0), "CPU", 9.5, true, ACCENT, Align::Right);
+        p.text(rect(g.x + g.w - 50.0, g.y - 2.0, 50.0, 14.0), "GPU", 9.5, true, CAP, Align::Right);
+        y = g.y + g.h;
+    }
+    p.para(rect(c.x + 20.0, y + 6.0, c.w - 40.0, c.y + c.h - y - 14.0), h.cooling.note.clone(), 11.0, MUTED);
+
+    let c = rect(X0 + w + 16.0, low, w, hh);
+    let y = health_card(p, c, "BATTERY WHILE PLAYING", &h.battery, c.y + 66.0);
+    p.para(rect(c.x + 20.0, y + 6.0, c.w - 40.0, c.y + c.h - y - 14.0), h.battery.note.clone(), 11.0, MUTED);
+}
+
+fn system(p: &mut P, v: &View) {
+    let c = rect(X0, 84.0, CW, 478.0);
+    p.card(c, "YOUR SETUP");
+    let (vx, sx) = (c.x + 300.0, c.x + c.w - 128.0);
+    if v.setup_rows.is_empty() {
+        p.text(rect(c.x + 20.0, c.y + 44.0, c.w - 40.0, 26.0), "Reading your setup...", 12.5, false, MUTED, Align::Left);
+    }
+    for (k, r) in v.setup_rows.iter().take(15).enumerate() {
+        let y = c.y + 40.0 + k as f32 * 24.0;
+        if k % 2 == 0 {
+            p.fill(rect(c.x + 12.0, y, c.w - 24.0, 24.0), 6.0, BG.alpha(110));
+        }
+        p.text(rect(c.x + 20.0, y, 272.0, 24.0), r.label.clone(), 12.0, false, BODY, Align::Left);
+        p.text(rect(vx, y, sx - vx - 12.0, 24.0), r.value.clone(), 12.0, r.tone == Tone::Warn, if r.dim { MUTED } else { TEXT }, Align::Left);
+        let color = tone_color(r.tone);
+        let pill = rect(sx, y + 3.0, 108.0, 18.0);
+        p.fill(pill, 9.0, color.alpha(34));
+        p.text(pill, r.status.clone(), 10.5, false, color, Align::Center);
+    }
+    let y = c.y + 420.0;
+    let (check, save) = if v.setup_saved { (Kind::Accent, Kind::Normal) } else { (Kind::Normal, Kind::Accent) };
+    p.button(rect(c.x + 20.0, y, 130.0, 38.0), "Check now", check, Act::Btn(Btn::CheckSetup));
+    p.button(rect(c.x + 160.0, y, 180.0, 38.0), "Save as my setup", save, Act::Btn(Btn::SaveSetup));
+    p.para(rect(c.x + 356.0, y - 4.0, c.w - 376.0, 48.0), v.setup_note.clone(), 11.5, BODY);
+
+    let c = rect(X0, 578.0, CW, 122.0);
+    p.card(c, "THIS PROGRAM");
+    p.text(rect(c.x + 20.0, c.y + 40.0, c.w - 40.0, 22.0), v.own_use.clone(), 13.5, true, TEXT, Align::Left);
+    p.para(rect(c.x + 20.0, c.y + 68.0, c.w - 40.0, 44.0), v.own_note.clone(), 11.5, MUTED);
+}
+
 fn events(p: &mut P, v: &View) {
     let c = rect(X0, 84.0, CW, 616.0);
     p.card(c, "EVENTS.LOG");
@@ -991,6 +1184,34 @@ pub mod tests {
             thermal_text: "Default / Work | no additional CPU frequency limit | boost: Aggressive".into(),
             preset: Some(0),
             hwinfo_start: 1,
+            setup_rows: (0..14)
+                .map(|k| SetupRow {
+                    label: format!("Setting {k}"),
+                    value: if k == 1 { "60 Hz (the screen offers up to 144 Hz)  ·  saved: 144 Hz".into() } else { "On".into() },
+                    status: if k == 1 { "Changed".into() } else { "As saved".into() },
+                    tone: if k == 1 { Tone::Warn } else { Tone::Good },
+                    dim: false,
+                })
+                .collect(),
+            setup_note: "Checked 08/12 15:31: 1 change since you saved your setup (08/12 15:30).".into(),
+            setup_saved: true,
+            setup_drift: true,
+            own_use: "0.05 % of the CPU on average since it started, 9.0 MB of memory".into(),
+            health: Health {
+                game: "rdr2.exe".into(),
+                scope: "7 sessions since 08/12".into(),
+                last: crate::policy::health::Card {
+                    head: "08/12 21:40 · 1 h 12 min · comfortable".into(),
+                    mark: Mark::Good,
+                    rows: vec![("CPU".into(), "72 °C (P95 76, max 78) · 41 W".into()), ("GPU held by".into(), "its power limit 62 %, heat 0 %".into())],
+                    note: "No sign of strain: no heat slowdown, and the power limit is normal under full load.".into(),
+                },
+                cost: crate::policy::health::Card { head: "Down to 3.1 GHz, no frames lost".into(), mark: Mark::Good, note: "A cap of 3.1 GHz for this game would likely keep the frames with less heat.".into(), ..Default::default() },
+                cost_table: vec![["3.4 GHz", "92", "44 W", "78 °C", "96 %"].map(String::from), ["3.1 GHz", "91", "36 W", "73 °C", "94 %"].map(String::from)],
+                cooling: crate::policy::health::Card { head: "Steady since 08/12".into(), mark: Mark::Good, rows: vec![("CPU".into(), "0.75 → 0.76 °C per W (+1 %)".into())], note: "The cooling does as well as at first.".into() },
+                cooling_points: [vec![0.0, 0.02, -0.01, 0.01], vec![0.0, 0.0, 0.01, 0.0]],
+                battery: crate::policy::health::Card { head: "Full and plugged in while you play".into(), mark: Mark::Watch, rows: vec![("Charge".into(), "100 % on average, full in 95 % of readings".into())], note: "Heat with a full charge wears a battery fastest.".into() },
+            },
             ..Default::default()
         }
     }
@@ -1061,6 +1282,8 @@ pub mod tests {
             Act::Btn(Btn::ChooseHwinfo),
             Act::Btn(Btn::TestHwinfo),
             Act::Btn(Btn::CheckSensors),
+            Act::Btn(Btn::CheckSetup),
+            Act::Btn(Btn::SaveSetup),
             Act::Open(Drop::Game),
             Act::Row(List::Games, 0),
         ];
@@ -1097,7 +1320,28 @@ pub mod tests {
         let t = texts(&f);
         assert!(t.contains(&"rdr2.exe".to_string()) && t.contains(&"3.4 GHz".to_string()));
         assert!(t.contains(&"Auto on".to_string()));
-        let f = build(&View { hotkeys_ok: false, ..v }, &Ui { page: Some(Page::Guard), ..Default::default() });
+        let f = build(&View { hotkeys_ok: false, ..v.clone() }, &Ui { page: Some(Page::Guard), ..Default::default() });
         assert!(texts(&f).iter().any(|s| s.contains("in use by another program")));
+        // The System page: every fact with its status, what changed, and the program's own use.
+        let f = build(&v, &Ui { page: Some(Page::System), ..Default::default() });
+        let t = texts(&f);
+        assert_eq!(t.iter().filter(|s| *s == "As saved").count(), 13);
+        assert!(t.iter().any(|s| s.contains("saved: 144 Hz")) && t.contains(&"Changed".to_string()));
+        assert!(t.iter().any(|s| s.starts_with("0.05 % of the CPU")));
+        // A change you were told about marks System in the navigation; before the first
+        // check the page says it is reading.
+        let dot = |f: &Frame| f.cmds.iter().any(|c| matches!(c, Cmd::Circle { color, .. } if *color == WARM));
+        assert!(dot(&f));
+        let quiet = build(&View { setup_drift: false, setup_rows: Vec::new(), ..v.clone() }, &Ui { page: Some(Page::System), ..Default::default() });
+        assert!(!dot(&quiet) && texts(&quiet).contains(&"Reading your setup...".to_string()));
+        // The Health page: the game, its cards, the table of caps, and the game selector.
+        let f = build(&v, &Ui { page: Some(Page::Health), ..Default::default() });
+        let t = texts(&f);
+        for s in ["rdr2.exe", "7 sessions since 08/12", "LAST SESSION", "Down to 3.1 GHz, no frames lost", "GPU-bound", "3.1 GHz", "Steady since 08/12", "Full and plugged in while you play"] {
+            assert!(t.contains(&s.to_string()), "{s} missing");
+        }
+        assert!(f.hits.iter().any(|(_, a)| *a == Act::Open(Drop::Game)));
+        // The cooling chart is drawn from its points.
+        assert!(f.cmds.iter().filter(|c| matches!(c, Cmd::Line { color, .. } if *color == ACCENT)).count() >= 3);
     }
 }

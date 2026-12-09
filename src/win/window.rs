@@ -31,7 +31,7 @@ use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Input::{GetRawInputData, GetRawInputDeviceInfoW, HRAWINPUT, RAWINPUTHEADER, RIDI_DEVICENAME, RID_HEADER, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
 use crate::policy::display_guard::{explains_wake, input_source, Ident, InputSource};
-use windows_sys::Win32::UI::Shell::{ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
+use windows_sys::Win32::UI::Shell::{ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const CLASS: &str = "VictusPointerGuardV11Window";
@@ -71,6 +71,8 @@ pub enum Event {
     Answer(Then, bool),
     GamePicked(Result<Option<String>, String>),
     HwinfoPicked(Result<Option<String>, String>),
+    /// The setup check's thread is done (12.1.0).
+    SetupChecked,
 }
 
 struct Gfx {
@@ -101,6 +103,47 @@ fn colorref(c: crate::draw::Color) -> u32 {
 
 pub(crate) fn visible(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+}
+
+/// Whether another program's full-screen window (a game) is in front of this one on its
+/// screen: the window cannot be seen then (12.2.1). The desktop and the taskbar cover the
+/// screen without hiding windows.
+pub(crate) fn covered(hwnd: HWND) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    full_screen_other(hwnd).is_some_and(|m| m == unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+}
+
+/// The monitor another program's foreground window covers whole (a game in full screen or in a
+/// borderless window), if any; the desktop and the taskbar do not count (12.3.0: the setup
+/// check waits for any such window, on any monitor).
+pub(crate) fn full_screen_other(hwnd: HWND) -> Option<windows_sys::Win32::Graphics::Gdi::HMONITOR> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowRect};
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() || fg == hwnd {
+            return None;
+        }
+        let mut class = [0u16; 32];
+        let n = GetClassNameW(fg, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
+        if matches!(String::from_utf16_lossy(&class[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return None;
+        }
+        let m = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+        if m.is_null() {
+            return None;
+        }
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        let mut r: RECT = zeroed();
+        let whole = GetMonitorInfoW(m, &mut mi) != 0
+            && GetWindowRect(fg, &mut r) != 0
+            && r.left <= mi.rcMonitor.left
+            && r.top <= mi.rcMonitor.top
+            && r.right >= mi.rcMonitor.right
+            && r.bottom >= mi.rcMonitor.bottom;
+        whole.then_some(m)
+    }
 }
 
 // ------------------------------------------------------------------ dispatch
@@ -179,6 +222,7 @@ fn handle(app: &mut App, ev: Event) {
             crate::win::app::TIMER_WAKE => app.wake_tick(),
             TIMER_HWINFO_TEST => app.hwinfo_test_tick(),
             TIMER_REFRESH => app.refresh_tick(),
+            crate::win::setup_check::TIMER_SETUP => app.setup_tick(),
             _ => {}
         },
         Event::Hotkey(id, lock) => app.shortcut(id, lock),
@@ -221,6 +265,7 @@ fn handle(app: &mut App, ev: Event) {
         Event::Answer(then, yes) => app.answered(then, yes),
         Event::GamePicked(r) => app.game_picked(r),
         Event::HwinfoPicked(r) => app.hwinfo_picked(r),
+        Event::SetupChecked => app.setup_checked(),
     }
 }
 
@@ -243,6 +288,7 @@ fn act(app: &mut App, a: Act) {
             match p {
                 Page::Events => app.load_events(),
                 Page::Cpu if !app.active => app.refresh_thermal(),
+                Page::System => app.check_setup_if_stale(),
                 _ => {}
             }
         }
@@ -262,6 +308,8 @@ fn act(app: &mut App, a: Act) {
             Btn::ChooseHwinfo => app.effects.push(Effect::PickHwinfo),
             Btn::TestHwinfo => app.hwinfo_test_command(),
             Btn::CheckSensors => app.hwinfo_check_command(),
+            Btn::CheckSetup => app.check_setup(),
+            Btn::SaveSetup => app.save_setup(),
             Btn::ReloadEvents => app.load_events(),
             Btn::OpenFolder => {
                 let root = root();
@@ -344,6 +392,10 @@ fn view_of(a: &App) -> View {
             None => format!("Uses the global profile: {}", forms::profile_summary(&a.saved.auto_profile)),
         },
     };
+    let selected_report = selected
+        .and_then(|n| a.reports.iter().rev().find(|r| &r.game == n))
+        .map(|r| r.lines(&crate::policy::session_report::stamp(r.start, crate::win::sys::utc_offset_min())))
+        .unwrap_or_default();
     let session = a.auto_session.as_ref().map(|s| format!("{} · {}", s.game, forms::cap_name(s.target[0]))).unwrap_or_default();
     let cpu_title = match (&a.auto_session, a.applied) {
         (Some(s), _) => format!("Game session · {}", forms::cap_name(s.target[0])),
@@ -361,6 +413,7 @@ fn view_of(a: &App) -> View {
     let fin = |v: f64| v.is_finite().then_some(v);
     let recent: Vec<f64> = l.points.iter().filter(|p| p.0 > l.now - 20).map(|p| p.1).collect();
     let (cap, cap_note) = a.cap_text();
+    let (own, own_note) = own_use_text(a);
     let live = LiveView {
         now: l.now,
         points: l.points.iter().copied().collect(),
@@ -396,6 +449,7 @@ fn view_of(a: &App) -> View {
         game_count: forms::game_count(names.len()),
         selected_game: a.selected_game.filter(|&i| i < names.len()),
         selected_note,
+        selected_report,
         form: a.form,
         types: a.types.clone(),
         profile_status: a.profile_status.clone(),
@@ -409,9 +463,49 @@ fn view_of(a: &App) -> View {
         hwinfo_start: a.saved.hwinfo_start.max(0) as usize,
         check_note: if a.check_note.is_empty() { "Not checked since the program started.".into() } else { a.check_note.clone() },
         calibration: a.saved.sensor_cal.describe(),
+        setup_rows: crate::ui::setup_rows(&a.setup.facts, &a.setup.baseline),
+        setup_note: crate::policy::setup_check::summary(&a.setup.facts, &a.setup.baseline, &a.setup.checked, &a.setup.note),
+        setup_saved: !a.setup.baseline.is_empty(),
+        setup_drift: !a.setup.baseline.told.is_empty(),
+        own_use: own,
+        own_note,
+        health: health_of(a, &names),
         live,
         events: a.events.clone(),
     }
+}
+
+/// The Health page for the selected game, else the game of the last session; worked out only
+/// while the page shows.
+fn health_of(a: &App, names: &[String]) -> crate::policy::health::Health {
+    if a.ui.page() != Page::Health {
+        return Default::default();
+    }
+    let game = a.selected_game.and_then(|i| names.get(i).cloned()).or_else(|| a.reports.last().map(|r| r.game.clone())).unwrap_or_default();
+    crate::policy::health::health(&a.reports, &game, crate::win::sys::utc_offset_min())
+}
+
+/// The program's own CPU and memory use, read only while the System page shows it.
+fn own_use_text(a: &App) -> (String, String) {
+    if a.ui.page() != Page::System {
+        return (String::new(), String::new());
+    }
+    let (cpu, run, private) = crate::win::setup_check::own_use();
+    let cpus = crate::win::setup_check::cpu_threads();
+    // Its share during the last game session (12.2.1), when that session measured it.
+    let session = a
+        .reports
+        .iter()
+        .rev()
+        .find_map(|r| r.own_cpu.map(|c| format!("During the last game session ({}, {}): {} of the CPU. ", r.game, crate::policy::session_report::duration(r.seconds), crate::policy::setup_check::cpu_share(c))))
+        .unwrap_or_default();
+    (
+        crate::policy::setup_check::own_use(cpu, run, cpus, private),
+        format!(
+            "{session}Running for {}. As Windows measures this program's own process, across all {cpus} processor threads. The setup check above only reads: it never changes a setting.",
+            crate::policy::session_report::duration((run / 1000) as i64)
+        ),
+    )
 }
 
 fn hwinfo_note(a: &App) -> String {
@@ -469,6 +563,15 @@ fn copy_wide(dst: &mut [u16], s: &str) {
 /// A Windows notification from the notification-area icon (Windows decides how to show it).
 fn balloon(app: &mut App, kind: &str, title: &str, body: &str) {
     logf!("{kind}: {title} | {body}");
+    show_balloon(app, kind, title, body);
+}
+
+/// The notification without its own log line (the caller logs the whole story).
+fn show_balloon(app: &mut App, kind: &str, title: &str, body: &str) {
+    notify(app, kind, title, body, NIIF_INFO);
+}
+
+fn notify(app: &mut App, kind: &str, title: &str, body: &str, flags: u32) {
     if !app.tray_added {
         app.tray_added = tray(app.hwnd, NIM_ADD);
     }
@@ -482,7 +585,7 @@ fn balloon(app: &mut App, kind: &str, title: &str, body: &str) {
         d.hWnd = app.hwnd;
         d.uID = 1;
         d.uFlags = NIF_INFO;
-        d.dwInfoFlags = NIIF_INFO;
+        d.dwInfoFlags = flags;
         copy_wide(&mut d.szInfo, body);
         copy_wide(&mut d.szInfoTitle, title);
         if Shell_NotifyIconW(NIM_MODIFY, &d) == 0 {
@@ -494,6 +597,16 @@ fn balloon(app: &mut App, kind: &str, title: &str, body: &str) {
 /// CPU notices (game profile applied, restored, adaptive engine warnings).
 pub fn profile_notice(app: &mut App, title: &str, body: &str) {
     balloon(app, "CPU notification", title, body);
+}
+
+/// What is worth a look after a game session (12.3.0), without a sound; the caller logs it.
+pub fn quiet_notice(app: &mut App, title: &str, body: &str) {
+    notify(app, "Health notification", title, body, NIIF_INFO | NIIF_NOSOUND);
+}
+
+/// A change to your saved setup (12.1.0); the check logs the change itself.
+pub fn setup_notice(app: &mut App, title: &str, body: &str) {
+    show_balloon(app, "Setup notification", title, body);
 }
 
 /// Tells the user when sleep or display protection could not run, so a hidden window never
@@ -511,8 +624,10 @@ fn reveal(app: &mut App) {
         app.refresh();
     }
     app.read_live();
-    if app.ui.page() == Page::Events {
-        app.load_events();
+    match app.ui.page() {
+        Page::Events => app.load_events(),
+        Page::System => app.check_setup_if_stale(),
+        _ => {}
     }
     app.set_timer(TIMER_REFRESH, 2000);
 }
@@ -991,6 +1106,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
+        // Back in front (from a game, say): the live view refreshes at once (12.2.1).
+        WM_ACTIVATE if wp & 0xFFFF != 0 => {
+            dispatch(Event::Shown);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_DEVICECHANGE => {
             dispatch(Event::DeviceChange(device_notice(wp, lp)));
             1
@@ -1009,6 +1129,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         crate::win::input_lock::WM_GUARD_SHORTCUT => {
             dispatch(Event::Hotkey(wp as i32, Some(lp as usize)));
+            0
+        }
+        crate::win::setup_check::WM_SETUP_DONE => {
+            dispatch(Event::SetupChecked);
             0
         }
         WM_TIMER => {
@@ -1204,6 +1328,7 @@ pub fn run(mut app: App, auto_start: bool) {
         }
         app.tray_added = tray(hwnd, NIM_ADD);
         app.set_timer(TIMER_REFRESH, 2000);
+        app.start_setup_checks();
         if !app.hot_ok {
             app.state("Ctrl+Alt+F9 / F12 are in use by another program. The guard tries them again each time it starts.");
         }

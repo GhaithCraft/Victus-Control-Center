@@ -6,7 +6,7 @@ on. Run your games at the CPU speed and temperature you choose.**
 A Windows app made for the HP Victus 16, written in Rust. It installs as *Victus Pointer
 Guard*.
 
-![Version 12.0.7](https://img.shields.io/badge/version-12.0.7-38bdf8)
+![Version 12.5.0](https://img.shields.io/badge/version-12.5.0-38bdf8)
 ![Windows 10 and 11, 64-bit](https://img.shields.io/badge/Windows-10%20%7C%2011%20(64--bit)-0078D6)
 ![Written in Rust](https://img.shields.io/badge/written%20in-Rust-b7410e)
 
@@ -40,7 +40,9 @@ None of these is tested yet. This is what each feature needs:
 | 32-bit or ARM Windows, Windows 8.1 or older | Not supported |
 
 Without HWiNFO, the adaptive engine reads the GPU through the NVIDIA driver, so other GPUs
-need HWiNFO for GPU readings.
+need HWiNFO for GPU readings. On the System page, the GPU's rows (driver, Resizable BAR, PCIe
+link) need an NVIDIA GPU; with others they show Unknown. So do the Health page's GPU limits and
+video memory.
 
 ## Features
 
@@ -100,6 +102,17 @@ Downloads, renders, music and game servers keep running.
   - what happens when the game closes, and after how long.
 - **Interruptions.** If a game session is cut short (a crash, a power cut), the CPU
   settings are put back at the next start.
+- **A report for every session** (new in 12.1.0). When a game closes, the app sums up how
+  it went:
+  - CPU and GPU temperature, as an average and the 95th percentile;
+  - CPU and GPU power, FPS, and FPS per watt;
+  - whether the GPU or a frame cap set the pace;
+  - a verdict: *comfortable* when, for 95 % of the session, the CPU stayed at or below
+    80 °C and the GPU at or below 75 °C.
+
+  The Games page shows the selected game's last session, and the Health page all of them.
+  The readings come from HWiNFO (FPS needs its PresentMon readings), or, in adaptive
+  sessions without it, from the Windows sensors and the NVIDIA driver.
 
 ![The Games page](docs/images/games.png)
 
@@ -107,8 +120,21 @@ Downloads, renders, music and game servers keep running.
 
 - It keeps the CPU near a target temperature, from 75 to 88 °C. It moves the frequency cap
   between a minimum (2.6 to 3.5 GHz) and the profile's cap.
-- It works from readings averaged every 2 seconds, in small steps. It cuts faster on heat
-  spikes and throttling, and gives speed back when there is room.
+- **It holds the target on a three-minute average (new in 12.4.0)**, so a battle of a minute
+  or two keeps its speed. Heat that stays is brought down, 100 MHz at a time. Five degrees
+  above the target, sustained throttling or a heat spike still cut at once.
+- It gives speed back when there is room.
+- **It remembers short bursts (new in 12.5.0).** When the CPU jumps for a few seconds while
+  the three-minute average is comfortable, speed comes back only to 100 MHz below where it
+  happened, for 15 minutes or more, at most 300 MHz below the profile's cap. A lower cap
+  hardly changes the average in a game where the GPU makes the heat, but it lowers how high
+  those bursts peak.
+- **It holds where a cut buys little (new in 12.3.0).** In some games the GPU makes most of
+  the heat, and the shared cooling brings it to the CPU: a lower CPU cap then barely cools
+  it. From your earlier sessions of a game, the engine measures what 100 MHz bought at the
+  same GPU power. Where that was under a quarter of a degree, the cap holds while the GPU
+  makes most of the heat, and the speed stays. It still cuts 5 °C above the target, with
+  throttling, or on a heat spike.
 - Options: EPP assist (up to 65 or 80), and a separate cap and EPP for the performance
   cores.
 
@@ -131,7 +157,7 @@ Downloads, renders, music and game servers keep running.
 
 ### Live readings and sensors
 
-- **Overview**, from HWiNFO while the window is open:
+- **Overview**, from HWiNFO while the window is in view:
   - CPU temperature, as a 20-second average and a 5-minute chart;
   - CPU package power;
   - GPU temperature and load;
@@ -151,6 +177,57 @@ Downloads, renders, music and game servers keep running.
 
 ![The Sensors page](docs/images/sensors.png)
 
+### Health: what your games cost the laptop (new in 12.2.0)
+
+Comfort and performance pull against each other. The Health page measures, game by game,
+where the balance lies, from your own sessions:
+
+- **What each cap buys.** A table of the frequency caps the game ran at, with its frames,
+  CPU power and temperature at each. It measures what 100 MHz of cap bought, compared at the
+  same GPU power, and how much of the heat the GPU made. Where the game's FPS were measured,
+  it finds the lowest cap that kept the frames. When the free HWiNFO followed another
+  program's frames, it says which.
+- **The GPU's strain.** Why the GPU held its clocks: its power limit (normal at full load)
+  or heat. Also how full its video memory got, and its hot spot temperature.
+- **Cooling over the months.** How many degrees each watt of the CPU and GPU adds (they
+  share the cooling), compared with your first sessions of the game. If the laptop warms more for the same work, the cooling needs care:
+  dust in the fans or drying thermal paste. You see it early, before you feel it.
+- **The battery while playing.** Its charge, how often it sits full while plugged in, its
+  temperature where the battery reports it, and its capacity over the months.
+
+After a session, what is worth a look also comes as a notification without sound, once until
+it clears: the cooling warming per watt, the GPU slowing from heat, nearly full video memory,
+a wide hot spot gap, or CPU throttling. Never during a game.
+
+The page suggests and never applies. A cap is changed only by you, in Game profile.
+
+![The Health page](docs/images/health.png)
+
+### System: your setup, checked (new in 12.1.0)
+
+Windows updates and driver installs can quietly switch a setting back: the screen to 60 Hz,
+the laptop to Hybrid graphics, Game Mode off. The System page tells you when that happens.
+
+- It reads 15 facts:
+  - **the screen:** resolution, refresh rate, scaling, and which GPU drives it;
+  - **the GPU:** NVIDIA driver version, Resizable BAR, and the PCIe link;
+  - **Windows:** hardware-accelerated GPU scheduling, Game Mode, optimizations for windowed
+    games, memory compression, the page file, TRIM for the SSD, and the power plan;
+  - **the battery:** its wear, for information.
+- **Save as my setup** keeps them as they are now, once everything is as you like it.
+- The app checks them a minute after it starts, every 6 hours, and when you open the page.
+  The automatic checks wait while a game, a full-screen or borderless window, or the Sleep
+  guard runs.
+- **When something changed, you hear about it once.** The change must still be there two
+  minutes later. Then a notification comes, the row shows what you had saved, and a dot
+  marks System in the menu.
+- **Nothing is changed back:** you decide. If you made the change yourself, save your setup
+  again.
+- **This program:** its own CPU and memory use, as Windows measures it, and its share of the
+  CPU during your last game session.
+
+![The System page](docs/images/system.png)
+
 ### Everyday use
 
 - It can start with Windows, in the notification area. The tray menu has Open, Turn display
@@ -159,19 +236,43 @@ Downloads, renders, music and game servers keep running.
 - The installer updates in place, and closes a running copy for you. Uninstalling keeps
   your settings and logs.
 
-## New in 12.0.7
+## New in 12.5.0
 
-- **What Windows lights, you do not see.**
-  - Windows turns the screen on by itself for a key press, for some USB devices such as a
-    cooling pad, and for the charger. No program can stop that.
-  - Now, with **Wake only with Ctrl+Alt+F9 or F12** on, a black layer covers every screen
-    and the brightness is 0 while the screen is off. Such a moment shows nothing.
-- **Your brightness comes back first.** It is saved before it is lowered, and restored
-  before the screen wakes for you. After a crash, it comes back at the next start.
-- **Never stuck on a black screen.** If the app stops responding for 5 seconds, the black
-  layer goes away.
-- **Keys stay fast.** The black layer runs apart from the keyboard lock, so it never delays
-  a key press.
+- **Short bursts.** In the first session with 12.4.0, Red Dead Redemption 2 ran at 3.5 GHz
+  most of the time, and five times in eleven heavy minutes the CPU jumped to 94 to 96 °C
+  for a few seconds; in fifteen minutes at 3.0 to 3.4 GHz in the same scenes, never. Now a
+  burst like that keeps the cap 100 MHz lower for 15 minutes or more (another 100 MHz if
+  one comes there too, 300 at most), then speed comes back step by step.
+- **No cut on an old throttling moment.** After a hold pauses, a further cut needs new
+  throttling; before, one throttling moment could take 500 MHz in 25 seconds, the last
+  200 MHz on its fading tail.
+- **What the engine learned stays learned.** A game measured as "cuts buy little" stays so
+  until the measure itself says otherwise, not because one session widened its range.
+- **HWiNFO starting is no fault.** In HWiNFO's first minute the log says it is starting
+  instead of asking to turn on Shared Memory Support.
+- Reports keep each cap's highest reading and its throttling, so the next sessions show
+  which cap keeps bursts away.
+
+12.4.0 held the target on a three-minute average, so a battle of a minute or two keeps its
+speed; heat that stays is brought down, and real danger still cuts at once. 12.3.1 asks
+nothing of the NVIDIA driver while you play. 12.3.0 brought:
+
+- **The engine holds where a cut buys little.** It learns from your sessions of a game what
+  100 MHz of cap bought, at the same GPU power. In Red Dead Redemption 2 on this laptop it
+  was 0.1 °C, and the engine had changed the cap 100 times in one session. In such a game
+  the cap now holds while the GPU makes most of the heat: the same temperature, a faster
+  CPU, far fewer changes.
+- **Health, more exact.**
+  - What each cap buys, measured at the same GPU power.
+  - Frames are claimed only where they were measured. When HWiNFO followed another program's
+    frames, the page names it.
+  - One throttled reading in a session reads "once in 1369 readings", not "0 %".
+  - Cooling counts the watts of the CPU and the GPU together.
+- **Alerts after a session**, without sound, once until they clear.
+- **System:** a row for optimizations for windowed games. The automatic check also waits
+  for borderless games.
+
+12.2.1 made the program lighter while you play, and 12.2.0 brought the Health page.
 
 Earlier versions are in [CHANGELOG.md](CHANGELOG.md).
 
@@ -186,7 +287,7 @@ If your F keys control brightness and volume, hold **Fn** as well.
 
 ## Install
 
-1. Download `VictusPointerGuardV12_0_7_Setup.exe` from
+1. Download `VictusPointerGuardV12_5_0_Setup.exe` from
    [Releases](https://github.com/GhaithCraft/Victus-Control-Center/releases).
 2. Run it, and allow administrator access: the app needs it to switch USB devices and
    power settings.
@@ -208,19 +309,21 @@ If your F keys control brightness and volume, hold **Fn** as well.
   - for CPU profiles: the processor cap, boost and EPP.
 - External USB mice stay switched off only until the app turns them back on, or Windows
   restarts.
+- The System page, the session reports and the Health page only read. They change nothing.
 - It never changes fans, BIOS, firmware, drivers or security settings.
 
 ## Built with
 
 - **Rust** (2021 edition).
-  - One native 64-bit Windows program of about 1 MB, with a 2.1 MB installer.
+  - One native 64-bit Windows program of about 1.3 MB, with a 2.4 MB installer.
   - No .NET, no browser engine, nothing else to install.
 - The **Win32 API**, through Microsoft's `windows-sys` crate:
   - power management, device management, raw input and low-level keyboard hooks;
   - GDI+, with which the app draws its own interface.
 - `serde` and `serde_json` for the settings files.
 - The rules live apart from the Windows code:
-  - `src/policy` holds them, with 123 unit tests that run on any system (`cargo test`);
+  - `src/policy` holds them. With the interface, forms and settings, 147 unit tests run on
+    any system (`cargo test`);
   - `src/win` talks to Windows.
 - An earlier version was written in Go (11.x). The app was ported to Rust module by module,
   with its tests.

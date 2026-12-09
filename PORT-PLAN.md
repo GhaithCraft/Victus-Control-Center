@@ -41,6 +41,60 @@ and setting, in the dark design. Go stays in use until 12.0.0 is complete and ve
   policy::{cpu_topology, sensors} and the new settings module when the UI is ported.
 
 ## Status
+- 2026-12-09: 12.5.0: short bursts. A safety cut that breaks a hold on a comfortable
+  three-minute average (at most 1.5 °C above the target) is a burst (`ThermalController::burst`):
+  raises stop 100 MHz below the cap it happened at (`top`), a burst under the limit takes it
+  100 MHz lower, never more than `CTL_BURST_SPAN` (300 MHz) below the profile's cap; it rises
+  100 MHz after `burst_wait` (15 minutes, 30 or 60 with bursts in the last hour). After a hold
+  paused, the throttling share cuts again only after a new throttled reading (`thr_new`).
+  `v124` (tests only) runs 12.4.0; `simulation_short_bursts` compares them with cap-dependent
+  and cap-independent bursts (`SimPlant::burst`). `wait_reason` takes HWiNFO's first minute
+  (`hwinfo_starting`, from `process_age` or `Owned::started_secs`) as "starting", which
+  `SessionStats::wait` leaves out. `CapStat` keeps `CpuTMax` and `Thr`. `health::little_of`
+  keeps "cuts buy little" once an earlier measure said so, until the estimate itself reaches
+  `BUY_LITTLE`; `game_cuts_little` feeds the engine and `health` the card.
+- 2026-12-09: 12.4.0: comfort and safety in the adaptive engine. The target is held on a
+  three-minute average (`ThermalController::comfort`, the plain mean of the readings for its
+  first three minutes): 1.5 °C above it, 100 to 200 MHz at most once a minute after a minute
+  of readings ("warm"). The 20-second average cuts at once only for safety (5 °C above the
+  target, the throttling share at its allowance, a 98 °C spike), sized as before. Raises as
+  before, unless the three-minute average is 1.5 °C above the target. `legacy` (tests only)
+  runs the engine before; `simulation_comfort_and_safety` compares them with battles.
+- 2026-12-09: 12.3.1: no NVIDIA driver calls during a game session. The session report's GPU
+  limits and video memory come from HWiNFO's readings (`SensorSample::gpu_limit_power`,
+  `gpu_limit_heat`, `vram_mb`, `vram_pct`; `session_report::gpu_strain`); `Nvml::strain` and
+  the session's NVML handle are gone, and the Windows fallback no longer reads the GPU. NVML
+  stays for the setup check (deferred during play) and Check sensors.
+- 2026-12-09: 12.3.0: what a cut buys. `health::cuts_buy` fits the CPU's temperature (and
+  power) over a game's caps with the GPU's power as the scenes' stand-in (weighted least
+  squares on the per-cap sums, two standard errors); at a session start the engine reads it
+  (`ThermalController::weak_cuts`) and, under 0.25 °C per 100 MHz with the GPU at two thirds
+  of the power, holds while the GPU makes most of the heat and is calm (hysteresis on
+  resume). A one-minute trial of its own cuts was built first and dropped: in closed loop
+  its verdicts did not tell the two kinds of laptop apart. Health: the cap card measures
+  that, frames only where measured, the process PresentMon followed (`FpsFollowed`), small
+  shares as counts, cooling per watt of CPU and GPU; alerts after a session (silent, told
+  once until cleared, `health-alerts.json`). System: optimizations for windowed games; the
+  setup check also waits for borderless full-screen windows. The clock check words the
+  E-cores staying above lower caps from the readings.
+- 2026-12-08: 12.2.1: lighter while playing: the window's live view and device checks rest
+  while another program's full-screen window covers it (resumes on WM_ACTIVATE); session
+  extras (NVML strain, battery) every 30 s; coalescable timers for Auto, the window refresh
+  and the setup check; each session report keeps the program's own CPU share.
+- 2026-12-08: 12.2.0: the Health page, from the session reports, all reading only: what
+  comfort costs (readings per frequency cap merged over a game's sessions; the lowest cap
+  that kept the frames within 3 %), the GPU's strain (NVML clock event reasons, video
+  memory, HWiNFO hot spot), cooling over the months (degrees per watt above the session's
+  start temperature, first three comparable sessions against the last three, two weeks
+  apart), and the battery while playing (charge, plugged in, temperature, full-charge
+  capacity). New modules policy/health.rs and win/battery.rs; 300 reports kept.
+- 2026-12-08: 12.1.0: from an optimization list, only what measures: the System page (14 facts
+  read the way Windows and the NVIDIA driver report them, compared with a saved setup; a
+  change is told once after a second look 2 min later, never undone; automatic checks every
+  6 h, deferred during games, full-screen programs and the guard), a report for every game
+  session (temperature mean, P95 and max, power, FPS, FPS/W, what set the pace, comfort bands
+  80/90 °C CPU and 75/82 °C GPU), and the program's own CPU and memory use. Nothing changes
+  a setting. New modules policy/setup_check.rs, policy/session_report.rs, win/setup_check.rs.
 - 2026-12-06: GitHub upload: `Upload to GitHub.cmd` runs tools/upload-to-github.ps1 (first
   upload with gh or an empty repository, then updates), with .gitignore and .gitattributes
   (LF everywhere, CRLF for .cmd and .ps1). No program change: the files build the same 12.0.7.

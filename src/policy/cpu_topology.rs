@@ -161,6 +161,12 @@ impl ClockCheck {
         if self.p_over == 0 && self.e_over == 0 {
             return out + &format!(", within the predicted limits in all {} readings", self.n);
         }
+        // Only the E-cores above it, session after session on this laptop (12.3.0): the P-cores
+        // follow each lower cap and the E-cores keep the clock of the highest one. Not another
+        // tool, which would lift both.
+        if self.p_over == 0 {
+            return out + &format!(", the E-cores above the predicted limit in {} of {} readings while the P-cores kept to theirs: the E-cores did not follow the lower caps", self.e_over, self.n);
+        }
         out + &format!(", above the predicted limit in {} (P) and {} (E) of {} readings: another tool may be overriding the cap", self.p_over, self.e_over, self.n)
     }
 }
@@ -226,6 +232,8 @@ pub(crate) mod tests {
         bad.add(&s(1, 4988.0, 3691.0), p, e, bus);
         bad.add(&s(2, 3392.0, 2594.0), p, e, bus);
         assert!(bad.p_over == 1 && bad.e_over == 1 && bad.summary().contains("another tool may be overriding the cap"), "{bad:?}");
+        let e_only = ClockCheck { n: 1369, e_over: 699, p_max: 3392.0, e_max: 2594.0, ..Default::default() };
+        assert!(e_only.summary().ends_with("the E-cores above the predicted limit in 699 of 1369 readings while the P-cores kept to theirs: the E-cores did not follow the lower caps"), "{}", e_only.summary());
         assert_eq!(ClockCheck::default().summary(), "");
     }
 

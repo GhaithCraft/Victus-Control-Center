@@ -26,7 +26,7 @@ use crate::policy::Ms;
 use crate::settings::Settings;
 use crate::store::write_atomic;
 use crate::ui::{Page, Ui};
-use crate::win::builtin::{Nvml, PdhQuery};
+use crate::win::builtin::PdhQuery;
 use crate::win::device::{self, enumerate, enumerate_mode, journal_present, quick_recover, recover_pending, worker_mutex};
 use crate::win::hwinfo;
 use crate::win::sys::{go_duration, io_text, last_error_text, mono_ms, now_ms, system32, wide};
@@ -210,6 +210,17 @@ pub struct App {
     // adaptive_windows.go
     pub adaptive: ThermalController,
     pub adaptive_stats: SessionStats,
+    /// The game session's readings for its report, and the reports kept (12.1.0).
+    pub report: Option<crate::policy::session_report::Recorder>,
+    pub reports: Vec<crate::policy::session_report::Report>,
+    /// Your saved setup and the last check of it (12.1.0).
+    pub setup: crate::win::setup_check::SetupState,
+    /// The battery during a game session (12.2.0).
+    pub session_battery: Option<crate::win::battery::SessionBattery>,
+    /// When the GPU's strain and the battery are read next in a session (every 30 s, 12.2.1).
+    pub extras_due: Ms,
+    /// The open window's live view rests while a full-screen program covers it (12.2.1).
+    pub live_resting: bool,
     pub adaptive_clocks: ClockCheck,
     pub adaptive_wait_since: Option<Ms>,
     pub adaptive_wait_logged: String,
@@ -219,7 +230,6 @@ pub struct App {
     pub adaptive_game: Option<(String, Ms)>,
     pub session_started: Ms,
     pub session_pdh: Option<PdhQuery>,
-    pub session_gpu: Option<Nvml>,
     pub calib: Calibrator,
     pub sensor_status: String,
     pub last_session_sample: Option<SensorSample>,
@@ -331,6 +341,12 @@ impl App {
             profile_status: "Editing global profile. Changes apply next game session.".into(),
             adaptive: ThermalController::default(),
             adaptive_stats: SessionStats::default(),
+            report: None,
+            reports: Vec::new(),
+            setup: Default::default(),
+            session_battery: None,
+            extras_due: 0,
+            live_resting: false,
             adaptive_clocks: ClockCheck::default(),
             adaptive_wait_since: None,
             adaptive_wait_logged: String::new(),
@@ -339,7 +355,6 @@ impl App {
             adaptive_game: None,
             session_started: 0,
             session_pdh: None,
-            session_gpu: None,
             calib: Calibrator::default(),
             sensor_status: "Idle | sensor polling off".into(),
             last_session_sample: None,
@@ -461,7 +476,17 @@ impl App {
     }
 
     pub fn set_timer(&self, id: usize, ms: u32) -> bool {
-        unsafe { SetTimer(self.hwnd, id, ms, None) != 0 }
+        // Background work (Auto's step, the window's refresh, the setup check) may run with
+        // Windows' own wake-ups, up to a tenth later, so the CPU wakes less often (12.2.1).
+        // The guard's timers stay exact.
+        let loose = matches!(id, TIMER_AUTO_CPU | TIMER_REFRESH | crate::win::setup_check::TIMER_SETUP);
+        unsafe {
+            if loose {
+                windows_sys::Win32::UI::WindowsAndMessaging::SetCoalescableTimer(self.hwnd, id, ms, None, (ms / 10).max(1)) != 0
+            } else {
+                SetTimer(self.hwnd, id, ms, None) != 0
+            }
+        }
     }
 
     pub fn kill_timer(&self, id: usize) {
@@ -1404,7 +1429,15 @@ impl App {
             self.retry_leftover_record("after a device change");
         }
         let visible = crate::win::window::visible(self.hwnd);
-        if visible {
+        // A game or another full-screen program in front of the window: nothing to show, so
+        // nothing is read or drawn until the window is in view again (12.2.1).
+        let covered = visible && crate::win::window::covered(self.hwnd);
+        #[cfg(feature = "fakedev")]
+        if covered != self.live_resting {
+            logf!("Test: live view {}", if covered { "resting (covered)" } else { "back" });
+        }
+        self.live_resting = covered;
+        if visible && !covered {
             self.device_changed();
             self.read_live();
         }
@@ -1419,13 +1452,13 @@ impl App {
         let now = now_ms();
         let (sample, err) = hwinfo::live_sensors(hwinfo::unix_secs(now));
         let (sample, source) = match err {
-            None => (Some(sample), "HWiNFO · live, read every 2 s while this window is open".to_string()),
+            None => (Some(sample), "HWiNFO · live, read every 2 s while this window is in view".to_string()),
             Some(e) => match &self.last_session_sample {
                 Some(s) if now / 1000 - s.poll < 15 => (Some(s.clone()), "Adaptive engine readings (Windows sensor)".to_string()),
                 _ => {
                     self.live.note = match e {
                         crate::policy::sensors::Fault::Sm(crate::policy::sensors::SmError::NoMutex | crate::policy::sensors::SmError::Unavailable) => {
-                            "No live data: HWiNFO is not sharing its sensors (readings are taken only while this window is open)".into()
+                            "No live data: HWiNFO is not sharing its sensors (readings are taken only while this window is in view)".into()
                         }
                         other => format!("No live data: {other}"),
                     };

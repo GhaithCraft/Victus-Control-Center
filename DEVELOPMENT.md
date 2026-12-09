@@ -38,11 +38,13 @@ To render the previews, run:
 cargo run --example preview -- cc:PAGE[:open=LIST] out.png <regular font> <bold font> [scale] [samples.csv]
 ```
 
+PAGE is one of overview, guard, games, profile, health, cpu, sensors, system, events.
+
 ## Source layout
 
 | Path | Role |
 |---|---|
-| `src/policy/` | The Go program's decisions, file by file (`power`, `thermal`, `selection`, `guard_health`, `display_guard`, `protected`, `auto_cpu`, `auto_profile`, `adaptive`, `sensors`, `cpu_topology`, `hwinfo_launch`, `builtin_sensors`, `hwinfo_check`), with the Go tests |
+| `src/policy/` | The Go program's decisions, file by file (`power`, `thermal`, `selection`, `guard_health`, `display_guard`, `protected`, `auto_cpu`, `auto_profile`, `adaptive`, `sensors`, `cpu_topology`, `hwinfo_launch`, `builtin_sensors`, `hwinfo_check`), with the Go tests; since 12.1.0 also `setup_check` (the System page's facts and when a change is told) and `session_report` (game session reports), and since 12.2.0 `health` (the Health page: what each cap buys, cooling over time, the battery; since 12.3.0 also what a cut buys at the same GPU power, which the adaptive engine reads, and the alerts after a session) |
 | `src/settings.rs`, `src/store.rs` | `settings.json` (same fields), atomic writes, the event log |
 | `src/forms.rs` | Option lists, the profile editor, CPU profile texts |
 | `src/ui.rs` | The Control Center as drawing commands and click areas (1160 × 720 logical) |
@@ -53,6 +55,8 @@ cargo run --example preview -- cc:PAGE[:open=LIST] out.png <regular font> <bold 
 | `src/win/auto.rs` | Auto CPU, sessions, adaptive engine, CPU profiles, HWiNFO, Check sensors |
 | `src/win/device.rs` | USB mice, the recovery journal and the recovery worker (`device.go`) |
 | `src/win/power.rs`, `hwinfo.rs`, `builtin.rs` | Power settings, HWiNFO access and start, performance counters and NVML |
+| `src/win/setup_check.rs` | The setup check's readings (display, NVML, registry), its thread, timer and notification |
+| `src/win/battery.rs` | The battery: charge and power status, capacity, temperature (System page and game sessions) |
 | `src/win/window.rs`, `gdip.rs`, `entry.rs` | The window, tray, notifications and drawing; start-up (`main`) |
 | `src/win/install.rs`, `wizard.rs`, `src/bin/` | Setup and uninstaller (feature `setup`) |
 | `examples/preview.rs` | Renders every page and installer screen to PNG on any OS; writes the `.ico` |
@@ -61,8 +65,9 @@ cargo run --example preview -- cc:PAGE[:open=LIST] out.png <regular font> <bold 
 
 ## Tests
 
-- **`cargo test`: 116 tests on any OS.** All 88 test functions of the Go program pass in
-  Rust, with the same tables. The closed-loop simulations of the adaptive engine use
+- **`cargo test`: 147 tests on any OS.** All 88 test functions of the Go program pass in
+  Rust, with the same tables (since 12.4.0, one of them pins the cut between 1.5 and 5 °C
+  above the target after a minute instead of at once). The closed-loop simulations of the adaptive engine use
   Go's `math/rand` streams, reproduced bit for bit.
   The other tests cover:
   - the settings file (the user's real `settings.json` reads and writes back identically);
@@ -185,6 +190,94 @@ cargo run --example preview -- cc:PAGE[:open=LIST] out.png <regular font> <bold 
       a key still held after waking was let go after 10 s;
     - with another desktop holding the keyboard, a wake without input turned the screen off
       again, and a wake right after a software key press ended the guard.
+  - **12.5.0, short bursts.** `fake_hwinfo` replayed 77 °C with the GPU at 85 W and a
+    12-second burst (92 to 96 °C, throttled) every five minutes, with the user's real session
+    reports (three Red Dead Redemption 2 sessions; a 3.4 GHz profile). Checked:
+    - with 12.4.0's rule for the measure ("surely" under a quarter of a degree) the session
+      cut as usual: the first burst took 3.4 GHz to 3.1, 10 s later to 2.9 on the fading
+      throttling share, and it stayed there;
+    - with 12.5.0 the measure was kept ("kept from earlier sessions") and the hold held. The
+      burst cut 300 MHz once, the hold gave speed back to 3.3 GHz and stopped there for
+      15 minutes; the second burst, at 3.3, cut again and lowered the limit to 3.2 GHz for
+      30 minutes. The Sensors page's status showed "after a short burst: up to 3.3 GHz until
+      ...", the summary "short bursts 2 ... in 77% of the session (lowest limit 3.2 GHz)", and
+      the report's by-cap part "max 96 C throttled 2" at 3.4 and 3.3 GHz, "max 78 C" below;
+    - HWiNFO starting: the session began without HWiNFO, then a copy ran without sharing for
+      90 s. For its first minute the log said "HWiNFO is starting" and no notice came; then
+      the Shared Memory advice and the notice. The summary counted only the readings without
+      HWiNFO or without sharing.
+  - **12.4.0, comfort and safety.** `fake_hwinfo` replayed a 90-second battle every four
+    minutes (about 81 °C, against 75 °C between them; a 78 °C target), with the demo
+    sessions, where cuts cool, so nothing was held. The same seven minutes:
+    - 12.3.0: seven changes, down to the 2.8 GHz minimum within 40 s of the first battle;
+      a mean cap of 3.06 GHz, 32 % of the time at the minimum;
+    - 12.4.0: one change, a safety cut when a peak brought the 20-second average to 83.5 °C;
+      the battles kept 3.4 GHz (the three-minute average stayed under 79.5 °C), a mean cap
+      of 3.40 GHz. The log line shows both averages.
+  - **12.3.1, nothing asked of the NVIDIA driver during play.** The stand-in `nvml.dll` logs
+    each call with its time (`C:\fakedev\nvml-calls.log`), and `fake_hwinfo` publishes the
+    GPU's limits and video memory from four more CSV columns. The same two-minute session:
+    - 12.3.0: 13 calls (open, then the limit reasons and the memory every 30 s, close);
+    - 12.3.1: none, and the report still had "GPU held by power 75 %, heat 0 %" and "video
+      memory peak 7.2 of 8.0 GB" from HWiNFO's readings.
+  - **12.3.0, what a cut buys.** The test install was given the user's real session reports
+    (two Red Dead Redemption 2 sessions) and `fake_hwinfo` replayed heavy scenes: the CPU near
+    80 °C at 20 W, the GPU at 85 W, its PresentMon group following `dwm.exe` at 144 FPS.
+    Checked:
+    - at the session start the log gave the measure (0.10 °C per 100 MHz, within 0.14; the
+      GPU 81 % of the power) and the hold; the cap then stayed at 3.4 GHz for the whole
+      session, "cap held in 90 % of the session";
+    - from the minimum cap the hold gave the speed back, 100 MHz a minute; throttling in
+      about one reading in ten paused it ("hold paused, cutting as usual: throttling in
+      11 % of readings");
+    - the report kept `FpsFollowed: dwm.exe`, and the log said "FPS not measured (HWiNFO's
+      PresentMon followed dwm.exe)";
+    - a session with throttling in 9 % of readings ended with "Health alert after rdr2.exe:
+      The CPU throttled in 9 % of readings." and `health-alerts.json`; the next session
+      without it was quiet;
+    - with `cover.exe` in front and no game, the first automatic setup check waited ("Test:
+      setup check waits (busy)").
+    - The whole path is also a closed-loop test (`simulation_cuts_that_buy_little`): sessions
+      run as before give the per-cap readings, `health::cuts_buy` measures them, and the
+      engine holds where it found little.
+  - **12.2.1, lighter while you play.** A stand-in full-screen game window (`cover.exe`, built
+    apart from the project) and test-build log lines. Checked:
+    - with the window over the Control Center, the live view rested within 2 s, and came
+      back when the game window closed;
+    - in a game session the GPU's strain and the battery were read every 30 s (the report's
+      busy readings were about a sixth of its readings), and the report logged the
+      program's own share of the CPU, which the System page then showed.
+  - **12.2.0, the Health page.** Two more stand-ins: an `nvml.dll` (built apart from the
+    project) that reports an RTX 4060 Laptop GPU with driver 591.44, Resizable BAR, PCIe Gen4
+    x8, 6.0 to 6.9 GB of its 8 GB in use and clock event reasons (power limit, sometimes
+    heat); and `C:\fakedev\battery.txt` for the battery. `fake_hwinfo` publishes a hot spot
+    from a twelfth CSV column. Checked:
+    - the System page read the NVIDIA rows through the real NVML code: 591.44, Resizable BAR
+      on (8 GB), Gen4 x8 (Gen1 now);
+    - a session that ran hot, then warm, then cool: the adaptive engine went down to the
+      minimum and back up, and the report kept the readings at each cap, the GPU's limits
+      (power and heat shares), its memory peak, its hot spot, the start temperature and the
+      battery (full, plugged in, 41.5 °C, 74.6 Wh);
+    - the Health page showed the session, the table of caps with its conclusion, the cooling
+      card collecting, and the battery card;
+    - the 12.1.0 reports in the file still read.
+  - **12.1.0, the System page and session reports.** In the test build,
+    `C:\fakedev\setup.txt` stands in for the NVIDIA driver and the battery (one fact per
+    line: `key|shown|compared`), and `fake_hwinfo` publishes "GPU Power" from an eleventh
+    CSV column. Checked:
+    - under Wine the page read what Wine has (resolution, scaling, adapter, Game Mode, GPU
+      scheduling, TRIM, page file, power plan) and showed Unknown for the rest;
+    - Save as my setup wrote `setup-baseline.json`;
+    - Game Mode turned off in the registry: Check now showed the row as Changed, with the
+      saved value, and logged nothing; the automatic second look 2 min later logged the
+      change once and showed the notification and the dot by System; turned back on, the
+      next check logged "everything is as you saved it again";
+    - Game Mode off, seen once; a game session started 10 s later: the second look waited
+      while the game ran, the session ended with its report, and the check 5 min later told
+      the change;
+    - the session report: 20 readings over 2 minutes (CPU mean 77.5 °C, GPU 72.0 °C and
+      107.5 W, FPS 92.2, GPU-bound, comfortable) in the log and on the Games page;
+    - a change already told was not told again after a restart.
   - **12.0.5, only the shortcut wakes.** Wine under Xvfb never delivers a press of
     Ctrl+Alt+F-keys, not even to RegisterHotKey, so in the test build K stands in for F12.
     Checked:
@@ -214,11 +307,13 @@ cargo run --example preview -- cc:PAGE[:open=LIST] out.png <regular font> <bold 
   - real USB devices;
   - the real power plan and the Task Scheduler;
   - P/E core detection;
-  - NVIDIA and thermal-zone counters.
+  - NVIDIA and thermal-zone counters;
+  - the System page's NVIDIA facts (driver, Resizable BAR, PCIe link), refresh rate, memory
+    compression and battery, which Wine does not have.
 
 ## Install, update, uninstall (details)
 
-Run `VictusPointerGuardV12_0_7_Setup.exe`. It asks for administrator permission, as 11.x
+Run `VictusPointerGuardV12_5_0_Setup.exe`. It asks for administrator permission, as 11.x
 did. The sign-in task is registered for your account, so use the same account.
 
 - **Start automatically when I sign in** creates the task (highest privileges,

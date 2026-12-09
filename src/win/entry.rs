@@ -99,6 +99,8 @@ pub fn main() {
     logf!("Processor: {}", types.describe());
     let mut app = App::new(saved, types);
     app.load_auto_session();
+    app.load_reports();
+    app.load_setup();
     logf!("Victus Pointer Guard {APP_VERSION} started");
     window::run(app, auto_start);
 }

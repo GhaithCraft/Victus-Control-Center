@@ -282,8 +282,26 @@ pub fn effective_target(target: i32, source: &str) -> f64 {
     }
 }
 
-/// Why the engine has no temperature source, in plain words.
-pub fn wait_reason(hwinfo_running: bool, hw_err: Option<&Fault>, cal: &SensorCalibration, missing_at: &str) -> String {
+/// HWiNFO takes a few seconds after it starts before it shares its readings (6 to 10 s on this
+/// laptop): within this many seconds of its start, no readings is no fault (12.5.0).
+pub const HWINFO_STARTING_SECS: i64 = 60;
+
+/// The reason while HWiNFO is starting; the session summary leaves those readings out.
+pub const HWINFO_STARTING: &str = "HWiNFO is starting; its readings usually follow within half a minute";
+
+/// Whether HWiNFO started within the last minute: its process's age, or the time since this
+/// program started it, in seconds.
+pub fn hwinfo_starting(process_age: Option<i64>, started_by_us: Option<i64>) -> bool {
+    [process_age, started_by_us].iter().flatten().any(|&s| (0..HWINFO_STARTING_SECS).contains(&s))
+}
+
+/// Why the engine has no temperature source, in plain words. `starting`: HWiNFO started within
+/// the last minute.
+pub fn wait_reason(hwinfo_running: bool, hw_err: Option<&Fault>, cal: &SensorCalibration, missing_at: &str, starting: bool) -> String {
+    let not_shared = hw_err.is_none_or(|e| *e == Fault::Sm(SmError::NoMutex) || *e == Fault::Sm(SmError::Unavailable));
+    if starting && not_shared {
+        return HWINFO_STARTING.into();
+    }
     let mut hw = if missing_at.is_empty() {
         "HWiNFO is not running".to_string()
     } else {
@@ -465,12 +483,12 @@ mod tests {
             (true, Some(Fault::Sm(SmError::Version(3))), good(), vec!["cannot be used (unsupported HWiNFO layout version 3)", "sensor z gave no reading"]),
             (true, Some(Fault::Text("sensor publisher busy".into())), good(), vec!["HWiNFO's data cannot be used (sensor publisher busy)"]),
         ] {
-            let r = wait_reason(running, err.as_ref(), &cal, "");
+            let r = wait_reason(running, err.as_ref(), &cal, "", false);
             for w in want {
                 assert!(r.contains(w), "{r:?} lacks {w:?}");
             }
         }
-        let reason = wait_reason(true, Some(&Fault::Sm(SmError::NoMutex)), &SensorCalibration::default(), "");
+        let reason = wait_reason(true, Some(&Fault::Sm(SmError::NoMutex)), &SensorCalibration::default(), "", false);
         let mut none = SessionStats::default(); // the whole session without data
         for _ in 0..180 {
             none.wait(&reason);
@@ -486,10 +504,35 @@ mod tests {
         assert_eq!(SessionStats::default().summary(false), "no fresh samples");
     }
 
+    /// HWiNFO shares its readings 6 to 10 s after it starts (12.5.0): in its first minute,
+    /// readings missing that way are no fault, and the session summary leaves them out.
+    #[test]
+    fn hwinfo_starting_is_no_fault() {
+        assert!(hwinfo_starting(Some(1), None) && hwinfo_starting(None, Some(59)) && hwinfo_starting(Some(900), Some(3)));
+        assert!(!hwinfo_starting(Some(60), None) && !hwinfo_starting(None, None) && !hwinfo_starting(Some(-1), Some(120)));
+        let cal = SensorCalibration { failed: true, ..Default::default() };
+        for (running, err) in [(true, Some(Fault::Sm(SmError::NoMutex))), (true, Some(Fault::Sm(SmError::Unavailable))), (true, None), (false, Some(Fault::Sm(SmError::NoMutex)))] {
+            assert_eq!(wait_reason(running, err.as_ref(), &cal, "", true), HWINFO_STARTING);
+            assert!(wait_reason(running, err.as_ref(), &cal, "", false) != HWINFO_STARTING);
+        }
+        // A real fault is told even then.
+        let r = wait_reason(true, Some(&Fault::Sm(SmError::Version(3))), &cal, "", true);
+        assert!(r.contains("cannot be used"), "{r}");
+        // The session of 2026-12-09: two readings while HWiNFO started, then 828 with data.
+        let mut s = SessionStats::default();
+        s.wait(HWINFO_STARTING);
+        s.wait(HWINFO_STARTING);
+        for i in 0..828 {
+            s.add(&SensorSample { poll: i + 1, temp: 70.0, ..Default::default() }, 3500, 2800, 0, "rdr2.exe", SOURCE_HWINFO);
+        }
+        let sum = s.summary(false);
+        assert!(sum.starts_with("828 samples") && !sum.contains("no temperature data"), "{sum}");
+    }
+
     /// From hwinfo_launch_test.go (TestChosenHWiNFOLocation): a moved HWiNFO is named.
     #[test]
     fn wait_reason_names_a_moved_hwinfo() {
-        let r = wait_reason(false, Some(&Fault::Sm(SmError::NoMutex)), &SensorCalibration::default(), r"E:\moved\HWiNFO64.exe");
+        let r = wait_reason(false, Some(&Fault::Sm(SmError::NoMutex)), &SensorCalibration::default(), r"E:\moved\HWiNFO64.exe", false);
         assert!(r.contains("no longer at") && r.contains("Choose HWiNFO"), "{r}");
     }
 

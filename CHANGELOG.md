@@ -3,6 +3,266 @@
 Every version of Victus Control Center, newest first. Each one installs over the one
 before it, keeping settings, game library and logs.
 
+## 12.5.0: short bursts, and no cut on an old throttling moment
+
+The first Red Dead Redemption 2 session with 12.4.0 (69 minutes) did what 12.4.0 promised:
+half as many changes a minute as the session before (31, against 100 in 114 minutes), a mean
+cap of 3.44 GHz against 3.11, never at the minimum. But throttling went from one reading in
+two hours to ten (1.2 %), and the hottest reading from 93 to 96 °C. Each was a short burst:
+the CPU jumped to 94 to 96 °C for a few seconds while the three-minute average was
+comfortable (67 to 78.5 °C). In the heavy last 25 minutes five came in 11 minutes at 3.5 GHz,
+and none in 15 minutes at 3.0 to 3.4 GHz in the same scenes. The cap hardly moves the
+average in that game (the GPU's heat does), but it seems to set how high a short burst
+peaks; and the owner of this laptop works at 80 °C and wants nothing above 85.
+
+- **A limit after a short burst.** When a safety cut breaks the hold while the
+  three-minute average is comfortable (at most 1.5 °C above the target), it counts as a
+  short burst: speed comes back only to 100 MHz below the cap where it happened (3.4 GHz
+  after a burst at 3.5), and a burst under that limit takes it another 100 MHz lower, never
+  more than 300 MHz below the profile's cap. After 15 minutes without a burst the limit
+  rises 100 MHz; after a second burst within the hour, 30 minutes; from the third, 60. Heat
+  that stays is still the three-minute average's job, and games where cuts work as usual
+  (no hold) are not affected.
+- **No cut on an old throttling moment.** After a hold paused, a further cut on the
+  throttling share needs a new throttled reading. Twice in that session the hold lost 400
+  and 500 MHz within 25 seconds, the last cuts on the fading tail of one throttling moment.
+- **Replayed on that session's log**, if 3.4 GHz stays free of bursts as it did there: two
+  bursts instead of six, 7 changes instead of 31, and the same mean speed (3.43 GHz against
+  3.44), as the engine spent minutes at 3.2 or 3.3 GHz after each cut anyway.
+- **Closed-loop simulations** of that game's plant (the GPU's heat, the hold on), an hour
+  with a burst every five minutes, eight runs each, against 12.4.0:
+  - where a burst peaks 3 °C lower for each 100 MHz less: 41 % fewer readings of 94 °C or
+    more, 16 % less throttling and 44 % fewer changes, for 115 MHz of mean cap;
+  - 1 °C lower for each 100 MHz: 21 % fewer of those readings and 5 % less throttling, for
+    113 MHz;
+  - bursts that do not depend on the cap: nothing gained, for 120 MHz; without bursts,
+    36 MHz (the plant's own scatter pauses the hold now and then);
+  - the simulations where cuts work as usual give the same results as 12.4.0.
+  How much less a burst peaks at a lower cap is what that session could not measure, so:
+- **Reports keep each cap's highest CPU reading and its throttled readings**, and the log's
+  "by cap" part shows them. The next sessions show whether 3.4 or 3.3 GHz keeps bursts away.
+- The session summary counts the bursts and the share of the session under a limit. The
+  status line shows the limit and until when, and the log tells each burst, each lower
+  limit and each rise. The Game profile page and the Health card say it in one line.
+- **"Cuts buy little" stays measured.** With that session added, Red Dead Redemption 2's
+  measure went from 0.10 °C per 100 MHz within 0.14 to 0.10 within 0.17: the same estimate
+  with a wider range, as a session run by the engine puts its lower caps in its hottest
+  moments. The rule asked for "surely under a quarter of a degree", so the next session would
+  have cut as usual again; in a test with that data, one burst took the cap from 3.4 to
+  2.9 GHz, and it stayed there. Once a game's measure said cuts buy little, it now takes the
+  estimate itself reaching a quarter of a degree to undo it, for the engine and the Health
+  page alike; the log says when the earlier measure was kept.
+- **HWiNFO starting is no fault.** HWiNFO shares its readings 6 to 10 s after it starts on
+  this laptop, and every session's log began with "turn on Shared Memory Support". In
+  HWiNFO's first minute (its process's age, or the time since this program started it) the
+  log now says it is starting, and the session summary leaves those readings out. A real
+  fault (a layout it cannot read) is still told.
+- `v124` (tests only) runs the engine of 12.4.0, for the comparison. 147 tests.
+
+## 12.4.0: smart in battles, the same target
+
+A battle heats the CPU for a minute or two, and that is when its speed matters most; what
+wears a laptop is heat that stays. The engine before held the target on a 20-second average,
+so it cut within seconds of a heavy scene: in the middle of the battle. It kept the
+temperature well, often under the target.
+
+- **The target on a three-minute average.** 1.5 °C above the target on a three-minute
+  average, the engine cuts 100 MHz (200 MHz from 3 °C), at most once a minute and after a
+  minute of readings; the log calls it "warm". For its first three minutes the average is
+  the plain mean of the readings, so the first one does not weigh for minutes. A battle of
+  a minute or two keeps its speed; heat that stays is brought down.
+- **Safety stays immediate**, on the 20-second average and sized to the error as before:
+  five degrees above the target, throttling in 10 % of readings, or a 98 °C reading.
+- **Speed comes back as before**, 100 MHz every 30 s when the 20-second average is 2.5 °C
+  under the target, unless the three-minute average is still 1.5 °C above it.
+- **Closed-loop simulations of this laptop**, an hour with a two-minute battle every ten
+  minutes, eight runs each, against the engine before:
+  - where throttling is rare, as in this laptop's recent sessions: 35 to 250 MHz more
+    during battles and 50 to 170 MHz more on average, 32 to 45 % fewer changes; the mean
+    0.1 to 0.7 °C warmer and still under the 78 °C target (the engine before kept it 0.7
+    to 2.7 °C under), and throttling 0.1 to 0.4 points more;
+  - where throttling is common (the plant fitted on the first sessions): the same within
+    0.1 °C, as throttling decides.
+- The log and the status line show the three-minute average beside the 20-second one. The
+  Game profile page says in one line how the engine works.
+- One of the Go program's engine tests pinned the cut at once between 1.5 and 5 °C above
+  the target; it now pins the comfort cut after a minute. `legacy` (tests only) runs the
+  engine before, for the comparison.
+
+## 12.3.1: nothing asked of the NVIDIA driver while you play
+
+After updating to 12.2.1, a user noticed the frame rate drop twice, for a fraction of a
+second, in a heavy battle. From 12.2.0 the program had asked the NVIDIA driver, during play,
+why the GPU held its clocks and how much of its video memory was in use: every 5 s in
+12.2.0, every 30 s in 12.2.1, and it opened the driver's library at the start of each
+session. On current drivers such monitoring calls can take tens of milliseconds now and then,
+and frame drops from monitoring tools are reported (HWiNFO's author advises turning off the
+GPU power sensors when they show up). Whether these calls caused those two drops cannot be
+told from here; they are gone now, so they cannot cause one.
+
+- **The GPU's limits and video memory come from HWiNFO's readings**, which it takes anyway:
+  "Performance Limit - Power" and "- Thermal", "GPU Memory Allocated" and "GPU Memory
+  Usage", at every 5-second reading instead of every 30 s. The program makes no calls into
+  the NVIDIA driver while a game runs.
+  - Measured under Wine with a stand-in driver library that logs each call: a two-minute
+    session called it 13 times with 12.3.0 (open, then two calls every 30 s, close) and not
+    once with 12.3.1, and its report still had the GPU's limits and video memory.
+- The NVIDIA library is now used only by the setup check and Check sensors: the automatic
+  checks wait while a game or a full-screen window is in front, and the others run when you
+  open the System page or press a button.
+- The Windows-sensor fallback (a calibrated thermal zone, when HWiNFO does not share) no
+  longer reads the GPU through the driver either: the report then has no GPU readings.
+- Hardware slowdowns of the GPU are no longer counted, as HWiNFO does not show them. They
+  were 0 % in every session on this laptop.
+
+## 12.3.0: what a cut buys
+
+From your own data: in a two-hour Red Dead Redemption 2 session the engine changed the cap
+100 times, while the CPU's temperature followed the scenes and the GPU's heat more than the
+cap. This version measures what a cut buys, and holds where it buys little.
+
+- **Cuts that buy little (adaptive engine).** At the start of a session, the game's earlier
+  session reports give what 100 MHz of cap bought, compared at the same GPU power: a weighted
+  fit of the CPU's temperature over the caps, with the GPU's power standing for the scenes
+  (the engine cuts when it is hot, so heavier scenes sit at lower caps). In that session each
+  100 MHz bought 0.1 °C and 0.2 W, with the GPU drawing 81 % of the power of both. Where each
+  100 MHz bought less than a quarter of a degree (two standard errors included) and the GPU
+  drew two thirds of the power or more, the cap holds while the GPU makes most of the heat
+  (the CPU package under a third of the power of both, the GPU at 30 W or more), and gives
+  back speed it took, 100 MHz a minute. Five degrees above the target, sustained throttling
+  or a 98 °C reading pause the hold and the engine cuts as before; it resumes a degree lower
+  and below half that throttling. A game without that measure, or where cuts cool, runs as
+  before. The log says what was measured at the start of each session, and each pause.
+  - First tried and dropped: judging the engine's own cuts after a minute. Readings scatter
+    about 4 °C and scenes move the average more than the cuts, so in closed-loop simulations
+    the verdict was the same, about one time in six, where cuts cool well and where they do
+    not.
+  - Closed-loop simulation of this laptop: where the CPU follows the GPU's heat, 77 changes an
+    hour fell to 11 and the mean cap rose from 3.19 to 3.47 GHz for 0.2 °C; where cuts cool
+    (about a degree per 100 MHz), the measure came out 0.7 to 0.9 and nothing changed.
+- **Health: what each cap buys.** The card measures what 100 MHz bought at the same GPU
+  power, the GPU's share of the power, and whether the engine holds in this game. Frames are
+  claimed only where HWiNFO measured the game's FPS; otherwise the head says the GPU set the
+  pace, not "no frames lost".
+- **Which process HWiNFO followed.** When the free HWiNFO's PresentMon followed another
+  program than the game (dwm.exe, the one with the most frames), the session report keeps
+  its name, and the log, the last-session card and the cap card say so.
+- **Small shares as counts.** One throttled reading in 1369 reads "once in 1369 readings"
+  instead of "0 %", and marks the session only from 1 % (from 10 %, worth a look). The
+  session summary in the log does the same for throttling and missing temperature data.
+- **Cooling per watt of both.** Cooling over time divides each temperature's rise by the
+  power of the CPU and the GPU together, which share the cooling; before, the CPU's figure
+  was set against its own power and followed the GPU's heat.
+- **Alerts after a session.** What the Health page points out is also told after a session,
+  never during one, in a notification without sound: the cooling a tenth warmer per watt,
+  the GPU slowed by heat or a hardware signal in 5 % of busy readings, video memory 95 % full,
+  a hot spot 20 °C above the GPU, the CPU throttling in 1 % of readings. Each is told once,
+  again only after it cleared (health-alerts.json keeps what was told). The profile's
+  Notifications option covers them too.
+- **System: optimizations for windowed games.** A 15th row: Windows' flip model for DirectX 10
+  and 11 games in a window or a borderless window (SwapEffectUpgradeEnable in
+  DirectXUserGlobalSettings; "Windows default" when it is not set, which differs between PCs).
+  Save your setup again to include it.
+- **The setup check waits for borderless games.** Its automatic checks also wait while any
+  window covers a whole monitor, which Windows' own full-screen test misses.
+- **The clock check, worded from the readings.** In every session on this laptop the
+  P-cores kept to each lower cap and the E-cores kept the clock of the highest one. The
+  session summary now says that ("the E-cores did not follow the lower caps") instead of
+  "another tool may be overriding the cap", which stays for when both core types are above.
+
+## 12.2.1: lighter while you play
+
+Nothing new to look at: the program does less while you play, and shows that it does.
+
+- **The window rests behind a game.** While another program's full-screen window covers the
+  Control Center on its screen, the window no longer reads live data or the mouse list every
+  2 s, and draws nothing. It refreshes at once when it is back in front. The desktop and the
+  taskbar do not count as covering it.
+- **Fewer calls into drivers during a session.** The GPU's strain (NVIDIA driver) and the
+  battery are read every 30 s instead of at each 5-second step; over a session the shares
+  come out the same. A battery that does not report its temperature is asked once a session.
+- **Fewer wake-ups.** Auto's step, the window's refresh and the setup check use coalescable
+  timers (SetCoalescableTimer, with a tenth of their period): Windows may run them with its
+  own wake-ups, so the processor wakes less often. The guard's timers stay exact.
+- **Measured at every session.** Each session report keeps the program's own share of the
+  CPU (all processor threads) during the session: in events.log, and on the System page as
+  "During the last game session (rdr2.exe, 1 h 12 min): 0.01 % of the CPU."
+
+## 12.2.0: what your games cost the laptop
+
+A new **Health** page answers, game by game, the question behind the balance of comfort and
+performance: how much heat each bit of speed costs, and whether the laptop holds up over the
+months. It reads only; a suggestion is shown, never applied.
+
+- **What comfort costs.** Each session now keeps its readings per frequency cap: frames, CPU
+  power and temperature, GPU power, and how often the GPU was at full load. Over every
+  session of a game, the page shows a table of the caps and the lowest cap that kept the
+  frames (within 3 %), with the power and degrees it saved. With one cap only, it says
+  whether the GPU set the pace (a step lower is then worth a try) or the CPU did. Going down,
+  it stops at the first cap that lost frames. When the GPU drew more power at a lower CPU cap,
+  it says so: Dynamic Boost may have given it what the CPU left.
+- **The GPU's strain**, from the NVIDIA driver every 5 s during a session: why it held its
+  clocks (its power limit, normal under full load, or heat and hardware slowdowns), its
+  video memory at the peak, and its hot spot where HWiNFO shows it. Heat slowdowns, nearly
+  full video memory and a hot spot 20 °C or more above the GPU temperature are pointed out.
+- **Cooling over the months.** How many degrees each watt adds above the temperature a
+  session started from, for the CPU and the GPU, in sessions of 10 minutes or more that
+  started cool (60 °C or less). The first three are compared with the last three, at least
+  two weeks apart: steady, a little warmer (10 %), or clearly warmer (20 %), which points to
+  dust or drying thermal paste. A small chart shows every comparable session.
+- **The battery while playing**, over the last 10 sessions of every game: the charge, how
+  much of the time it was full and plugged in, its temperature where the battery reports it,
+  and its full-charge capacity across the months.
+- Session reports keep these as well, and the last 300 are kept (12.1.0 kept 60); reports
+  from 12.1.0 still read. The log line of each session has them too.
+- The System page's battery reading moved to a module shared with sessions; with no battery,
+  the row says "No battery".
+
+## 12.1.0: your setup checked, every game session reported
+
+From a list of optimization ideas, only what measures and changes nothing was taken. NVIDIA
+App settings (DLSS, frame limits, Smooth Motion), the GPU's voltage and power limits, game
+settings, services, the registry, memory, BIOS, the EC and the fans are left alone.
+
+- **System page: your setup, checked.** A new page lists 14 facts, read the way Windows and
+  the NVIDIA driver report them:
+  - the screen: resolution; refresh rate, and the highest it offers at that resolution;
+    scaling as it is now (GetDpiForMonitor, not the value from sign-in); and the adapter
+    that drives it (the NVIDIA GPU in Discrete GPU mode);
+  - the GPU, through nvml.dll: driver version; Resizable BAR (on when BAR1 is as large as
+    the video memory); the PCIe link (the most it runs at is compared; the current link
+    drops when the GPU idles, and is only shown);
+  - Windows: hardware-accelerated GPU scheduling, Game Mode and TRIM (the registry values
+    Settings and fsutil read); memory compression (whether Windows runs its Memory
+    Compression process); the page file; the active power plan;
+  - battery wear (full charge against design capacity, and cycles), for information only.
+- **Save as my setup** keeps what a fresh check reads in setup-baseline.json. Checks run a
+  minute after the program starts, every 6 hours, when the page opens, and on **Check
+  now**, each on a thread of its own. Automatic checks wait while a listed game, a
+  full-screen program or the sleep guard runs, or the screen is off, because a game may set
+  its own display mode.
+- **A change is told once, and never undone.** A change is looked at again 2 minutes later
+  and reported only if it is still there: one line in events.log and one notification. Its
+  row shows the value you saved beside the new one, and a dot marks System in the
+  navigation. When it goes back, the log says so. If you made the change yourself, save
+  your setup again. A fact that cannot be read shows as Unknown and never counts as a
+  change.
+- **A report for every game session.** When a listed game closes, its readings give:
+  - CPU and GPU temperature (mean, 95th percentile, maximum);
+  - CPU package and GPU power, and FPS per watt of the two;
+  - FPS (mean, median, lowest reading) and throttling;
+  - what set the pace: the GPU (95 % load or more for most of the session) or a frame cap
+    (FPS steady within 3 % below full GPU load);
+  - a verdict from the 95th percentiles: comfortable up to 80 °C for the CPU and 75 °C for
+    the GPU, worth watching up to 90 °C and 82 °C, worth a look above.
+
+  The Games page shows the selected game's last session, events.log every number, and
+  session-reports.json keeps the last 60. A session needs a minute and 10 readings. For
+  this, sessions with a fixed profile now read HWiNFO's shared data every 5 s when HWiNFO
+  shares it, and HWiNFO's "GPU Power" (or "Total Board Power") is read for the GPU.
+- **This program**: on the System page, the program's own CPU use (an average since it
+  started, across all processor threads) and memory, as Windows measures them.
+
 ## 12.0.7: when Windows lights the screen, it shows nothing
 
 On the laptop, a key press still lit the screen while the key lock swallowed the key. Windows
