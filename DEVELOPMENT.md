@@ -65,7 +65,7 @@ PAGE is one of overview, guard, games, profile, health, cpu, sensors, system, ev
 
 ## Tests
 
-- **`cargo test`: 147 tests on any OS.** All 88 test functions of the Go program pass in
+- **`cargo test`: 153 tests on any OS.** All 88 test functions of the Go program pass in
   Rust, with the same tables (since 12.4.0, one of them pins the cut between 1.5 and 5 °C
   above the target after a minute instead of at once). The closed-loop simulations of the adaptive engine use
   Go's `math/rand` streams, reproduced bit for bit.
@@ -190,6 +190,47 @@ PAGE is one of overview, guard, games, profile, health, cpu, sensors, system, ev
       a key still held after waking was let go after 10 s;
     - with another desktop holding the keyboard, a wake without input turned the screen off
       again, and a wake right after a software key press ended the guard.
+  - **12.6.0, every burst counts, and the safe cap.** `fake_hwinfo` replayed 77 °C with the
+    GPU at 85 W and a 12-second burst (92 to 96 °C, throttled) every five minutes, with the
+    user's real session reports (five Red Dead Redemption 2 sessions, the last two with
+    per-cap throttling) and a 3.4 GHz profile. Checked:
+    - at the session start the log gave the measure compared within each session (0.08 °C
+      per 100 MHz, within 0.20, 4 sessions: "kept"), then the safe cap ("throttled in 9 of
+      577 readings at 3.3 GHz and above, and in 0 of 678 at 3.2 GHz (0.09% likely by
+      chance): the session starts at 3.2 GHz");
+    - the first decision, 10 s in: "3400 -> 3200 MHz (learned)"; the Sensors page's status
+      "learned from earlier sessions: up to 3.2 GHz until ..." (an hour on);
+    - the first burst, at 3.2 GHz: "short burst at 3.2 GHz (95 C, 3 min average 78.3 C): the
+      limit goes down to 3.1 GHz until ..., 15 min without another"; the second, at 3.1:
+      "another short burst ... the limit stays at 3.1 GHz, as low as it goes", 30 min;
+    - that cut landed on the 2.8 GHz minimum with throttling at 15 %, and no notice came
+      (12.5.x told "CPU still throttling at the minimum cap" at once); the cap left it 70 s
+      later;
+    - the summary: "started at 3.2 GHz, the highest cap that did not throttle in earlier
+      sessions: a limit held the speed in 98% of the session (lowest 3.1 GHz), short
+      bursts 2";
+    - the Health card: "3.3 GHz and above throttled in 9 of 577 readings, 3.2 GHz in none of
+      678: sessions start there", inside the card; the Game profile page's new line fits.
+    - With the demo sessions (cuts cool) the log said "Cuts as usual" and no safe cap.
+  - **12.5.2, a lock while the screen is off.** `fakeevent` 102 sends WM_WTSSESSION_CHANGE,
+    and `fakeevent seq` posts several events from one process (each new Wine process brings
+    input with it, which the lock-screen check counts). With the fake input desktop
+    (C:\fakedev\desktop.txt) set to Winlogon after the lock, checked:
+    - a lock kept the guard: "Session locked while the screen is off ... the guard continues";
+    - the lock screen lighting with no input in 5 s was turned off again, and lighting again
+      3 s later ended the guard ("display on twice at the lock screen");
+    - a key just before the lock screen lit ended the guard at once;
+    - an unlock ended it ("Restoring mouse: session unlocked");
+    - with the keyboard's desktop unreadable when the guard began, a lock ended the guard as
+      before ("session locked").
+  - **12.5.1, the notification-area icon.** A test hook (fake event 7) removes the icon and
+    keeps the taskbar from taking one for 8 s, as at an early sign-in; `fakeevent` 100 sends
+    the close button's WM_CLOSE and 101 the taskbar's "TaskbarCreated". Checked: a close
+    hides the window (no taskbar button); with the icon missing, a close leaves the window
+    minimized on the taskbar, and three tries later (every 3 s) the icon is in and the window
+    hidden; "TaskbarCreated" while the taskbar takes nothing does the same. Wine has no
+    integrity levels, so `ChangeWindowMessageFilterEx` (an administrator's window lets the
+    taskbar's message in) was not tested there; the tries cover it either way.
   - **12.5.0, short bursts.** `fake_hwinfo` replayed 77 °C with the GPU at 85 W and a
     12-second burst (92 to 96 °C, throttled) every five minutes, with the user's real session
     reports (three Red Dead Redemption 2 sessions; a 3.4 GHz profile). Checked:
@@ -313,7 +354,7 @@ PAGE is one of overview, guard, games, profile, health, cpu, sensors, system, ev
 
 ## Install, update, uninstall (details)
 
-Run `VictusPointerGuardV12_5_0_Setup.exe`. It asks for administrator permission, as 11.x
+Run `VictusPointerGuardV12_6_0_Setup.exe`. It asks for administrator permission, as 11.x
 did. The sign-in task is registered for your account, so use the same account.
 
 - **Start automatically when I sign in** creates the task (highest privileges,

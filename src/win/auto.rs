@@ -6,7 +6,7 @@
 use crate::forms::{self, cap_name, ProfileForm, PRESETS};
 use crate::logf;
 use crate::policy::adaptive::{ControlConfig, SessionStats, ThermalController, CTL_DEAD_DOWN, CTL_RECOVER_DUTY_IN, CTL_RECOVER_MARGIN, GUARD_MARGIN, SOURCE_HWINFO, SOURCE_WINDOWS};
-use crate::policy::health::{alert_notice, alerts, game_cuts_little, to_tell};
+use crate::policy::health::{alert_notice, alerts, game_cuts_little, game_safe_cap, to_tell};
 use crate::policy::auto_cpu::{change_game, parse_games, AutoCpuState, AutoNoticeState, DEFAULT_GAMES};
 use crate::policy::auto_profile::{apply_profile, choose_game, game_profile, new_auto_session, AutoProfileConfig, AutoProfileSession, ProfileStore};
 use crate::policy::builtin_sensors::{effective_target, hwinfo_starting, merge_calibration, pick_source, wait_reason, Calibrator, HWINFO_STARTING, SOURCE_NONE};
@@ -525,11 +525,13 @@ impl App {
         if self.adaptive_game.as_ref() != Some(&id) {
             self.close_windows_sensors();
             self.adaptive = ThermalController::default();
-            // What a cut bought in this game's earlier sessions (12.3.0).
+            self.adaptive_stats = SessionStats::default();
+            // What a cut bought in this game's earlier sessions, each compared within itself
+            // (12.3.0, 12.6.0).
             if let Some((b, little, kept)) = game_cuts_little(&self.reports, &s.game) {
                 self.adaptive.weak_cuts = little;
                 logf!(
-                    "Adaptive: in earlier {} sessions each 100 MHz of cap bought {:.2} C (within {:.2}) and {:.2} W at the same GPU power, and the GPU drew {:.0}% of the power of both ({} readings at {} caps). {}",
+                    "Adaptive: in earlier {} sessions, compared within each at the same GPU power, each 100 MHz of cap bought {:.2} C (within {:.2}) and {:.2} W, and the GPU drew {:.0}% of the power of both ({} readings at {} caps in {} sessions). {}",
                     s.game,
                     b.degrees,
                     2.0 * b.se,
@@ -537,6 +539,7 @@ impl App {
                     100.0 * b.gpu_share,
                     b.n,
                     b.caps,
+                    b.sessions,
                     if little {
                         format!(
                             "Cuts buy little here{}: while the GPU makes most of the heat, the cap holds and gives back speed it took, 100 MHz a minute; it still cuts from {} C, with throttling or on a spike, and after a short burst speed comes back only to 100 MHz below it for 15 min or more.",
@@ -547,14 +550,35 @@ impl App {
                         "Cuts as usual.".to_string()
                     }
                 );
+                // Where cuts buy little, the cap sets how high a burst peaks: the session starts
+                // at the highest cap that did not throttle in earlier sessions (12.6.0).
+                if little {
+                    if let Some((sc, cap)) = game_safe_cap(&self.reports, &s.game).and_then(|sc| Some((sc, sc.start(s.upper, s.floor)?))) {
+                        self.adaptive.learn(cap, now);
+                        self.adaptive_stats.learned = cap;
+                        logf!(
+                            "Adaptive: in earlier {} sessions the CPU throttled in {} of {} readings at {} and above, and in {} of {} at {} ({} likely by chance): the session starts at {}, and {} is tried after an hour without a short burst",
+                            s.game,
+                            sc.hot_thr,
+                            sc.hot_n,
+                            cap_name(sc.hot),
+                            sc.thr,
+                            sc.n,
+                            cap_name(sc.cap),
+                            if sc.chance < 0.0001 { "under 0.01%".to_string() } else { format!("{:.2}%", 100.0 * sc.chance) },
+                            cap_name(cap),
+                            cap_name(cap + 100)
+                        );
+                    }
+                }
             }
-            self.adaptive_stats = SessionStats::default();
             self.adaptive_clocks = ClockCheck::default();
             self.adaptive_wait_since = None;
             self.adaptive_wait_logged.clear();
             self.adaptive_wait_notified = false;
             self.calib = Calibrator::default();
             self.warned_floor = false;
+            self.floor_since = None;
             self.adaptive_game = Some(id);
             self.hwinfo_act(HwinfoEvent::SessionStart);
         }
@@ -637,6 +661,9 @@ impl App {
                 epp
             );
         }
+        if s.target[0] > s.floor {
+            self.floor_since = None;
+        }
         let mut status = format!("Cap {}", cap_name(s.target[0]));
         if s.epp_assist > 0 {
             status += &format!(", EPP {}", s.target[3]);
@@ -685,6 +712,8 @@ impl App {
         }
         let clock = |ms: Ms| format_clock(ms, utc_offset_min())[..5].to_string();
         let minutes = |ms: Ms| ms / 60_000;
+        // A session that started at a learned cap has a limit before its first burst (12.6.0).
+        let burst = if self.adaptive_stats.bursts > 1 { "another short burst" } else { "short burst" };
         match dec.limit_note {
             "burst" => logf!(
                 "Adaptive: short burst at {} ({:.0} C, 3 min average {:.1} C): speed comes back only up to {} until {}, {} min without another (bursts peak higher at a higher cap)",
@@ -695,15 +724,33 @@ impl App {
                 clock(dec.limit_until),
                 minutes(dec.limit_wait)
             ),
-            "lower" => logf!("Adaptive: another short burst, at {}: the limit goes down to {} until {}, {} min without another", cap_name(old[0]), cap_name(dec.limit), clock(dec.limit_until), minutes(dec.limit_wait)),
-            "again" => logf!(
-                "Adaptive: another short burst, at {}: the limit stays at {}, as low as it goes (300 MHz below the profile's cap), until {}",
+            "lower" => logf!(
+                "Adaptive: {burst} at {} ({:.0} C, 3 min average {:.1} C): the limit goes down to {} until {}, {} min without another",
                 cap_name(old[0]),
+                sample.temp,
+                dec.comfort,
+                cap_name(dec.limit),
+                clock(dec.limit_until),
+                minutes(dec.limit_wait)
+            ),
+            "again" => logf!(
+                "Adaptive: {burst} at {} ({:.0} C, 3 min average {:.1} C): the limit stays at {}, as low as it goes (300 MHz below the profile's cap), until {}",
+                cap_name(old[0]),
+                sample.temp,
+                dec.comfort,
                 cap_name(dec.limit),
                 clock(dec.limit_until)
             ),
+            "kept" => logf!("Adaptive: {burst} at {} ({:.0} C): the limit stays at {} until {}", cap_name(old[0]), sample.temp, cap_name(dec.limit), clock(dec.limit_until)),
             "raised" if dec.limit == 0 => logf!("Adaptive: no short burst for {} min: speed may come back up to the profile's {}", minutes(dec.limit_wait), cap_name(s.upper)),
             "raised" => logf!("Adaptive: no short burst for {} min: the limit rises to {} until {}", minutes(dec.limit_wait), cap_name(dec.limit), clock(dec.limit_until)),
+            "probe" => logf!(
+                "Adaptive: no short burst for {} min: trying {}, 100 MHz above the {} learned from earlier sessions, until {}; a short burst brings it back",
+                minutes(dec.limit_wait),
+                cap_name(dec.limit),
+                cap_name(dec.learned),
+                clock(dec.limit_until)
+            ),
             _ => {}
         }
         if dec.reason == "recovery-start" {
@@ -720,7 +767,11 @@ impl App {
             status += &format!(" | cap held: cuts buy little here (CPU {:.0} W, GPU {:.0} W)", dec.cpu_w, dec.gpu_w);
         } else if s.target[0] <= s.floor && dec.fresh && dec.error > CTL_DEAD_DOWN {
             status += " | at minimum cap";
-            if !self.warned_floor {
+            // A short burst can cut to the minimum cap with its throttling still in the average:
+            // the notice waits for a minute there, so it speaks of the cooling, not of a burst
+            // (12.6.0).
+            let since = *self.floor_since.get_or_insert(now);
+            if !self.warned_floor && now - since >= FLOOR_NOTICE_AFTER {
                 self.warned_floor = true;
                 if dec.duty >= CTL_RECOVER_DUTY_IN {
                     // Throttling at the lowest allowed frequency is a cooling limit worth a notice.
@@ -734,7 +785,13 @@ impl App {
             }
         }
         if dec.limit > 0 {
-            status += &format!(" | after a short burst: up to {} until {}", cap_name(dec.limit), clock(dec.limit_until));
+            let why = match dec.learned {
+                0 => "after a short burst",
+                l if dec.limit == l => "learned from earlier sessions",
+                l if dec.limit > l => "trying",
+                _ => "after a short burst",
+            };
+            status += &format!(" | {why}: up to {} until {}", cap_name(dec.limit), clock(dec.limit_until));
         }
         self.sensor_status(status);
         Ok(())
@@ -1176,6 +1233,8 @@ pub fn go_values(v: &[u32]) -> String {
 
 /// How often a session reads the battery's charge state (12.2.1).
 const EXTRAS_EVERY_MS: Ms = 30_000;
+/// A minute at the minimum cap with the average above the target before it is told (12.6.0).
+const FLOOR_NOTICE_AFTER: Ms = 60_000;
 
 /// Where the session reports are kept (12.1.0).
 fn reports_path() -> std::path::PathBuf {

@@ -11,9 +11,34 @@ pub fn release_for_power_event(protected: bool, _requested: bool, event: u32) ->
 }
 
 /// Lock/unlock (7, 8) can happen during the transition: protected sleep waits for display
-/// confirmation. Other session changes stay fail-open.
-pub fn release_for_session_event(protected: bool, event: u32) -> bool {
-    !protected || (event != 7 && event != 8)
+/// confirmation. A display-off guard goes on through a lock (7) when a key on the lock screen
+/// can end it (`lock_screen_exit`), 12.5.2: Windows locks the session a while after the screen
+/// goes off when it asks for sign-in after you have been away, 15 minutes later on the owner's
+/// laptop, and that ended the guard. The mouse came back on and the display timeout went back
+/// to never, so the next nudge lit the screen for hours. Other session changes stay fail-open.
+pub fn release_for_session_event(protected: bool, lock_screen_exit: bool, event: u32) -> bool {
+    if protected {
+        return event != 7 && event != 8;
+    }
+    !(event == 7 && lock_screen_exit)
+}
+
+/// A session change (WM_WTSSESSION_CHANGE), in words for the log.
+pub fn session_event_name(event: u32) -> &'static str {
+    match event {
+        1 => "console connected",
+        2 => "console disconnected",
+        3 => "remote connected",
+        4 => "remote disconnected",
+        5 => "signed in",
+        6 => "signed out",
+        7 => "locked",
+        8 => "unlocked",
+        9 => "remote control changed",
+        10 => "created",
+        11 => "ended",
+        _ => "changed",
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +135,19 @@ mod tests {
 
     #[test]
     fn session_events() {
-        assert!(!release_for_session_event(true, 7) && !release_for_session_event(true, 8) && release_for_session_event(false, 7));
+        assert!(!release_for_session_event(true, false, 7) && !release_for_session_event(true, false, 8) && release_for_session_event(false, false, 7));
+    }
+
+    #[test]
+    fn a_lock_does_not_end_the_guard() {
+        // Windows locking the session while the screen is off: the guard goes on when a key on
+        // the lock screen can end it, and ends as before when it cannot (12.5.2).
+        assert!(!release_for_session_event(false, true, 7) && release_for_session_event(false, false, 7));
+        // Unlocking, signing out, a remote session: the guard ends, whatever the lock screen.
+        for e in [1, 2, 3, 4, 5, 6, 8, 9, 10, 11] {
+            assert!(release_for_session_event(false, true, e) && release_for_session_event(false, false, e), "{e}");
+        }
+        assert_eq!((session_event_name(7), session_event_name(8), session_event_name(42)), ("locked", "unlocked", "changed"));
     }
 
     #[test]
@@ -162,7 +199,7 @@ mod tests {
             assert!(!release_for_power_event(true, true, ev), "premature release on {ev}");
             assert_eq!(c.release_reason(now + 3600 * SECOND), None, "dark cycle released");
         }
-        assert!(!release_for_session_event(true, 7) && !release_for_session_event(true, 8), "session event released dark cycle");
+        assert!(!release_for_session_event(true, true, 7) && !release_for_session_event(true, true, 8), "session event released dark cycle");
         let wake = now + 3600 * SECOND;
         c.display(1, wake);
         assert_eq!(c.release_reason(wake + 349), None, "released before settling");

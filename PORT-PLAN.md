@@ -41,6 +41,25 @@ and setting, in the dark design. Go stays in use until 12.0.0 is complete and ve
   policy::{cpu_topology, sensors} and the new settings module when the UI is ported.
 
 ## Status
+- 2026-12-10: 12.6.0: `health::cuts_buy` takes each session's per-cap readings and compares
+  within them (each session's weighted mean taken away; `wls` without an intercept, a degree
+  of freedom per session). `health::safe_cap` finds the highest cap with ten minutes of
+  readings, at most 1 in 500 throttled, where the caps above throttled more by more than
+  chance (`fewer_by_chance`, Fisher's exact test, 1 %); `SafeCap::start` bounds it by the
+  profile. `ThermalController::learn` starts the limit there for `CTL_LEARN_WAIT`; at or above
+  it each step waits an hour ("probe"). A burst is every safety cut in a hold's pause
+  `CTL_BURST_GAP` after the last (`last_safety`), whatever the comfort average; `v125` keeps
+  12.5.x's rule for the simulations, `SimPlant::thr_scale` the steep throttling of the last
+  sessions. `App::floor_since` delays the minimum-cap notice by `FLOOR_NOTICE_AFTER`.
+- 2026-12-10: 12.5.2: `release_for_session_event(protected, lock_screen_exit, event)` keeps a
+  display-off guard through a lock (7) when the key lock is on and the keyboard's desktop is
+  readable; `App::session_locked` and `locked_wake` end it when the lock screen lights twice
+  within `REWAKE_WINDOW` without input. `session_event_name` names session changes in the log.
+- 2026-12-09: 12.5.1: `tray_ready` adds the notification-area icon (NIM_ADD, or NIM_MODIFY
+  when a late add went through) and tries again every 3 s (`TIMER_TRAY`) until it is in;
+  `hide_window` minimizes only while it is missing (`tray_fallback`), and the window moves to
+  the notification area once it is in. `ChangeWindowMessageFilterEx` lets "TaskbarCreated"
+  into the administrator's window.
 - 2026-12-09: 12.5.0: short bursts. A safety cut that breaks a hold on a comfortable
   three-minute average (at most 1.5 °C above the target) is a burst (`ThermalController::burst`):
   raises stop 100 MHz below the cap it happened at (`top`), a burst under the limit takes it

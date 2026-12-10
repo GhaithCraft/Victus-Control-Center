@@ -3,6 +3,114 @@
 Every version of Victus Control Center, newest first. Each one installs over the one
 before it, keeping settings, game library and logs.
 
+## 12.6.0: every burst counts, and each game starts at its safe cap
+
+The next Red Dead Redemption 2 session, with 12.5.2 (38 minutes), went worse than the one
+before: throttling in 2 % of the readings (8), up to 97 °C, 87 °C at the 95th percentile, and
+the Health alert. The limit after a short burst let the speed back too soon:
+
+- 65 s after the first burst a second one came at 3.3 GHz (97 °C, throttled). The hold was
+  still paused, and only the cut that paused it counted.
+- Two more came while the three-minute average stood at 79.6 and 80.3 °C, just above the
+  1.5 °C mark (the GPU's heat keeps it near there in heavy scenes), so they did not count
+  either.
+- The limit lifted on time, and bursts came back at 3.5 and 3.4 GHz.
+
+Over both sessions with per-cap throttling, readings at 3.2 GHz or less never throttled (815)
+and 9 of 577 at 3.3 GHz or more did. The owner's rule is 80 °C to work at and nothing above 85.
+
+- **Every burst counts**, where cuts buy little: the safety cut that pauses a hold, and one in
+  a pause 30 s or more after the last, whatever the three-minute average. A cut 10 s after
+  another is the same burst, still in the 20-second average.
+- **Each game starts at its safe cap.** From the per-cap throttling of a game's earlier
+  sessions (12.5.0 and later), the engine finds the highest cap with ten minutes of readings
+  and no more than 1 in 500 throttled, where the caps above it throttled more, and by more
+  than chance (Fisher's exact test, 1 %). For Red Dead Redemption 2 that is 3.2 GHz: none of
+  its 678 readings throttled, 9 of 577 at 3.3 GHz and above did (0.09 % likely by chance).
+  - The session starts there, never more than 300 MHz below the profile's cap.
+  - After an hour without a short burst it tries 100 MHz more, and a burst there brings it
+    back for another hour.
+  - Only where cuts buy little; the profile's cap itself never changes.
+  - After the first of those sessions alone there was none: one throttled reading is no
+    evidence.
+- **The measure compares within each session.** Pooled across sessions, a warmer afternoon
+  read as the doing of the caps it ran at. With the fourth and fifth sessions, Red Dead
+  Redemption 2's measure went from 0.10 to 0.24, then 0.29 °C per 100 MHz, past a quarter of
+  a degree, so the next session would have cut as usual: down toward 2.8 GHz in heavy scenes,
+  for little cooling. Compared within each session it is 0.08 (within 0.20), and cuts still
+  buy little. For one session the two measures are the same.
+- **The minimum-cap notice waits a minute.** A burst's cut can land on the minimum cap with
+  its throttling still in the average, and "CPU still throttling at the minimum cap, check
+  the cooling" came at once. Now it needs a minute there.
+- **Replayed on that session's log:** the second burst would have taken the limit to 3.2 GHz
+  for 30 minutes, to the end of the session, so the later bursts at 3.3, 3.4 and 3.5 GHz
+  would have met 3.2 GHz instead, where the session before never throttled. From the next
+  session on, the start is 3.2 GHz.
+- **Closed-loop simulations,** eight one-hour sessions each, where cuts buy little:
+  - throttling only near 97 °C and steeply, as in this laptop's last sessions, with bursts
+    3 °C lower per 100 MHz: 3.2 GHz learned; starting there, throttling 0.19 % to 0.04 %,
+    readings of 94 °C or more 61 to 23, changes 14 to 8, for 98 MHz of mean cap;
+  - where throttling does not depend on the cap: nothing learned, nothing changed;
+  - bursts only 1 °C lower per 100 MHz: 3.2 GHz learned at first, but once sessions start
+    there it throttles too, and the next measure finds no safe cap. The learning undoes
+    itself where it buys little.
+  - Counting every burst costs 16 to 24 MHz against 12.5.x where there are bursts (nothing
+    without), with 2 to 6 fewer readings of 94 °C or more.
+- **What you see:**
+  - the log at a session's start says what was learned and where the session starts;
+  - the status line shows "learned from earlier sessions: up to 3.2 GHz until ...", or
+    "trying" for the step above;
+  - the summary: "started at 3.2 GHz, the highest cap that did not throttle in earlier
+    sessions";
+  - the Health card: "3.3 GHz and above throttled in 9 of 577 readings, 3.2 GHz in none of
+    678: sessions start there."
+- Tested in Wine with the user's real reports: see DEVELOPMENT.md. 153 tests.
+
+## 12.5.2: the screen stays off while you are away
+
+A user left the laptop with the screen off and came home to find it on. Their logs showed
+why. On two evenings the guard ended exactly 15 minutes after the screen went off
+("Restoring mouse: session changed"), when Windows locked the session, as it does a set time
+after the screen goes off when it asks for sign-in after you have been away. A lock ended
+every guard ("fail-open"), so the USB mouse came back on and the display timeout went back to
+never on AC. Hours later Windows logged "exiting Modern Standby, Reason: Input Mouse" (a
+wireless mouse can send a signal by itself), and the screen stayed on until the user
+returned.
+
+- **A lock no longer ends the guard**, when a key on the lock screen can end it: with
+  **Wake only with Ctrl+Alt+F9 or F12** on and the keyboard's desktop readable, as on that
+  laptop. The mouse stays off, the screen dark and the brightness at 0. Otherwise a lock ends
+  the guard as before.
+- **You are never shut out.** On the lock screen no program hears keys, the shortcut
+  included. A key or the touchpad there lights the screen, and with input in the last 5 s
+  the guard ends (12.0.6). If the lock screen lights twice within two minutes without input
+  the program can see, that is taken as you too, and the guard ends.
+- Unlocking, signing out, a remote session and every other session change still end it.
+- The log names each session change: "Session locked while the screen is off ... the guard
+  continues", "Restoring mouse: session unlocked".
+- Tested in Wine with a fake lock screen: see DEVELOPMENT.md. 148 tests.
+
+## 12.5.1: closing the window no longer leaves it on the taskbar
+
+A user saw the window go to the taskbar when closed, instead of into the notification area.
+Closing hides the window only while the app's notification-area icon is there; without it,
+the window waits minimized on the taskbar so the app stays reachable. The icon goes missing
+when the sign-in task starts the app before the taskbar is ready, the likely case here: the
+add fails, and the taskbar's "TaskbarCreated" message, which says when to add icons again,
+never comes in, because Windows keeps messages from programs that do not run as
+administrator (the taskbar) out of the windows of programs that do (this one) unless they
+are let in.
+
+- The window lets "TaskbarCreated" in (`ChangeWindowMessageFilterEx`), so the icon also comes
+  back after Explorer restarts.
+- A missing icon is tried again every 3 seconds until Windows takes it. An add that Windows
+  answered late but carried out is recognized (the icon can then be changed).
+- Once the icon is in, a window that waits minimized for it moves there, and the log says
+  after how many tries.
+- Closing the window, the tray menu and the rest are unchanged. In Wine, with a test hook that
+  keeps the taskbar from taking icons for 8 seconds: a close left the window on the taskbar,
+  and three tries later it was in the notification area.
+
 ## 12.5.0: short bursts, and no cut on an old throttling moment
 
 The first Red Dead Redemption 2 session with 12.4.0 (69 minutes) did what 12.4.0 promised:

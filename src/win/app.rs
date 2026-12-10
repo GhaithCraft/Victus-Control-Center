@@ -19,7 +19,7 @@ use crate::win::display_off;
 use crate::win::input_lock;
 use crate::policy::guard_health::{active_sleep_state, off_confirmation, release_overdue, ActiveSleep, OffCheck, OFF_CONFIRM_WAIT, RELEASE_DEADLINE};
 use crate::policy::power::sleep_wanted_for_mode;
-use crate::policy::protected::{auto_arm_allowed, release_for_power_event, release_for_session_event, suspend_action, SleepCycle, SuspendAction};
+use crate::policy::protected::{auto_arm_allowed, release_for_power_event, release_for_session_event, session_event_name, suspend_action, SleepCycle, SuspendAction};
 use crate::policy::sample::SensorSample;
 use crate::policy::selection::{targets, Device};
 use crate::policy::Ms;
@@ -56,6 +56,8 @@ pub const TIMER_AUTO_CPU: usize = 5;
 pub const TIMER_HWINFO_TEST: usize = 6;
 /// Checks a wake you asked for (12.0.6).
 pub const TIMER_WAKE: usize = 7;
+/// Tries the notification-area icon again until Windows takes it (12.5.1).
+pub const TIMER_TRAY: usize = 9;
 
 /// Questions whose answer continues a command.
 #[derive(Debug, Clone, PartialEq)]
@@ -176,6 +178,10 @@ pub struct App {
     /// Whether this guard can tell when another desktop (the lock screen, Ctrl+Alt+Del) has
     /// the keyboard; read when the lock starts, with you at the desktop (12.0.6).
     pub desktop_check: bool,
+    /// Windows locked the session during this guard, and when the lock screen last came on
+    /// without input we could see (12.5.2).
+    pub session_locked: bool,
+    pub locked_wake: Option<Ms>,
     /// When the screen last came on from off, and when a guard last ended: Ctrl+Alt+F9 then
     /// wakes instead of starting a guard (12.0.6).
     pub display_on_at: Option<Ms>,
@@ -226,6 +232,8 @@ pub struct App {
     pub adaptive_wait_logged: String,
     pub adaptive_wait_notified: bool,
     pub warned_floor: bool,
+    /// Since when the cap is at the minimum with the average above the target (12.6.0).
+    pub floor_since: Option<Ms>,
     /// The session the controller state belongs to (Go compared session pointers).
     pub adaptive_game: Option<(String, Ms)>,
     pub session_started: Ms,
@@ -248,6 +256,11 @@ pub struct App {
     pub events: Vec<String>,
     pub effects: Vec<Effect>,
     pub tray_added: bool,
+    /// The window waits minimized on the taskbar only because the notification-area icon is
+    /// missing; it moves there once the icon is added (12.5.1).
+    pub tray_fallback: bool,
+    /// Tries since the icon went missing (0: none missing).
+    pub tray_tries: u32,
 }
 
 pub fn root() -> PathBuf {
@@ -319,6 +332,8 @@ impl App {
             shortcut_only: false,
             input_locked: false,
             desktop_check: false,
+            session_locked: false,
+            locked_wake: None,
             display_on_at: None,
             guard_ended_at: None,
             wake_tries: 0,
@@ -352,6 +367,7 @@ impl App {
             adaptive_wait_logged: String::new(),
             adaptive_wait_notified: false,
             warned_floor: false,
+            floor_since: None,
             adaptive_game: None,
             session_started: 0,
             session_pdh: None,
@@ -370,6 +386,8 @@ impl App {
             events: Vec::new(),
             effects: Vec::new(),
             tray_added: false,
+            tray_fallback: false,
+            tray_tries: 0,
         }
     }
 
@@ -575,6 +593,7 @@ impl App {
         display_off::restore("guard ending");
         self.releasing = true;
         self.seen_off = false;
+        (self.session_locked, self.locked_wake) = (false, None);
         if self.active && self.release_since.is_none() {
             self.release_since = Some(mono_ms());
         }
@@ -1000,6 +1019,7 @@ impl App {
         self.devices.clear();
         self.off_requested = false;
         self.seen_off = false;
+        (self.session_locked, self.locked_wake) = (false, None);
         self.releasing = false;
         self.protected_sleep = false;
         self.worker = None;
@@ -1166,7 +1186,7 @@ impl App {
                         let yours = !ok || (unsafe { GetTickCount() }.wrapping_sub(tick) as Ms) <= FOREIGN_DESKTOP_INPUT;
                         logf!(
                             "Display on while another desktop has the keyboard (lock screen, Ctrl+Alt+Del screen or a secure prompt; no program hears the shortcut there): {}",
-                            if yours { "input just now, so it is yours and the guard ends" } else { "no input, so it is turned off again" }
+                            if yours { "input just now, so it is yours and the guard ends" } else { "no input in the last 5 s" }
                         );
                         yours
                     } else {
@@ -1178,6 +1198,17 @@ impl App {
                     let (tick, ok) = App::last_input_tick();
                     !ok || !self.off_input_known || tick != self.off_input_tick
                 };
+                // Locked: the lock screen coming on twice within two minutes, without input we
+                // could see, is taken as you trying to sign in, and the guard ends (12.5.2), so a
+                // lock screen that does not report your keys can never shut you out.
+                if self.session_locked && !input {
+                    if self.locked_wake.is_some_and(|t| now - t < REWAKE_WINDOW) {
+                        logf!("Display on again at the lock screen within {}: the guard ends, so you can sign in", go_duration(REWAKE_WINDOW));
+                        self.stop("display on twice at the lock screen", false);
+                        return;
+                    }
+                    self.locked_wake = Some(now);
+                }
                 let cause = self.cause.filter(|&(t, _)| explains_wake(Some(t), now)).map(|(_, what)| what);
                 match self.wakes.display_on(now, input, cause.is_some()) {
                     DisplayOn::End => self.stop("display no longer off", false),
@@ -1404,8 +1435,18 @@ impl App {
         if self.active && self.protected_sleep {
             logf!("Sleep cycle session notification 0x{wp:X}");
         }
-        if self.active && release_for_session_event(self.protected_sleep, wp) {
-            self.stop("session changed", false);
+        if !self.active {
+            return;
+        }
+        // A key on the lock screen ends the guard only with the key lock on and the keyboard's
+        // desktop readable; without that, a lock ends the guard as before 12.5.2.
+        let lock_screen_exit = self.shortcut_only && self.input_locked && self.desktop_check;
+        if release_for_session_event(self.protected_sleep, lock_screen_exit, wp) {
+            self.stop(&format!("session {}", session_event_name(wp)), false);
+        } else if wp == 7 && !self.protected_sleep {
+            self.session_locked = true;
+            self.locked_wake = None;
+            logf!("Session locked while the screen is off (Windows asks for sign-in after you have been away): the guard continues, the mouse stays off, and a key or the touchpad on the lock screen ends it");
         }
     }
 

@@ -222,6 +222,7 @@ fn handle(app: &mut App, ev: Event) {
             crate::win::app::TIMER_WAKE => app.wake_tick(),
             TIMER_HWINFO_TEST => app.hwinfo_test_tick(),
             TIMER_REFRESH => app.refresh_tick(),
+            TIMER_TRAY => tray_ready(app),
             crate::win::setup_check::TIMER_SETUP => app.setup_tick(),
             _ => {}
         },
@@ -246,9 +247,11 @@ fn handle(app: &mut App, ev: Event) {
             hide_window(app);
         }
         Event::TaskbarCreated => {
-            app.tray_added = tray(app.hwnd, NIM_ADD);
-            if !app.tray_added {
-                unsafe { ShowWindow(app.hwnd, SW_MINIMIZE) };
+            // The taskbar started (again): every icon must be added anew.
+            app.tray_added = false;
+            tray_ready(app);
+            if !app.tray_added && unsafe { IsWindowVisible(app.hwnd) } == 0 {
+                hide_window(app);
             }
         }
         Event::TrayOpen => reveal(app),
@@ -537,6 +540,10 @@ fn repaint_if_changed() {
 // ------------------------------------------------------------------ notification area
 
 fn tray(hwnd: HWND, op: u32) -> bool {
+    #[cfg(feature = "fakedev")]
+    if op != NIM_DELETE && TRAY_BLOCKED.with(|b| b.get()).is_some_and(|t| std::time::Instant::now() < t) {
+        return false;
+    }
     unsafe {
         let mut d: NOTIFYICONDATAW = zeroed();
         d.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -572,9 +579,7 @@ fn show_balloon(app: &mut App, kind: &str, title: &str, body: &str) {
 }
 
 fn notify(app: &mut App, kind: &str, title: &str, body: &str, flags: u32) {
-    if !app.tray_added {
-        app.tray_added = tray(app.hwnd, NIM_ADD);
-    }
+    tray_ready(app);
     if !app.tray_added {
         logf!("{kind} unavailable: tray icon not registered");
         return;
@@ -632,8 +637,49 @@ fn reveal(app: &mut App) {
     app.set_timer(TIMER_REFRESH, 2000);
 }
 
-fn hide_window(app: &App) {
-    unsafe { ShowWindow(app.hwnd, if app.tray_added { SW_HIDE } else { SW_MINIMIZE }) };
+/// Closing the window hides it in the notification area. Without the icon there the window
+/// waits minimized on the taskbar instead, so the app stays reachable, until the icon is in.
+fn hide_window(app: &mut App) {
+    if !app.tray_added {
+        tray_ready(app);
+    }
+    if app.tray_added {
+        unsafe { ShowWindow(app.hwnd, SW_HIDE) };
+    } else {
+        unsafe { ShowWindow(app.hwnd, SW_MINIMIZE) };
+        app.tray_fallback = true;
+    }
+}
+
+/// Adds the notification-area icon if it is missing, and tries again every 3 seconds until
+/// Windows takes it (12.5.1). At sign-in the task can start this program before the taskbar
+/// is ready; Windows then announces the taskbar, but only to programs that let the message in
+/// (this one runs as administrator), so before 12.5.1 the icon stayed missing and a closed
+/// window waited on the taskbar until the next start. Once the icon is in, a window that
+/// waits minimized for it moves there.
+fn tray_ready(app: &mut App) {
+    if app.tray_added {
+        return;
+    }
+    // An add that Windows answered late may have gone through: then the icon can be changed.
+    app.tray_added = tray(app.hwnd, NIM_ADD) || tray(app.hwnd, NIM_MODIFY);
+    if !app.tray_added {
+        if app.tray_tries == 0 {
+            logf!("Notification area not ready (Windows may still be starting): the icon is tried again every 3 s; until then a closed window waits on the taskbar");
+        }
+        app.tray_tries += 1;
+        app.set_timer(TIMER_TRAY, 3000);
+        return;
+    }
+    app.kill_timer(TIMER_TRAY);
+    let waited = app.tray_fallback && unsafe { IsIconic(app.hwnd) } != 0;
+    if app.tray_tries > 0 {
+        logf!("Notification area icon added after {} tries{}", app.tray_tries, if waited { "; the closed window moved there from the taskbar" } else { "" });
+    }
+    if waited {
+        unsafe { ShowWindow(app.hwnd, SW_HIDE) };
+    }
+    (app.tray_fallback, app.tray_tries) = (false, 0);
 }
 
 // ------------------------------------------------------------------ dialogs
@@ -980,6 +1026,23 @@ fn fake_event(wp: WPARAM, lp: LPARAM) {
         5 => dispatch(Event::Hotkey(lp as i32, None)),
         // The window thread stops answering for lp ms (the key lock's watchdog).
         6 => std::thread::sleep(std::time::Duration::from_millis(lp as u64)),
+        // The notification-area icon goes missing, as at an early sign-in (lp 0); the
+        // window's state is told (lp 1).
+        7 => APP.with(|a| {
+            if let Ok(mut g) = a.try_borrow_mut() {
+                if let Some(app) = g.as_mut() {
+                    if lp == 0 {
+                        tray(app.hwnd, NIM_DELETE);
+                        app.tray_added = false;
+                        TRAY_BLOCKED.with(|b| b.set(Some(std::time::Instant::now() + std::time::Duration::from_secs(8))));
+                        logf!("Test: notification-area icon removed; the taskbar takes none for 8 s");
+                    } else {
+                        let (shown, min) = unsafe { (IsWindowVisible(app.hwnd) != 0, IsIconic(app.hwnd) != 0) };
+                        logf!("Test: window shown {shown}, minimized {min}, icon {}", app.tray_added);
+                    }
+                }
+            }
+        }),
         _ => {}
     }
 }
@@ -987,6 +1050,8 @@ fn fake_event(wp: WPARAM, lp: LPARAM) {
 #[cfg(feature = "fakedev")]
 thread_local! {
     static FAKE_EVENT: Cell<u32> = const { Cell::new(0) };
+    /// The taskbar takes no icon until then (an early sign-in, for the tests).
+    static TRAY_BLOCKED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1320,13 +1385,19 @@ pub fn run(mut app: App, auto_start: bool) {
             }
         }
         let tc = wide("TaskbarCreated");
-        TASKBAR_CREATED.with(|t| t.set(RegisterWindowMessageW(tc.as_ptr())));
+        let taskbar = RegisterWindowMessageW(tc.as_ptr());
+        TASKBAR_CREATED.with(|t| t.set(taskbar));
+        // This program runs as administrator, and Windows keeps messages from the taskbar
+        // (which does not) out unless they are let in (12.5.1).
+        if taskbar != 0 {
+            ChangeWindowMessageFilterEx(hwnd, taskbar, MSGFLT_ALLOW, null_mut());
+        }
         #[cfg(feature = "fakedev")]
         {
             let fe = wide("VictusFakeEvent");
             FAKE_EVENT.with(|f| f.set(RegisterWindowMessageW(fe.as_ptr())));
         }
-        app.tray_added = tray(hwnd, NIM_ADD);
+        tray_ready(&mut app);
         app.set_timer(TIMER_REFRESH, 2000);
         app.start_setup_checks();
         if !app.hot_ok {
@@ -1338,7 +1409,7 @@ pub fn run(mut app: App, auto_start: bool) {
         }
         APP.with(|a| *a.borrow_mut() = Some(app));
         if hide {
-            dispatch_with(|app| hide_window(app));
+            dispatch_with(hide_window);
         } else {
             ShowWindow(hwnd, SW_SHOWNORMAL);
             UpdateWindow(hwnd);

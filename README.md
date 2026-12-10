@@ -6,7 +6,7 @@ on. Run your games at the CPU speed and temperature you choose.**
 A Windows app made for the HP Victus 16, written in Rust. It installs as *Victus Pointer
 Guard*.
 
-![Version 12.5.0](https://img.shields.io/badge/version-12.5.0-38bdf8)
+![Version 12.6.0](https://img.shields.io/badge/version-12.6.0-38bdf8)
 ![Windows 10 and 11, 64-bit](https://img.shields.io/badge/Windows-10%20%7C%2011%20(64--bit)-0078D6)
 ![Written in Rust](https://img.shields.io/badge/written%20in-Rust-b7410e)
 
@@ -73,6 +73,9 @@ Downloads, renders, music and game servers keep running.
   - In the dark, Ctrl+Alt+F9 only wakes the screen. It never starts a new guard.
   - On the lock screen and the Ctrl+Alt+Del screen no program can hear keys. There, any
     key wakes the screen as usual, so you are never shut out.
+  - **Windows locking the PC while you are away does not end the guard (new in 12.5.2).**
+    The mouse stays off and the screen dark; a key or the touchpad on the lock screen ends
+    the guard, and so does the lock screen lighting up twice within two minutes.
 - **Everything comes back.**
   - The display timeout, sleep settings, brightness and display requests are saved first,
     and restored at the end.
@@ -124,11 +127,17 @@ Downloads, renders, music and game servers keep running.
   or two keeps its speed. Heat that stays is brought down, 100 MHz at a time. Five degrees
   above the target, sustained throttling or a heat spike still cut at once.
 - It gives speed back when there is room.
-- **It remembers short bursts (new in 12.5.0).** When the CPU jumps for a few seconds while
-  the three-minute average is comfortable, speed comes back only to 100 MHz below where it
-  happened, for 15 minutes or more, at most 300 MHz below the profile's cap. A lower cap
-  hardly changes the average in a game where the GPU makes the heat, but it lowers how high
-  those bursts peak.
+- **It remembers short bursts (new in 12.5.0).** When the CPU jumps for a few seconds in a
+  game where cuts buy little, speed comes back only to 100 MHz below where it happened, for
+  15 minutes or more, at most 300 MHz below the profile's cap. A lower cap hardly changes the
+  average in a game where the GPU makes the heat, but it lowers how high those bursts peak.
+  Since 12.6.0 every burst counts, also one that comes soon after another or over a warm
+  three-minute average.
+- **It starts each game at its safe cap (new in 12.6.0).** From your earlier sessions of a
+  game, the engine finds the highest cap where the CPU did not throttle while the caps above
+  it did, by more than chance. The session starts there (at most 300 MHz below the
+  profile's cap), tries 100 MHz more after an hour without a burst, and comes back after
+  one. Your profile's cap stays as you set it.
 - **It holds where a cut buys little (new in 12.3.0).** In some games the GPU makes most of
   the heat, and the shared cooling brings it to the CPU: a lower CPU cap then barely cools
   it. From your earlier sessions of a game, the engine measures what 100 MHz bought at the
@@ -183,8 +192,10 @@ Comfort and performance pull against each other. The Health page measures, game 
 where the balance lies, from your own sessions:
 
 - **What each cap buys.** A table of the frequency caps the game ran at, with its frames,
-  CPU power and temperature at each. It measures what 100 MHz of cap bought, compared at the
-  same GPU power, and how much of the heat the GPU made. Where the game's FPS were measured,
+  CPU power and temperature at each. It measures what 100 MHz of cap bought, compared within
+  each session at the same GPU power, and how much of the heat the GPU made. Where a cap
+  kept the CPU from throttling and the caps above it did not, it says so: sessions start
+  there. Where the game's FPS were measured,
   it finds the lowest cap that kept the frames. When the free HWiNFO followed another
   program's frames, it says which.
 - **The GPU's strain.** Why the GPU held its clocks: its power limit (normal at full load)
@@ -199,7 +210,8 @@ After a session, what is worth a look also comes as a notification without sound
 it clears: the cooling warming per watt, the GPU slowing from heat, nearly full video memory,
 a wide hot spot gap, or CPU throttling. Never during a game.
 
-The page suggests and never applies. A cap is changed only by you, in Game profile.
+The page suggests and never applies. A profile's cap is changed only by you, in Game
+profile; the adaptive engine moves below it.
 
 ![The Health page](docs/images/health.png)
 
@@ -232,9 +244,40 @@ the laptop to Hybrid graphics, Game Mode off. The System page tells you when tha
 
 - It can start with Windows, in the notification area. The tray menu has Open, Turn display
   off, Wake / restore and Exit.
+- Closing the window keeps the app running in the notification area, next to the clock
+  (Windows 11 may keep the icon under the ^ arrow). **Exit** in the icon's menu quits.
 - The **Events** page shows everything the app did (`events.log`).
 - The installer updates in place, and closes a running copy for you. Uninstalling keeps
   your settings and logs.
+
+## New in 12.6.0
+
+- **Each game starts at its safe cap.** The app learns from your sessions which cap keeps
+  short bursts from throttling. In Red Dead Redemption 2 on this laptop, 3.3 GHz and above
+  throttled in 9 of 577 readings and 3.2 GHz in none of 678, so sessions now start at
+  3.2 GHz. After an hour without a burst the app tries 3.3, and it comes back after one.
+- **Every burst counts.** A second burst soon after the first, or one over a warm
+  three-minute average, now keeps the speed lower too. In 12.5.x they slipped through, and
+  3.4 and 3.5 GHz came back with their bursts: throttling in 2 % of a session, up to 97 °C.
+- **The measure compares within each session**, so a warmer evening no longer reads as the
+  caps' doing. Red Dead Redemption 2 stays "cuts buy little" (0.08 °C per 100 MHz); pooled,
+  it had drifted to 0.29 and the next session would have cut toward 2.8 GHz.
+- **A short burst no longer warns about the cooling.** The "still throttling at the minimum
+  cap" notice waits for a minute at the minimum.
+
+## New in 12.5.2
+
+- **The screen stays off while you are away.** Windows locks the PC a while after the screen
+  goes off (15 minutes on the laptop this was found on), and that ended the guard: the mouse
+  came back on, and the next small mouse signal lit the screen until you returned. Now the
+  guard goes on through the lock; the first key or touch on the lock screen ends it.
+
+## New in 12.5.1
+
+- **Closing the window no longer leaves it on the taskbar.** If the app started at sign-in
+  before the taskbar was ready, its notification-area icon could stay missing, and a closed
+  window waited minimized on the taskbar instead. Now the icon is tried again until Windows
+  takes it, and the window moves there.
 
 ## New in 12.5.0
 
@@ -287,7 +330,7 @@ If your F keys control brightness and volume, hold **Fn** as well.
 
 ## Install
 
-1. Download `VictusPointerGuardV12_5_0_Setup.exe` from
+1. Download `VictusPointerGuardV12_6_0_Setup.exe` from
    [Releases](https://github.com/GhaithCraft/Victus-Control-Center/releases).
 2. Run it, and allow administrator access: the app needs it to switch USB devices and
    power settings.
