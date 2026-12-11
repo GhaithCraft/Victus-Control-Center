@@ -958,7 +958,7 @@ fn profile(p: &mut P, v: &View) {
     field(p, v, Field::Assist, x1, c.y + 184.0, w);
     field(p, v, Field::Class1Cap, x2, c.y + 184.0, w);
     field(p, v, Field::Class1Epp, x1, c.y + 258.0, w);
-    p.para(rect(x2, c.y + 244.0, w, 70.0), "Holds the target on a 3-minute average, so a battle keeps its speed; cuts at once 5 °C above it or on throttling. Where cuts buy little, starts at the highest cap that did not throttle.", 10.5, MUTED);
+    p.para(rect(x2, c.y + 244.0, w, 70.0), "Holds the target on a 3-minute average; cuts at once 5 °C above it or on throttling. Where the GPU makes the heat, only throttling cuts, from the safest cap learned in play.", 10.5, MUTED);
 
     let c = rect(X0, 568.0, CW, 132.0);
     p.card(c, "SAVE");

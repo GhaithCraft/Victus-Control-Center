@@ -6,7 +6,7 @@ on. Run your games at the CPU speed and temperature you choose.**
 A Windows app made for the HP Victus 16, written in Rust. It installs as *Victus Pointer
 Guard*.
 
-![Version 12.6.0](https://img.shields.io/badge/version-12.6.0-38bdf8)
+![Version 12.7.0](https://img.shields.io/badge/version-12.7.0-38bdf8)
 ![Windows 10 and 11, 64-bit](https://img.shields.io/badge/Windows-10%20%7C%2011%20(64--bit)-0078D6)
 ![Written in Rust](https://img.shields.io/badge/written%20in-Rust-b7410e)
 
@@ -129,21 +129,27 @@ Downloads, renders, music and game servers keep running.
 - It gives speed back when there is room.
 - **It remembers short bursts (new in 12.5.0).** When the CPU jumps for a few seconds in a
   game where cuts buy little, speed comes back only to 100 MHz below where it happened, for
-  15 minutes or more, at most 300 MHz below the profile's cap. A lower cap hardly changes the
-  average in a game where the GPU makes the heat, but it lowers how high those bursts peak.
-  Since 12.6.0 every burst counts, also one that comes soon after another or over a warm
-  three-minute average.
+  15 minutes of play or more, at most 500 MHz below the profile's cap (300 before 12.7.0). A
+  lower cap hardly changes the average in a game where the GPU makes the heat, but it lowers
+  how high those bursts peak. Since 12.6.0 every burst counts, also one that comes soon after
+  another or over a warm three-minute average.
 - **It starts each game at its safe cap (new in 12.6.0).** From your earlier sessions of a
   game, the engine finds the highest cap where the CPU did not throttle while the caps above
-  it did, by more than chance. The session starts there (at most 300 MHz below the
-  profile's cap), tries 100 MHz more after an hour without a burst, and comes back after
-  one. Your profile's cap stays as you set it.
+  it did, by more than chance. Since 12.7.0 it learns only from play (the GPU busy), not
+  from a paused game. The session starts there (at most 500 MHz below the profile's cap),
+  tries 100 MHz more after an hour of play without a burst, and comes back after one. Your
+  profile's cap stays as you set it.
 - **It holds where a cut buys little (new in 12.3.0).** In some games the GPU makes most of
   the heat, and the shared cooling brings it to the CPU: a lower CPU cap then barely cools
   it. From your earlier sessions of a game, the engine measures what 100 MHz bought at the
   same GPU power. Where that was under a quarter of a degree, the cap holds while the GPU
   makes most of the heat, and the speed stays. It still cuts 5 °C above the target, with
   throttling, or on a heat spike.
+- **It answers throttling, not the GPU's heat (new in 12.7.0).** Where cuts buy little and
+  a safe cap or a burst's limit is in force, the GPU's heat between 5 and 7 °C above the
+  target (83 to 85 °C with a 78 °C target) no longer cuts: a lower cap would not cool it. A
+  throttled reading there cuts 100 MHz and keeps the speed lower; 7 °C above the target and
+  a heat spike still cut at once.
 - Options: EPP assist (up to 65 or 80), and a separate cap and EPP for the performance
   cores.
 
@@ -250,6 +256,23 @@ the laptop to Hybrid graphics, Game Mode off. The System page tells you when tha
 - The installer updates in place, and closes a running copy for you. Uninstalling keeps
   your settings and logs.
 
+## New in 12.7.0
+
+- **No more cuts for the GPU's heat.** In a long Red Dead Redemption 2 session with 12.6.0,
+  the GPU's heat held the CPU at 81 to 85 °C in hot scenes, at every cap, and the engine cut
+  29 times, 28 of them to 2.9 GHz or lower, cooling nothing (the CPU drew 19 to 21 W at every
+  cap). Now, under the safe cap or a burst's limit, only throttling, an 85 °C average or a
+  heat spike cut. In simulations of those scenes: 4 % of the time at the minimum cap instead
+  of 29 %, 18 changes an hour instead of 62, the same throttling.
+- **Learned from play only.** The safe cap and the measure now use only readings while the
+  game played, so a paused hour no longer makes a higher cap look safe. Red Dead Redemption
+  2 now starts at 3.1 GHz: 3.2 GHz and above throttled in 12 of 1083 play readings, 3.1 and
+  below in none of 781.
+- **Waits count play.** The 15 minutes after a burst and the hour before trying a higher cap
+  count only time while the game plays. A probe had started after an hour of a paused game.
+- **No cut when you pause.** The three-minute average the GPU's heat left behind no longer
+  cuts while the CPU cools.
+
 ## New in 12.6.0
 
 - **Each game starts at its safe cap.** The app learns from your sessions which cap keeps
@@ -330,7 +353,7 @@ If your F keys control brightness and volume, hold **Fn** as well.
 
 ## Install
 
-1. Download `VictusPointerGuardV12_6_0_Setup.exe` from
+1. Download `VictusPointerGuardV12_7_0_Setup.exe` from
    [Releases](https://github.com/GhaithCraft/Victus-Control-Center/releases).
 2. Run it, and allow administrator access: the app needs it to switch USB devices and
    power settings.

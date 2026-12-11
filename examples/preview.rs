@@ -431,6 +431,7 @@ fn demo_reports() -> Vec<victus::policy::session_report::Report> {
                 cap: 3290.0,
                 limit: "GPU".into(),
                 by_cap: vec![level(3400, 420, 90.1, 0.95, 44.2, 78.1, 101.0), level(3300, 260, 89.8, 0.96, 41.0, 76.2, 104.0), level(3200, 140, 89.5, 0.95, 38.3, 74.4, 106.0), level(3100, 44, 86.0, 0.81, 35.9, 72.9, 106.0)],
+                by_cap_play: None,
                 hotspot: t(82.1 + wobble, 85.0, 88.0),
                 gpu_limits: Some(GpuLimits { n: 850, power: 0.64, heat: 0.0, hardware: 0.0 }),
                 vram: Some(Vram { peak: 6.9, mean: 6.2, total: 8.0 }),

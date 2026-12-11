@@ -41,6 +41,17 @@ and setting, in the dark design. Go stays in use until 12.0.0 is complete and ve
   policy::{cpu_topology, sensors} and the new settings module when the UI is ported.
 
 ## Status
+- 2026-12-11: 12.7.0: `session_report::Row::play` (the reading's GPU power at least
+  `GUARD_GPU_MIN`) and `Report::by_cap_play`; `health::play_caps` and `play_throttling` take
+  those, or for older reports the GPU-bound caps. `safe_cap` pools the readings at the cap
+  and below against those above, after an isotonic fit of the rates (`monotone_rates`), and
+  `SafeCap::start` bounds it by `CTL_BURST_SPAN` (500 MHz). In `ThermalController::step`, with
+  a limit in force and the cap at or below it where cuts buy little (`gpu_heat`), only a
+  throttled reading at the safety line or with sustained throttling (`thr_hot`), the
+  `CTL_CEILING` or a spike cut, 100 MHz at a time, and the comfort loop stays off;
+  `limit_played` counts a limit's wait in play (`until` gives the time shown); the comfort
+  loop needs the 20-second average above the target too where cuts buy little. `v126` keeps
+  12.6.0's rules for the simulations; `SessionStats::gpu_hot_n` feeds the summary.
 - 2026-12-10: 12.6.0: `health::cuts_buy` takes each session's per-cap readings and compares
   within them (each session's weighted mean taken away; `wls` without an intercept, a degree
   of freedom per session). `health::safe_cap` finds the highest cap with ten minutes of

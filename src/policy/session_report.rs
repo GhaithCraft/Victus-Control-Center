@@ -15,6 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::policy::adaptive::GUARD_GPU_MIN;
 use crate::policy::sample::{finite, fps_process, SensorSample};
 
 /// Comfortable up to the first value, worth watching up to the second.
@@ -63,6 +64,8 @@ struct Row {
     cpu_t: f64,
     gpu_w: f64,
     thr: bool,
+    /// The game played: the GPU busy (12.7.0).
+    play: bool,
 }
 
 /// Readings collected during one session.
@@ -137,6 +140,11 @@ pub struct Report {
     /// The readings at each frequency cap the session ran at.
     #[serde(rename = "ByCap", default)]
     pub by_cap: Vec<CapStat>,
+    /// The same, for the readings while the game played: the GPU drew 30 W or more (12.7.0;
+    /// absent before). What a cut buys and the safe cap are learned from these: a menu or a
+    /// paused game is no evidence for a cap.
+    #[serde(rename = "ByCapPlay", default, skip_serializing_if = "Option::is_none")]
+    pub by_cap_play: Option<Vec<CapStat>>,
     #[serde(rename = "Hotspot", default)]
     pub hotspot: Option<Temps>,
     #[serde(rename = "GpuLimits", default)]
@@ -361,7 +369,8 @@ impl Recorder {
                 *self.others.entry(p).or_default() += 1;
             }
         }
-        let row = Row { cap, fps, load: ok(x.gpu_usage, 0.0, 100.0), cpu_w: ok(x.watts, 0.1, 300.0), cpu_t: ok(x.temp, 1.0, 125.0), gpu_w: ok(x.gpu_watts, 0.1, 400.0), thr: x.throttle };
+        let gpu_w = ok(x.gpu_watts, 0.1, 400.0);
+        let row = Row { cap, fps, load: ok(x.gpu_usage, 0.0, 100.0), cpu_w: ok(x.watts, 0.1, 300.0), cpu_t: ok(x.temp, 1.0, 125.0), gpu_w, thr: x.throttle, play: gpu_w >= GUARD_GPU_MIN };
         let put = |v: &mut Vec<f64>, x: f64| {
             if x.is_finite() {
                 v.push(x);
@@ -405,10 +414,11 @@ impl Recorder {
         put(&mut self.battery_t, e.battery_temp.map(|t| ok(t, -20.0, 90.0)).unwrap_or(f64::NAN));
     }
 
-    /// The readings at each cap, highest cap first (no cap counts as the highest).
-    fn by_cap(&self) -> Vec<CapStat> {
+    /// The readings at each cap, highest cap first (no cap counts as the highest); with `play`,
+    /// only those while the game played.
+    fn by_cap(&self, play: bool) -> Vec<CapStat> {
         let mut out: Vec<CapStat> = Vec::new();
-        for r in &self.rows {
+        for r in self.rows.iter().filter(|r| r.play || !play) {
             let i = match out.iter().position(|c| c.cap == r.cap) {
                 Some(i) => i,
                 None => {
@@ -486,7 +496,8 @@ impl Recorder {
             throttling: self.throttled as f64 / self.samples as f64,
             cap: if self.caps.is_empty() { 0.0 } else { mean(&self.caps) },
             limit: limit(&self.gpu_load, &self.fps),
-            by_cap: self.by_cap(),
+            by_cap: self.by_cap(false),
+            by_cap_play: Some(self.by_cap(true)),
             hotspot: temps(&self.hotspot),
             gpu_limits,
             vram,

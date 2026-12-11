@@ -1,6 +1,6 @@
 [package]
 name = "victus-control-center"
-version = "12.6.0"
+version = "12.7.0"
 edition = "2021"
 description = "Victus Pointer Guard / Control Center: USB mouse sleep guard and CPU thermal control for the HP Victus 16"
 license = "MIT"

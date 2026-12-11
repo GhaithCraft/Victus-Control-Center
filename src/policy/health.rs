@@ -120,14 +120,26 @@ impl CutsBuy {
     }
 }
 
-/// Each session's readings per cap.
-fn per_session<'a>(of: &[&'a Report]) -> Vec<&'a [CapStat]> {
-    of.iter().map(|r| r.by_cap.as_slice()).collect()
+/// A session's readings at each cap while the game played (12.7.0): an hour in a menu or a
+/// paused game is no evidence about a cap. Reports before 12.7.0 kept no such split; there a
+/// cap counts where the GPU was at full load in at least half of its readings, or its load is
+/// unknown.
+pub fn play_caps(r: &Report) -> Vec<CapStat> {
+    match &r.by_cap_play {
+        Some(v) => v.clone(),
+        None => r.by_cap.iter().filter(|c| c.load_n == 0 || c.bound * 2 >= c.load_n).copied().collect(),
+    }
+}
+
+/// What a cut bought over a game's sessions, each compared within itself, while it played.
+fn play_buy(of: &[&Report]) -> Option<CutsBuy> {
+    let caps: Vec<Vec<CapStat>> = of.iter().map(|r| play_caps(r)).collect();
+    cuts_buy(&caps.iter().map(|v| v.as_slice()).collect::<Vec<_>>())
 }
 
 /// What a cut bought in a game, over all its sessions.
 pub fn game_cuts_buy(reports: &[Report], game: &str) -> Option<CutsBuy> {
-    cuts_buy(&per_session(&reports.iter().filter(|r| r.game == game).collect::<Vec<_>>()))
+    play_buy(&reports.iter().filter(|r| r.game == game).collect::<Vec<_>>())
 }
 
 /// Whether cuts buy little, given what they bought over a game's sessions (oldest first): the
@@ -138,11 +150,11 @@ pub fn game_cuts_buy(reports: &[Report], game: &str) -> Option<CutsBuy> {
 /// session with 12.4.0 the measure went from 0.10 °C within 0.14 to 0.10 within 0.17, no longer
 /// "surely" under a quarter of a degree, and the next session would have cut as usual again.
 pub fn little_of(of: &[&Report]) -> Option<(CutsBuy, bool, bool)> {
-    let now = cuts_buy(&per_session(of))?;
+    let now = play_buy(of)?;
     if now.little() {
         return Some((now, true, false));
     }
-    let before = (1..of.len()).any(|k| cuts_buy(&per_session(&of[..k])).is_some_and(|b| b.little()));
+    let before = (1..of.len()).any(|k| play_buy(&of[..k]).is_some_and(|b| b.little()));
     let kept = before && now.degrees < BUY_LITTLE && now.gpu_share >= BUY_GPU_SHARE;
     Some((now, kept, kept))
 }
@@ -242,7 +254,7 @@ pub const SAFE_CHANCE: f64 = 0.01;
 /// The highest cap that clearly throttled less than the caps above it, in a game's sessions.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SafeCap {
-    /// MHz, its readings and its throttled readings.
+    /// MHz, and the readings and throttled readings there and below (12.7.0; before, there).
     pub cap: u32,
     pub n: usize,
     pub thr: usize,
@@ -251,59 +263,107 @@ pub struct SafeCap {
     pub hot: u32,
     pub hot_n: usize,
     pub hot_thr: usize,
-    /// The chance of so few throttled readings at the cap if it throttled as often as those
-    /// above, and the sessions with throttling counted per cap (12.5.0 and later).
+    /// The chance of so few throttled readings at the cap and below if they throttled as often
+    /// as those above, and the sessions with throttling counted per cap.
     pub chance: f64,
     pub sessions: usize,
 }
 
 impl SafeCap {
-    /// Where a session under a profile starts: never more than 300 MHz below the profile's cap,
-    /// as with a burst, nor under its floor; none where that is the profile's cap itself.
+    /// Where a session under a profile starts: never more than 500 MHz below the profile's cap
+    /// (300 before 12.7.0), as with a burst, nor under its floor; none where that is the
+    /// profile's cap itself.
     pub fn start(&self, upper: u32, floor: u32) -> Option<u32> {
         let cap = self.cap.max(upper.saturating_sub(CTL_BURST_SPAN)).max(floor);
         (cap < upper).then_some(cap)
     }
 }
 
-/// Short bursts of CPU work peak higher at a higher cap (adaptive.rs, 12.5.0), so the safe cap
-/// is the highest one with ten minutes of readings, no more than 1 in 500 of them throttled,
-/// where the caps above it throttled more, and by more than chance (Fisher's exact test). In
-/// the Red Dead Redemption 2 sessions up to 2026-12-10 that is 3.2 GHz: none of its 678 readings
-/// throttled, 9 of 577 at 3.3 GHz and above did (a chance of 0.09 %). After the first of those
-/// sessions alone, with one throttled reading above, there was none: one is no evidence. Only
-/// per-cap throttling counts (12.5.0 and later; reports before it read 0). Readings just after
-/// a cut count at the lower cap, so a burst that goes on weighs against that cap: it errs low.
-/// In simulations where throttling does not depend on the cap, a clean cap with too few
+/// A session's readings and throttled readings at each cap while the game played. Before
+/// 12.7.0 the readings with the GPU at full load stand for them (all, where its load is
+/// unknown), with every throttled reading, where throttling was counted per cap (12.5.0 and
+/// later; reports before it read 0).
+fn play_throttling(r: &Report) -> Vec<(u32, usize, usize)> {
+    match &r.by_cap_play {
+        Some(v) => v.iter().filter(|c| c.cap > 0).map(|c| (c.cap, c.n, c.thr)).collect(),
+        None => r
+            .by_cap
+            .iter()
+            .filter(|c| c.cap > 0 && c.cpu_t_max > 0.0)
+            .map(|c| (c.cap, if c.load_n == 0 { c.n } else { c.bound.max(c.thr) }, c.thr))
+            .collect(),
+    }
+}
+
+/// Short bursts of CPU work peak higher at a higher cap (adaptive.rs, 12.5.0). So the safe cap
+/// is the highest one with ten minutes of readings of play where no more than 1 in 500
+/// throttle, the caps above throttling more, and the caps there and below throttling less than
+/// those above by more than chance (Fisher's exact test).
+///
+/// Since 12.7.0 only play counts, and the rate is monotone. A higher cap that throttled less
+/// than a lower one is pooled with it (isotonic regression), since bursts never peak lower at a
+/// higher cap.
+///
+/// In the Red Dead Redemption 2 sessions up to 2026-12-10, 3.2 GHz had none of its readings
+/// throttled and 9 of 577 at 3.3 GHz and above did. The next morning a probe at 3.3 GHz ran
+/// through half an hour of a paused game. Its 307 readings, none throttled, would have made
+/// 3.3 GHz the safe cap. Counting play only:
+/// - 3.2 and 3.3 GHz throttled alike, 4 of 924 readings;
+/// - 3.1 GHz and below never did, in 781;
+///
+/// so the safe cap is 3.1 GHz (0.15 % likely by chance). After the first of those sessions
+/// alone, with one throttled reading above, there was none: one is no evidence. Readings just
+/// after a cut count at the lower cap, so a burst that goes on weighs against that cap: it errs
+/// low. In simulations where throttling does not depend on the cap, a clean cap with too few
 /// readings would otherwise have cost 240 MHz for nothing.
 pub fn safe_cap(of: &[&Report]) -> Option<SafeCap> {
     let mut levels: Vec<(u32, usize, usize)> = Vec::new();
     let mut sessions = 0;
     for r in of {
-        let mut counted = false;
-        for c in r.by_cap.iter().filter(|c| c.cap > 0 && c.cpu_t_max > 0.0) {
-            counted = true;
-            match levels.iter_mut().find(|l| l.0 == c.cap) {
-                Some(l) => (l.1, l.2) = (l.1 + c.n, l.2 + c.thr),
-                None => levels.push((c.cap, c.n, c.thr)),
+        let cells = play_throttling(r);
+        sessions += !cells.is_empty() as usize;
+        for (cap, n, thr) in cells {
+            match levels.iter_mut().find(|l| l.0 == cap) {
+                Some(l) => (l.1, l.2) = (l.1 + n, l.2 + thr),
+                None => levels.push((cap, n, thr)),
             }
         }
-        sessions += counted as usize;
     }
+    levels.retain(|l| l.1 > 0);
     levels.sort_unstable();
+    let rate = monotone_rates(&levels);
     let rare = |n: usize, thr: usize| thr as f64 <= SAFE_THR * n as f64;
-    for (i, &(cap, n, thr)) in levels.iter().enumerate().rev() {
-        let above = &levels[i + 1..];
-        let (hot_n, hot_thr) = above.iter().fold((0, 0), |(n, t), l| (n + l.1, t + l.2));
-        if n < SAFE_MIN || !rare(n, thr) || above.is_empty() || rare(hot_n, hot_thr) {
+    let sum = |l: &[(u32, usize, usize)]| l.iter().fold((0, 0), |(n, t), l| (n + l.1, t + l.2));
+    for i in (0..levels.len().saturating_sub(1)).rev() {
+        let ((n, thr), (hot_n, hot_thr)) = (sum(&levels[..=i]), sum(&levels[i + 1..]));
+        if levels[i].1 < SAFE_MIN || rate[i] > SAFE_THR || rare(hot_n, hot_thr) {
             continue;
         }
         let chance = fewer_by_chance(n, thr, hot_n, hot_thr);
         if chance <= SAFE_CHANCE {
-            return Some(SafeCap { cap, n, thr, hot: above[0].0, hot_n, hot_thr, chance, sessions });
+            return Some(SafeCap { cap: levels[i].0, n, thr, hot: levels[i + 1].0, hot_n, hot_thr, chance, sessions });
         }
     }
     None
+}
+
+/// Each cap's throttled share, made non-decreasing with the cap by pooling neighbours that
+/// break it (pool adjacent violators, weighted by readings). Caps in ascending order.
+fn monotone_rates(levels: &[(u32, usize, usize)]) -> Vec<f64> {
+    // Blocks of (readings, throttled, caps in the block).
+    let mut blocks: Vec<(usize, usize, usize)> = Vec::new();
+    for &(_, n, thr) in levels {
+        blocks.push((n, thr, 1));
+        while blocks.len() >= 2 {
+            let (b, a) = (blocks[blocks.len() - 1], blocks[blocks.len() - 2]);
+            if (a.1 as f64) * (b.0 as f64) <= (b.1 as f64) * (a.0 as f64) {
+                break;
+            }
+            blocks.pop();
+            *blocks.last_mut().unwrap() = (a.0 + b.0, a.1 + b.1, a.2 + b.2);
+        }
+    }
+    blocks.iter().flat_map(|&(n, thr, k)| std::iter::repeat_n(thr as f64 / n as f64, k)).collect()
 }
 
 /// The chance that `n` readings hold `thr` throttled ones or fewer if they throttled as often as
@@ -473,11 +533,11 @@ fn cost_card(levels: &[CapStat], buy: Option<(CutsBuy, bool)>, safe: Option<Safe
         let frames = frames_text(levels);
         format!("{note}{}{frames}{missing}", if frames.is_empty() { "" } else { " " })
     };
-    // Measured at the same GPU power (12.3.0), within each session (12.6.0): what each 100 MHz
-    // bought; where little, the cap sessions start at (12.6.0).
+    // Measured at the same GPU power (12.3.0), within each session (12.6.0), in play (12.7.0):
+    // what each 100 MHz bought; where little, the cap sessions start at (12.6.0).
     if let Some((b, little)) = buy {
         let measured = format!(
-            "Within each session at the same GPU power, 100 MHz less bought {:.1} °C and {:.1} W ({} readings, {} session{}).",
+            "Within each session's play at the same GPU power, 100 MHz less bought {:.1} °C and {:.1} W ({} readings, {} session{}).",
             b.degrees.max(0.0),
             b.watts.max(0.0),
             b.n,
@@ -487,7 +547,7 @@ fn cost_card(levels: &[CapStat], buy: Option<(CutsBuy, bool)>, safe: Option<Safe
         let card = if little {
             let start = match safe {
                 Some(sc) => format!(
-                    " {} and above throttled in {} of {} readings, {} in {} of {}: sessions start there.",
+                    " {} and above throttled in {} of {} readings, {} and below in {} of {}: sessions start there.",
                     cap_text(sc.hot),
                     sc.hot_thr,
                     sc.hot_n,
@@ -500,7 +560,7 @@ fn cost_card(levels: &[CapStat], buy: Option<(CutsBuy, bool)>, safe: Option<Safe
             Card {
                 head: "Cuts buy little here".into(),
                 mark: Mark::Good,
-                note: with_tail(format!("{measured} The GPU drew {} of the power, so the engine keeps the CPU's speed and cuts only 5 °C above the target or on throttling.{start}", pct(b.gpu_share))),
+                note: with_tail(format!("{measured} The GPU drew {} of the power, so the engine cuts for throttling, not for the GPU's heat.{start}", pct(b.gpu_share))),
                 ..Default::default()
             }
         } else {
@@ -1081,6 +1141,122 @@ mod tests {
         ]
     }
 
+    /// The seven Red Dead Redemption 2 sessions up to 2026-12-11, with how often the GPU was at
+    /// full load at each cap. The last four counted throttling per cap: 12.5.0 and 12.5.2 on
+    /// 2026-12-10, then 12.6.0 that evening and the next morning (where a probe at 3.3 GHz ran
+    /// through half an hour of a paused game).
+    pub fn rdr2_caps_1211() -> Vec<Report> {
+        // Cap, readings, the sums of CPU power, CPU temperature and GPU power, the highest
+        // reading, throttled readings, GPU-bound readings, readings with the GPU's load.
+        type Cell = (u32, usize, f64, f64, f64, f64, usize, usize, usize);
+        let caps = |rows: &[Cell]| -> Report {
+            let by_cap = rows
+                .iter()
+                .map(|&(cap, n, cpu_w, cpu_t, gpu_w, max, thr, bound, load_n)| CapStat {
+                    cap,
+                    n,
+                    cpu_w_sum: cpu_w,
+                    cpu_w_n: n,
+                    cpu_t_sum: cpu_t,
+                    cpu_t_n: n,
+                    gpu_w_sum: gpu_w,
+                    gpu_w_n: load_n,
+                    cpu_t_max: max,
+                    thr,
+                    bound,
+                    load_n,
+                    ..Default::default()
+                })
+                .collect();
+            Report { game: "rdr2.exe".into(), by_cap, ..Default::default() }
+        };
+        vec![
+            caps(&[(3500, 54, 776.30, 2878.0, 567.87, 0.0, 0, 0, 54)]),
+            caps(&[
+                (3500, 169, 3203.44, 12031.0, 10866.54, 0.0, 0, 89, 169),
+                (3400, 72, 1502.52, 5571.0, 6146.70, 0.0, 0, 60, 72),
+                (3300, 186, 3673.41, 14356.0, 16165.51, 0.0, 0, 132, 186),
+                (3200, 155, 2960.85, 11804.0, 12988.99, 0.0, 0, 108, 155),
+                (3100, 174, 3334.34, 13261.0, 14376.70, 0.0, 0, 128, 174),
+                (3000, 162, 3100.49, 12378.0, 13625.31, 0.0, 0, 128, 162),
+                (2900, 195, 3756.12, 14933.0, 16402.05, 0.0, 0, 157, 195),
+                (2800, 256, 4838.15, 19604.0, 22257.30, 0.0, 0, 215, 256),
+            ]),
+            caps(&[
+                (3500, 613, 11176.65, 41463.0, 32704.82, 0.0, 0, 249, 613),
+                (3400, 63, 1292.91, 4930.0, 5426.11, 0.0, 0, 53, 63),
+                (3300, 58, 1165.25, 4444.0, 4988.70, 0.0, 0, 41, 57),
+                (3200, 61, 1266.82, 4694.0, 5153.20, 0.0, 0, 46, 61),
+                (3100, 22, 414.05, 1653.0, 1620.26, 0.0, 0, 12, 22),
+                (3000, 11, 201.77, 843.0, 830.70, 0.0, 0, 8, 11),
+            ]),
+            caps(&[
+                (3500, 75, 1251.34, 4979.0, 2439.37, 93.0, 1, 21, 75),
+                (3300, 161, 3190.08, 12624.0, 13232.27, 92.0, 0, 123, 161),
+                (3200, 629, 12335.39, 48368.0, 50780.17, 92.0, 0, 479, 629),
+                (3100, 24, 500.31, 1857.0, 1971.52, 87.0, 0, 20, 24),
+                (3000, 30, 586.25, 2308.0, 2208.76, 87.0, 0, 22, 30),
+                (2900, 19, 379.52, 1456.0, 1473.49, 84.0, 0, 14, 19),
+            ]),
+            caps(&[
+                (3500, 98, 1710.13, 6518.0, 3857.72, 95.0, 4, 25, 98),
+                (3400, 123, 2458.54, 9771.0, 10941.19, 97.0, 3, 113, 123),
+                (3300, 120, 2466.89, 9565.0, 10243.30, 97.0, 1, 93, 120),
+                (3200, 49, 1010.04, 3880.0, 4159.10, 90.0, 0, 35, 49),
+                (3100, 38, 774.12, 2989.0, 3380.23, 89.0, 0, 37, 38),
+                (3000, 26, 556.58, 2057.0, 2293.41, 86.0, 0, 26, 26),
+            ]),
+            caps(&[
+                (3500, 3, 39.94, 165.0, 7.84, 64.0, 0, 0, 3),
+                (3200, 69, 1145.63, 4370.0, 2474.94, 93.0, 0, 21, 69),
+                (3100, 8, 158.21, 610.0, 458.44, 86.0, 0, 3, 8),
+                (3000, 22, 474.86, 1780.0, 1932.81, 90.0, 0, 18, 22),
+                (2900, 28, 647.78, 2256.0, 2356.88, 90.0, 0, 24, 28),
+                (2800, 24, 547.96, 1947.0, 2092.98, 87.0, 0, 23, 24),
+            ]),
+            caps(&[
+                (3500, 3, 36.57, 169.0, 7.49, 59.0, 0, 0, 3),
+                (3300, 307, 4878.61, 17835.0, 6199.58, 91.0, 0, 24, 307),
+                (3200, 939, 15073.06, 57666.0, 27669.85, 92.0, 3, 149, 939),
+                (3100, 108, 2149.86, 8472.0, 7803.02, 94.0, 0, 69, 108),
+                (3000, 178, 3588.67, 14316.0, 14114.31, 93.0, 0, 110, 178),
+                (2900, 255, 5115.45, 20567.0, 21948.54, 89.0, 0, 202, 255),
+                (2800, 261, 5213.75, 21106.0, 22713.90, 87.0, 0, 213, 261),
+            ]),
+        ]
+    }
+
+    /// Learned from play only (12.7.0): the probe's readings in a paused game no longer make
+    /// 3.3 GHz safe; 3.2 and 3.3 GHz throttled alike, 3.1 GHz and below never.
+    #[test]
+    fn safe_cap_from_play() {
+        let all = rdr2_caps_1211();
+        let of: Vec<&Report> = all.iter().collect();
+        let s = safe_cap(&of).unwrap();
+        assert!(s.cap == 3100 && (s.n, s.thr) == (781, 0) && (s.hot, s.hot_n, s.hot_thr) == (3200, 1083, 12) && s.sessions == 4, "{s:?}");
+        assert!((s.chance - 0.0015).abs() < 0.0003, "{s:?}");
+        assert_eq!(s.start(3500, 2800), Some(3100));
+        // Counted with every reading, as 12.6.0 did, the paused half hour at 3.3 GHz made it the
+        // safe cap.
+        let every: Vec<Report> = all.iter().map(|r| Report { by_cap: r.by_cap.iter().map(|c| CapStat { load_n: 0, ..*c }).collect(), ..r.clone() }).collect();
+        assert_eq!(safe_cap(&every.iter().collect::<Vec<_>>()).map(|s| s.cap), Some(3300));
+        // A report of 12.7.0 keeps play apart: the same session with its play counted as the
+        // GPU-bound readings were changes nothing.
+        let mut probe = all[6].clone();
+        probe.by_cap_play = Some(all[6].by_cap.iter().map(|c| CapStat { n: c.bound, ..*c }).collect());
+        let mut with = all.clone();
+        with[6] = probe;
+        assert_eq!(safe_cap(&with.iter().collect::<Vec<_>>()), Some(s));
+        // The measure, in play: 0.07 °C per 100 MHz in five sessions (0.22 with the paused half
+        // hour and the menus in).
+        let (b, little, kept) = little_of(&of).unwrap();
+        assert!((b.degrees - 0.07).abs() < 0.01 && b.sessions == 5 && little && kept, "{b:?}");
+        let (b, ..) = little_of(&every.iter().collect::<Vec<_>>()).unwrap();
+        assert!((b.degrees - 0.22).abs() < 0.01, "{b:?}");
+        // Monotone: a higher cap that throttled less than a lower one is pooled with it.
+        assert_eq!(monotone_rates(&[(3100, 100, 0), (3200, 100, 2), (3300, 100, 0), (3400, 100, 4)]), [0.0, 0.01, 0.01, 0.04]);
+    }
+
     /// Compared within each session, the fifth session does not turn a warmer afternoon into the
     /// caps' doing (12.6.0).
     #[test]
@@ -1093,7 +1269,7 @@ mod tests {
         let pooled = cuts_buy(&[&merged_caps(&of)]).unwrap();
         assert!((pooled.degrees - 0.29).abs() < 0.01 && pooled.sessions == 1, "{pooled:?}");
         // Within each session: 0.08, and cuts still buy little (kept).
-        let b = cuts_buy(&per_session(&of)).unwrap();
+        let b = play_buy(&of).unwrap();
         assert!((b.degrees - 0.08).abs() < 0.01 && b.sessions == 4 && b.caps == 8 && b.n == 3487, "{b:?}");
         let (b, little, kept) = little_of(&of).unwrap();
         assert!(little && kept && !b.little(), "{b:?}");
@@ -1102,8 +1278,8 @@ mod tests {
         assert!((one.degrees - 0.09).abs() < 0.01 && one.sessions == 1);
         // A session at one cap has nothing to compare within.
         let flat = report(vec![CapStat { cap: 3500, n: 600, cpu_t_sum: 48000.0, cpu_t_n: 600, cpu_w_sum: 12000.0, cpu_w_n: 600, gpu_w_sum: 48000.0, gpu_w_n: 600, ..Default::default() }]);
-        assert_eq!(cuts_buy(&per_session(&[&flat])), None);
-        assert_eq!(cuts_buy(&per_session(&[&all[0], &flat])).map(|b| b.sessions), Some(1));
+        assert_eq!(play_buy(&[&flat]), None);
+        assert_eq!(play_buy(&[&all[0], &flat]).map(|b| b.sessions), Some(1));
     }
 
     /// The safe cap: the highest one that clearly throttled less than the caps above it (12.6.0).
@@ -1113,10 +1289,11 @@ mod tests {
         let [night, afternoon] = rdr2_caps_1210();
         // After the night session alone: one throttled reading at 3.5 GHz is no evidence.
         assert_eq!(safe_cap(&[&report(night.clone())]), None);
-        // With the afternoon: none of 678 readings at 3.2 GHz, 9 of 577 at 3.3 GHz and above.
+        // With the afternoon: none of 678 readings at 3.2 GHz (815 there and below), 9 of 577
+        // at 3.3 GHz and above. These fixtures keep no GPU load, so every reading counts.
         let (a, b) = (report(night), report(afternoon));
         let s = safe_cap(&[&a, &b]).unwrap();
-        assert!(s.cap == 3200 && (s.n, s.thr) == (678, 0) && (s.hot, s.hot_n, s.hot_thr) == (3300, 577, 9) && s.sessions == 2, "{s:?}");
+        assert!(s.cap == 3200 && (s.n, s.thr) == (815, 0) && (s.hot, s.hot_n, s.hot_thr) == (3300, 577, 9) && s.sessions == 2, "{s:?}");
         assert!(s.chance < 0.001, "{s:?}");
         // Reports before 12.5.0 count no throttling per cap: they are left out.
         let old = report(rdr2_caps());
@@ -1128,12 +1305,13 @@ mod tests {
         // An hour at 3.3 GHz without throttling moves it there.
         let probe = report(vec![CapStat { cap: 3300, n: 720, cpu_t_max: 90.0, ..Default::default() }]);
         let s3 = safe_cap(&[&a, &b, &probe]).unwrap();
-        assert!(s3.cap == 3300 && (s3.n, s3.thr) == (1001, 1) && (s3.hot, s3.hot_n, s3.hot_thr) == (3400, 296, 8), "{s3:?}");
+        assert!(s3.cap == 3300 && (s3.n, s3.thr) == (1816, 1) && (s3.hot, s3.hot_n, s3.hot_thr) == (3400, 296, 8), "{s3:?}");
         // Throttling at every cap the same: no safe cap.
         let even = report((0..6).map(|k| CapStat { cap: 3500 - 100 * k, n: 400, cpu_t_max: 95.0, thr: 4, ..Default::default() }).collect());
         assert_eq!(safe_cap(&[&even]), None);
-        // Where a session starts: within 300 MHz of the profile's cap, above its floor, below it.
-        assert_eq!([(3500, 2800), (3300, 2800), (3200, 2800), (3800, 2800), (3500, 3300)].map(|(u, f)| s.start(u, f)), [Some(3200), Some(3200), None, Some(3500), Some(3300)]);
+        // Where a session starts: within 500 MHz of the profile's cap (300 before 12.7.0), above
+        // its floor, below it.
+        assert_eq!([(3500, 2800), (3300, 2800), (3200, 2800), (3800, 2800), (4000, 2800), (3500, 3300)].map(|(u, f)| s.start(u, f)), [Some(3200), Some(3200), None, Some(3300), Some(3500), Some(3300)]);
         // The chance itself: 1 of 75 against none of 161 is 75 in 236.
         assert!((fewer_by_chance(161, 0, 75, 1) - 75.0 / 236.0).abs() < 1e-12);
         assert!((fewer_by_chance(10, 10, 10, 0) - 1.0).abs() < 1e-12);
@@ -1235,17 +1413,16 @@ mod tests {
         // Red Dead Redemption 2 on this laptop: measured at the same GPU power, cuts buy little.
         let (card, table) = cost_card(&rdr2_caps(), cuts_buy(&[&rdr2_caps()]).map(|b| (b, b.little())), None, "dwm.exe");
         assert_eq!((card.head.as_str(), card.mark), ("Cuts buy little here", Mark::Good));
-        assert!(card.note.starts_with("Within each session at the same GPU power, 100 MHz less bought 0.1 °C and 0.2 W (1369 readings, 1 session). The GPU drew 81 % of the power"), "{}", card.note);
-        assert!(card.note.ends_with("cuts only 5 °C above the target or on throttling. After a short burst it holds 100 MHz lower. FPS not measured (HWiNFO followed dwm.exe)."), "{}", card.note);
+        assert!(card.note.starts_with("Within each session's play at the same GPU power, 100 MHz less bought 0.1 °C and 0.2 W (1369 readings, 1 session). The GPU drew 81 % of the power"), "{}", card.note);
+        assert!(card.note.ends_with("so the engine cuts for throttling, not for the GPU's heat. After a short burst it holds 100 MHz lower. FPS not measured (HWiNFO followed dwm.exe)."), "{}", card.note);
         assert_eq!(table.len(), TABLE_ROWS);
-        // With a safe cap learned (12.6.0), where sessions start; the note still fits the card.
-        let [night, afternoon] = rdr2_caps_1210();
-        let r = |by_cap: Vec<CapStat>| Report { game: "rdr2.exe".into(), by_cap, ..Default::default() };
-        let all = [r(rdr2_caps()), r(rdr2_caps_1240()), r(night), r(afternoon)];
+        // With a safe cap learned (12.6.0, from play since 12.7.0), where sessions start; the
+        // note still fits the card.
+        let all = rdr2_caps_1211();
         let of: Vec<&Report> = all.iter().collect();
         let (card, _) = cost_card(&merged_caps(&of), little_of(&of).map(|(b, l, _)| (b, l)), safe_cap(&of), "dwm.exe");
-        assert!(card.note.starts_with("Within each session at the same GPU power, 100 MHz less bought 0.1 °C and 0.2 W (3487 readings, 4 sessions)."), "{}", card.note);
-        assert!(card.note.ends_with("on throttling. 3.3 GHz and above throttled in 9 of 577 readings, 3.2 GHz in none of 678: sessions start there. FPS not measured (HWiNFO followed dwm.exe)."), "{}", card.note);
+        assert!(card.note.starts_with("Within each session's play at the same GPU power, 100 MHz less bought 0.1 °C and 0.1 W (3502 readings, 5 sessions)."), "{}", card.note);
+        assert!(card.note.ends_with("not for the GPU's heat. 3.2 GHz and above throttled in 12 of 1083 readings, 3.1 GHz and below in none of 781: sessions start there. FPS not measured (HWiNFO followed dwm.exe)."), "{}", card.note);
         assert!(card.note.chars().count() < 380, "{}", card.note.chars().count());
         let h = health(&all, "rdr2.exe", 0);
         assert_eq!(h.cost.note, card.note.replace(" FPS not measured (HWiNFO followed dwm.exe).", ""));

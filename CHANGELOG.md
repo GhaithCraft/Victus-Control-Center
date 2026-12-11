@@ -3,6 +3,81 @@
 Every version of Victus Control Center, newest first. Each one installs over the one
 before it, keeping settings, game library and logs.
 
+## 12.7.0: throttling, not the GPU's heat
+
+The next long Red Dead Redemption 2 session, with 12.6.0 (2 h 51 min), throttled less: 3 of
+2051 readings, all at 3.2 GHz, up to 94 °C, 85 °C at the 95th percentile. But the engine was
+busy for nothing:
+
+- In hot scenes the GPU drew 87 W and held the CPU's three-minute average at 81 to 82 °C at
+  every cap. The 20-second average crossed the 83 °C safety line every couple of minutes,
+  and the engine cut 29 times (92 changes in all), 28 of them to 2.9 GHz or lower: 13 % of
+  the session at the minimum cap, the speed given back in between.
+- While the game played, the CPU package drew 19 to 21 W at every cap from 2.8 to 3.5 GHz,
+  in every session. Those cuts cooled nothing.
+- The safe cap's hour-long probe of 3.3 GHz started after 55 minutes of a paused game, and
+  a burst at 3.3 GHz (91 °C) 25 minutes later brought it back.
+- Learned from every reading, the next session would have started at 3.3 GHz: the paused
+  hour's cool readings made it look safe. And the measure would have risen to 0.22 °C per
+  100 MHz, close to the quarter degree where cuts count again.
+
+What the cap did change was throttling in a burst: in those hot scenes 3.2 GHz throttled 3
+times in about 150 readings, and 3.1 GHz and below never, in about 600.
+
+- **Throttling cuts, not the GPU's heat.** Where cuts buy little, once a limit is in force
+  (the safe cap, or a burst's) and the cap is at or below it, a 20-second average between
+  the safety line and the owner's ceiling (5 to 7 °C above the target: 83 to 85 °C with
+  78 °C) no longer cuts. A lower cap would not cool it.
+  - A throttled reading cuts 100 MHz when the average is at the safety line or throttling
+    is sustained, and as a burst takes the limit 100 MHz lower. The limit may now go down to
+    500 MHz below the profile's cap (300 before), so a burst at the safe cap can still take
+    it lower.
+  - The ceiling cuts at once, 100 MHz every 10 s while it lasts, and a 98 °C spike as
+    before. The comfort loop's cuts stay off there.
+  - After a pause, the hold resumes under the ceiling with throttling under 5 %.
+- **Learned from play only.** Each report now also keeps its per-cap readings while the GPU
+  drew 30 W or more (`ByCapPlay`), and the safe cap and the measure use only those. For
+  older reports, the caps where the GPU was busy in at least half of the readings.
+  - The safe cap keeps the same standard (at most 1 in 500 throttled, by more than chance),
+    on the readings at the cap and below, against those above. For Red Dead Redemption 2
+    that is 3.1 GHz: none of 781 readings at 3.1 GHz and below throttled, and 12 of 1083 at
+    3.2 GHz and above did (0.14 % likely by chance).
+  - The measure: 0.07 °C per 100 MHz (within 0.20), 3502 readings in 5 sessions. Cuts still
+    buy little.
+- **Waits count play.** The 15 minutes after a burst and the safe cap's hour count only time
+  with the GPU busy (or its power unknown), and the times shown move on while the game is
+  paused.
+- **No comfort cut at a pause.** Where cuts buy little, the comfort loop cuts only while the
+  20-second average is above the target too. At 11:23 in that session, the three-minute
+  average the GPU's heat had left behind cut 100 MHz with the CPU at 69 °C and cooling, and
+  the speed came back 30 s later.
+- **Replayed on that session's log:** of the 29 safety cuts, 4 would have come under these
+  rules, three on throttling (10:34:43, 10:38:39, 11:01:16) and one at the ceiling
+  (13:17:36). The other 25 were the GPU's heat.
+- **Closed-loop simulations,** eight one-hour sessions each, against 12.6.0:
+  - hot scenes (the GPU holding the CPU near 80 °C), both from a learned 3.2 GHz, with
+    bursts 3 °C lower per 100 MHz: mean cap 2955 to 3021 MHz, time at the minimum 29 to
+    4 %, changes 62 to 18, throttling 0.18 to 0.17 %, readings of 94 °C or more 109 to 112;
+    without bursts: 2978 to 3049 MHz, 25 to 3 %, 58 to 15 changes, the same throttling;
+  - hot scenes with bursts that depend little or not at all on the cap: 41 and 36 MHz
+    more, a third to a half of the time at the minimum, and a little more throttling (0.55
+    to 0.62 %, 1.57 to 1.74 %), which the time at the minimum had bought by cooling the CPU
+    a few tenths of a degree;
+  - a lighter GPU load, where throttling follows this laptop's fitted curve: 27 to 39 MHz
+    less where there are bursts (the limit goes deeper), with less throttling (1.43 to
+    1.39 %, 1.83 to 1.65 %, 2.16 to 2.05 %) and less than half the changes; 7 MHz more
+    without.
+- **What you see:**
+  - the status line: "cap held: the GPU's heat holds the CPU at 84 °C, and a lower cap would
+    not cool it (CPU 20 W, GPU 87 W)";
+  - the summary: "the GPU's heat held the 20 s average 5 to 7 C above the target in 44% of
+    the session, and the cap stayed: a lower one would not cool it";
+  - limits say "until about 11:28" and "15 min of play";
+  - the Health card: "The GPU drew 81 % of the power, so the engine cuts for throttling, not
+    for the GPU's heat. 3.2 GHz and above throttled in 12 of 1083 readings, 3.1 GHz and
+    below in none of 781: sessions start there."
+- Tested in Wine with the user's real reports: see DEVELOPMENT.md. 156 tests.
+
 ## 12.6.0: every burst counts, and each game starts at its safe cap
 
 The next Red Dead Redemption 2 session, with 12.5.2 (38 minutes), went worse than the one

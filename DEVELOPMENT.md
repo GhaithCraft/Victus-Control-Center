@@ -65,7 +65,7 @@ PAGE is one of overview, guard, games, profile, health, cpu, sensors, system, ev
 
 ## Tests
 
-- **`cargo test`: 153 tests on any OS.** All 88 test functions of the Go program pass in
+- **`cargo test`: 156 tests on any OS.** All 88 test functions of the Go program pass in
   Rust, with the same tables (since 12.4.0, one of them pins the cut between 1.5 and 5 °C
   above the target after a minute instead of at once). The closed-loop simulations of the adaptive engine use
   Go's `math/rand` streams, reproduced bit for bit.
@@ -212,6 +212,31 @@ PAGE is one of overview, guard, games, profile, health, cpu, sensors, system, ev
     - the Health card: "3.3 GHz and above throttled in 9 of 577 readings, 3.2 GHz in none of
       678: sessions start there", inside the card; the Game profile page's new line fits.
     - With the demo sessions (cuts cool) the log said "Cuts as usual" and no safe cap.
+  - **12.7.0, throttling, not the GPU's heat.** `fake_hwinfo` replayed hot scenes: a minute
+    of menu (62 °C, the GPU at 15 W), then 84 °C (±0.6) with the GPU at 87 W, a burst at
+    7 minutes (92 °C, then 95 °C throttled, then 90 °C), and a 5-minute pause at 12 minutes
+    (58 °C, the GPU at 9 W). With the user's seven real Red Dead Redemption 2 reports and a
+    3.4 GHz profile, checked:
+    - at the session start the log gave the measure "compared within each session's play"
+      (0.07 °C per 100 MHz, within 0.20, 3502 readings in 5 sessions: kept) and the safe
+      cap from play ("throttled in 12 of 1083 readings at 3.2 GHz and above, and in 0 of
+      781 at 3.1 GHz and below (0.14% likely by chance): the session starts at 3.1 GHz");
+      then "3400 -> 3100 MHz (learned)";
+    - six minutes at 84 °C, no cut; the Sensors page's status "cap held: the GPU's heat
+      holds the CPU at 84 °C, and a lower cap would not cool it (CPU 20 W, GPU 87 W)";
+    - the burst took the 20-second average to 86 to 88 °C, over the 85 °C ceiling: 100 MHz
+      every 10 s while it stayed there, to the 2.8 GHz minimum, the first counted as a
+      burst ("the limit goes down to 3.0 GHz until about 11:28, 15 min of play without
+      another"); back under the ceiling, 100 MHz a minute up to the limit;
+    - in the pause the limit's time moved from 11:28 to 11:30;
+    - the pause also showed a 100 MHz comfort cut with the CPU at 58 °C (the three-minute
+      average still 80 °C), given back 35 s later. The user's log had one at 11:23:42. This
+      version leaves it out: in a second replay (4 minutes at 84 °C, then 2 minutes of
+      pause), the cap stayed at 3.1 GHz through the pause;
+    - the summary: "the GPU's heat held the 20 s average 5 to 7 C above the target in 44% of
+      the session, and the cap stayed: a lower one would not cool it"; the report has
+      `ByCapPlay` (3.1 GHz: 73 of its 81 readings in play; 3.4 GHz, the menu: none);
+    - the Health card's new text fits; the Game profile page's new line fits.
   - **12.5.2, a lock while the screen is off.** `fakeevent` 102 sends WM_WTSSESSION_CHANGE,
     and `fakeevent seq` posts several events from one process (each new Wine process brings
     input with it, which the lock-screen check counts). With the fake input desktop
@@ -354,7 +379,7 @@ PAGE is one of overview, guard, games, profile, health, cpu, sensors, system, ev
 
 ## Install, update, uninstall (details)
 
-Run `VictusPointerGuardV12_6_0_Setup.exe`. It asks for administrator permission, as 11.x
+Run `VictusPointerGuardV12_7_0_Setup.exe`. It asks for administrator permission, as 11.x
 did. The sign-in task is registered for your account, so use the same account.
 
 - **Start automatically when I sign in** creates the task (highest privileges,
