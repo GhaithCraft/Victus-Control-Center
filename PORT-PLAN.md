@@ -41,6 +41,17 @@ and setting, in the dark design. Go stays in use until 12.0.0 is complete and ve
   policy::{cpu_topology, sensors} and the new settings module when the UI is ported.
 
 ## Status
+- 2026-12-12: 12.8.0: `policy::game_finder` (`Finder::look`, `gpu_3d`, `not_a_game`);
+  `builtin::GpuEngines` reads `\GPU Engine(*)\Utilization Percentage` (`pdh_array` shared
+  with `PdhQuery`); `window::full_screen_pid`; `App::look_for_game` in the idle branch of
+  `auto_cpu_tick`; `Settings::suggested_games`; `window::game_notice` and
+  `Event::BalloonClick` (NIN_BALLOONUSERCLICK) open the Games page.
+- 2026-12-12: 12.7.1: `Recorder` keeps the GPU's power on a 20-second average
+  (`CTL_FILTER_TAU`) and marks play from it, or every reading without the power.
+  `ThermalController::probe_wait` (from `adaptive::probe_wait` of
+  `health::probe_failures`) is the play before a probe; a burst on a probe doubles it, up to
+  `CTL_PROBE_MAX`, and a probe that holds its hour clears it. `ThermalController::probe`
+  goes into `Report::probe`.
 - 2026-12-11: 12.7.0: `session_report::Row::play` (the reading's GPU power at least
   `GUARD_GPU_MIN`) and `Report::by_cap_play`; `health::play_caps` and `play_throttling` take
   those, or for older reports the GPU-bound caps. `safe_cap` pools the readings at the cap

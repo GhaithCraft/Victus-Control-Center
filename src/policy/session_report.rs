@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::policy::adaptive::GUARD_GPU_MIN;
+use crate::policy::adaptive::{Probe, CTL_FILTER_TAU, GUARD_GPU_MIN};
 use crate::policy::sample::{finite, fps_process, SensorSample};
 
 /// Comfortable up to the first value, worth watching up to the second.
@@ -64,7 +64,8 @@ struct Row {
     cpu_t: f64,
     gpu_w: f64,
     thr: bool,
-    /// The game played: the GPU busy (12.7.0).
+    /// The game played: the GPU busy on its 20-second average, as the engine reads it, or its
+    /// power unknown (12.7.1; 12.7.0 took the reading alone).
     play: bool,
 }
 
@@ -104,6 +105,10 @@ pub struct Recorder {
     pub own_cpu_start: Option<u64>,
     pub own_cpu_end: Option<u64>,
     pub threads: u32,
+    /// The GPU's power on a 20-second average, W (None: none yet, or a reading without it; 12.7.1).
+    gpu_avg: Option<f64>,
+    /// The session's probes above the learned safe cap (set by the caller; 12.7.1).
+    pub probe: Option<Probe>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -145,6 +150,10 @@ pub struct Report {
     /// paused game is no evidence for a cap.
     #[serde(rename = "ByCapPlay", default, skip_serializing_if = "Option::is_none")]
     pub by_cap_play: Option<Vec<CapStat>>,
+    /// Its probes of 100 MHz above the learned safe cap (12.7.1; absent without one): probes
+    /// that keep bringing bursts wait longer in the next sessions (health::probe_failures).
+    #[serde(rename = "Probe", default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<Probe>,
     #[serde(rename = "Hotspot", default)]
     pub hotspot: Option<Temps>,
     #[serde(rename = "GpuLimits", default)]
@@ -360,6 +369,7 @@ impl Recorder {
         if x.poll <= self.last {
             return;
         }
+        let gap = if self.last > 0 { (x.poll - self.last).clamp(1, 60) } else { 0 };
         self.last = x.poll;
         self.samples += 1;
         let ok = |v: f64, lo: f64, hi: f64| if finite(v, lo, hi) { v } else { f64::NAN };
@@ -370,7 +380,17 @@ impl Recorder {
             }
         }
         let gpu_w = ok(x.gpu_watts, 0.1, 400.0);
-        let row = Row { cap, fps, load: ok(x.gpu_usage, 0.0, 100.0), cpu_w: ok(x.watts, 0.1, 300.0), cpu_t: ok(x.temp, 1.0, 125.0), gpu_w, thr: x.throttle, play: gpu_w >= GUARD_GPU_MIN };
+        // A throttled CPU starves the GPU for a reading: its power dips under 30 W just then.
+        // Judged on the reading alone, the readings that throttled dropped out of the play
+        // (12.7.0: the only throttled one of a 92-minute session); on the 20-second average
+        // they stay, and a pause still leaves within half a minute (12.7.1).
+        self.gpu_avg = match (gpu_w.is_finite(), self.gpu_avg) {
+            (false, _) => None,
+            (true, Some(a)) if gap > 0 => Some(a + (1.0 - (-(gap as f64) / CTL_FILTER_TAU).exp()) * (gpu_w - a)),
+            (true, _) => Some(gpu_w),
+        };
+        let play = self.gpu_avg.is_none_or(|a| a >= GUARD_GPU_MIN);
+        let row = Row { cap, fps, load: ok(x.gpu_usage, 0.0, 100.0), cpu_w: ok(x.watts, 0.1, 300.0), cpu_t: ok(x.temp, 1.0, 125.0), gpu_w, thr: x.throttle, play };
         let put = |v: &mut Vec<f64>, x: f64| {
             if x.is_finite() {
                 v.push(x);
@@ -498,6 +518,7 @@ impl Recorder {
             limit: limit(&self.gpu_load, &self.fps),
             by_cap: self.by_cap(false),
             by_cap_play: Some(self.by_cap(true)),
+            probe: self.probe,
             hotspot: temps(&self.hotspot),
             gpu_limits,
             vram,
@@ -811,6 +832,31 @@ mod tests {
         assert!(l.n == 20 && l.power == 0.5 && l.heat == 0.05 && l.hardware == 0.0, "{l:?}");
         let v = rep.vram.unwrap();
         assert!((v.peak - 7_190.0 / 1024.0).abs() < 1e-9 && (v.total - 8.0).abs() < 0.01, "{v:?}");
+    }
+
+    /// What counts as play: the GPU's 20-second average, so the reading where a throttled CPU
+    /// starved the GPU stays in, and a pause leaves within half a minute (12.7.1).
+    #[test]
+    fn play_on_the_gpus_average() {
+        let mut r = Recorder::new("rdr2.exe", 1_000);
+        for i in 0..120 {
+            let t = 5 * i;
+            // 85 W, one throttled reading at 6 W at 300 s, a pause at 9 W from 400 s.
+            let gpu_watts = if t == 300 || t >= 400 { if t == 300 { 6.0 } else { 9.0 } } else { 85.0 };
+            let x = SensorSample { poll: 1_000 + t, temp: if t == 300 { 92.0 } else { 80.0 }, throttle: t == 300, watts: 20.0, gpu_watts, ..Default::default() };
+            r.add(&x, 3200, &Extras::default());
+        }
+        let rep = r.finish(1_600).unwrap();
+        let play = &rep.by_cap_play.unwrap()[0];
+        // 0-395 s and the first readings of the pause, until the average falls under 30 W.
+        assert!(play.thr == 1 && (85..=87).contains(&play.n), "{play:?}");
+        assert_eq!(rep.by_cap[0].n, 120);
+        // Without the GPU's power, every reading counts, as for the engine's waits.
+        let mut r = Recorder::new("rdr2.exe", 1_000);
+        for i in 0..20 {
+            r.add(&SensorSample { poll: 1_000 + 5 * i, temp: 80.0, watts: 20.0, gpu_watts: f64::NAN, ..Default::default() }, 3200, &Extras::default());
+        }
+        assert_eq!(r.finish(1_100).unwrap().by_cap_play.unwrap()[0].n, 20);
     }
 
     #[test]

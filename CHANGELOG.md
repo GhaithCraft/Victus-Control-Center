@@ -3,6 +3,52 @@
 Every version of Victus Control Center, newest first. Each one installs over the one
 before it, keeping settings, game library and logs.
 
+## 12.8.0: a game not in the library
+
+Auto applies profiles only to the games you list, by their EXE names. A new game you had not
+added ran at the global settings, without its profile and without the adaptive engine.
+
+- **The app notices a possible game.** While Auto waits for a listed game, on AC, it looks
+  every 5 seconds at the program in front. When one fills a screen (full screen or a
+  borderless window) and keeps the GPU's 3D engine 40 % busy or more for a minute without a
+  break, the log names it, and its name goes into the Games page's box with "press Add
+  name". The first time ever for that program, a quiet Windows notification says so too;
+  clicking it opens the Games page.
+- **Nothing changes until you add it.** A guess never applies a profile; once added, the
+  game uses the global profile, or its own if you make one, and the engine learns it from
+  its first sessions.
+- **What it leaves alone:** browsers, video players, PowerPoint, OBS, Discord, Steam and
+  Epic's launchers, and Windows itself; a program that hardly uses the GPU (video uses its
+  decoder, not the 3D engine); each program is named once per run of the app.
+- The GPU's use comes from Windows' own counters (GPU Engine, by process), read only while
+  something fills the screen and no listed game runs; HWiNFO is not needed.
+- Tested in Wine: see DEVELOPMENT.md. 160 tests.
+
+## 12.7.1: play counted on the GPU's average, and probes that keep failing wait longer
+
+The first two sessions with 12.7.0 (57 and 92 minutes of Red Dead Redemption 2) went as
+planned: 14 and 3 changes instead of 92, 2 % and 0 % of the time at the minimum cap, a cap
+of 3.0 and 3.1 GHz on average. The second held 3.1 GHz for its first hour without a cut;
+then the probe of 3.2 GHz throttled within 90 s (92 °C) and the cap went back. Two things
+were wrong:
+
+- **That throttled reading was not counted as play.** A reading counted as play when the
+  GPU drew 30 W or more in it. But a throttled CPU starves the GPU for that moment: its
+  power dipped under 30 W just then, and the only throttled reading of the session dropped
+  out of what the safe cap learns from. Readings that throttle were the ones most likely to
+  be left out. Play is now judged on the GPU's 20-second average, as the engine reads it: a
+  dip stays in, and a pause still leaves within half a minute. Without the GPU's power,
+  every reading counts, as for the engine's waits.
+- **The probe would have come back an hour later.** 3.2 GHz had throttled in 12 of about
+  1100 play readings, and 3.1 GHz and below in none of 2365 (under 0.01 % likely by
+  chance): each try cost a 92 °C burst to learn what was known. Each probe that brings a
+  burst now doubles the play before the next one: an hour, then two, then four at most, in
+  the session and in the next ones. Each report keeps its probes (`Probe`: the cap, the
+  tries, how many brought a burst, whether one held its hour); one that holds its hour, or a
+  new safe cap, starts the waits over. The session start says so: "3.2 GHz is tried after 2
+  hours of play without a short burst (its last try brought one)".
+- Tested in Wine with the user's reports: see DEVELOPMENT.md. 158 tests.
+
 ## 12.7.0: throttling, not the GPU's heat
 
 The next long Red Dead Redemption 2 session, with 12.6.0 (2 h 51 min), throttled less: 3 of

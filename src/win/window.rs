@@ -37,6 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub const CLASS: &str = "VictusPointerGuardV11Window";
 pub const WINDOW_TITLE: &str = "Victus Pointer Guard | Control Center";
 const TRAY_MESSAGE: u32 = 0x8001;
+const NIN_BALLOONUSERCLICK: u32 = 0x0405; // WM_USER + 5
 const EDIT_ID: usize = 300;
 const MENU_OPEN: usize = 1;
 const MENU_OFF: usize = 2;
@@ -66,6 +67,8 @@ pub enum Event {
     Close,
     TaskbarCreated,
     TrayOpen,
+    /// A notification was clicked (12.8.0).
+    BalloonClick,
     TrayCommand(usize),
     Shown,
     Answer(Then, bool),
@@ -116,6 +119,15 @@ pub(crate) fn covered(hwnd: HWND) -> bool {
 /// The monitor another program's foreground window covers whole (a game in full screen or in a
 /// borderless window), if any; the desktop and the taskbar do not count (12.3.0: the setup
 /// check waits for any such window, on any monitor).
+/// The process whose window fills a screen in front, as full_screen_other finds it (12.8.0).
+pub(crate) fn full_screen_pid(hwnd: HWND) -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    full_screen_other(hwnd)?;
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
+    (pid != 0).then_some(pid)
+}
+
 pub(crate) fn full_screen_other(hwnd: HWND) -> Option<windows_sys::Win32::Graphics::Gdi::HMONITOR> {
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowRect};
@@ -255,6 +267,13 @@ fn handle(app: &mut App, ev: Event) {
             }
         }
         Event::TrayOpen => reveal(app),
+        Event::BalloonClick => {
+            // The one that named a possible game opens the Games page, its name in the box.
+            if app.games_balloon {
+                app.ui.page = Some(Page::Games);
+            }
+            reveal(app)
+        }
         Event::Shown => {
             app.set_timer(TIMER_REFRESH, 150);
         }
@@ -579,6 +598,7 @@ fn show_balloon(app: &mut App, kind: &str, title: &str, body: &str) {
 }
 
 fn notify(app: &mut App, kind: &str, title: &str, body: &str, flags: u32) {
+    app.games_balloon = kind == "Game notification";
     tray_ready(app);
     if !app.tray_added {
         logf!("{kind} unavailable: tray icon not registered");
@@ -607,6 +627,11 @@ pub fn profile_notice(app: &mut App, title: &str, body: &str) {
 /// What is worth a look after a game session (12.3.0), without a sound; the caller logs it.
 pub fn quiet_notice(app: &mut App, title: &str, body: &str) {
     notify(app, "Health notification", title, body, NIIF_INFO | NIIF_NOSOUND);
+}
+
+/// A program that looks like a game and is not in the library (12.8.0); the caller logs it.
+pub fn game_notice(app: &mut App, title: &str, body: &str) {
+    notify(app, "Game notification", title, body, NIIF_INFO | NIIF_NOSOUND);
 }
 
 /// A change to your saved setup (12.1.0); the check logs the change itself.
@@ -1069,6 +1094,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         TRAY_MESSAGE => {
             match lp as u32 {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => dispatch(Event::TrayOpen),
+                NIN_BALLOONUSERCLICK => dispatch(Event::BalloonClick),
                 WM_RBUTTONUP => tray_menu(hwnd),
                 _ => {}
             }

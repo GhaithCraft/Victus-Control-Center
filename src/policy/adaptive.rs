@@ -114,6 +114,18 @@ pub const CTL_BURST_SPAN: u32 = 500; // MHz below the profile's cap, at most (30
 pub const CTL_BURST_GAP: Ms = 30 * SECOND;
 pub const CTL_LEARN_WAIT: Ms = 60 * 60 * SECOND;
 
+// Probes that keep failing wait longer (12.7.1). In a 92-minute session of 12.7.0 the probe of
+// 3.2 GHz throttled at 92 °C within 90 s, as 3.2 GHz had in 12 of about 1100 play readings
+// before (none of 2365 at 3.1 GHz and below): an hour of play later it would have tried again.
+// Each probe that brings a burst doubles the play before the next one, up to four hours, in the
+// session and in the next ones (health::probe_failures); one that holds its hour starts over.
+pub const CTL_PROBE_MAX: Ms = 4 * CTL_LEARN_WAIT;
+
+/// The play before a probe after `failed` probes in a row that brought a burst (12.7.1).
+pub fn probe_wait(failed: u32) -> Ms {
+    (CTL_LEARN_WAIT << failed.min(2)).min(CTL_PROBE_MAX)
+}
+
 // Throttling, not the GPU's heat (12.7.0). The next long session of that game, with 12.6.0,
 // had hot scenes where the GPU drew 87 W and held the CPU's three-minute average at 81 to
 // 82 °C at every cap. The 20-second average crossed the safety line every couple of minutes,
@@ -242,6 +254,27 @@ pub struct ThermalController {
     /// The engine of 12.6.0: the safety line cuts at the limit too, limits 300 MHz deep at
     /// most, their waits on the clock (tests only).
     pub v126: bool,
+    /// Play before the next probe (12.7.1; 0: an hour), and this session's probes of 100 MHz
+    /// above the safe cap: started, brought a burst, held their hour.
+    pub probe_wait: Ms,
+    probe_tries: u32,
+    probe_failed: u32,
+    probe_held: bool,
+}
+
+/// This session's probes of 100 MHz above the learned safe cap (12.7.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct Probe {
+    #[serde(rename = "Cap")]
+    pub cap: u32,
+    #[serde(rename = "Tries")]
+    pub tries: u32,
+    /// Tries that brought a short burst.
+    #[serde(rename = "Failed")]
+    pub failed: u32,
+    /// One held its hour.
+    #[serde(rename = "Held")]
+    pub held: bool,
 }
 
 fn since(t: Option<Ms>, now: Ms, d: Ms) -> bool {
@@ -316,8 +349,16 @@ impl ThermalController {
         // counts play only (12.7.0).
         let over = if self.v126 { now >= self.limit_until } else { self.limit_played >= self.limit_wait };
         if self.limit > 0 && over {
+            // A probe that held its hour starts the waits over (12.7.1).
+            if self.learned > 0 && self.limit == self.learned + 100 && !self.v126 {
+                self.probe_held = true;
+                self.probe_wait = 0;
+            }
             self.limit += 100;
             let probe = self.learned > 0 && self.limit > self.learned && self.limit < cfg.upper;
+            if probe && self.limit == self.learned + 100 {
+                self.probe_tries += 1;
+            }
             (d.limit_note, d.limit_wait) = (if probe { "probe" } else { "raised" }, self.limit_wait);
             if self.limit >= cfg.upper {
                 self.limit = 0;
@@ -581,6 +622,13 @@ impl ThermalController {
     /// was already as low as it goes, "kept" when it came above the limit (12.6.0); its wait
     /// starts over each time.
     fn burst(&mut self, now: Ms, cur: u32, cfg: &ControlConfig) -> &'static str {
+        // A burst on a probe doubles the play before the next one (12.7.1).
+        if self.learned > 0 && self.limit > self.learned && !self.v126 {
+            if self.limit == self.learned + 100 {
+                self.probe_failed += 1;
+            }
+            self.probe_wait = (self.to_probe() * 2).min(CTL_PROBE_MAX);
+        }
         let lowest = cfg.upper.saturating_sub(self.span()).max(cfg.floor);
         let level = cur.saturating_sub(100).max(lowest);
         let note = match self.limit {
@@ -599,15 +647,30 @@ impl ThermalController {
     }
 
     /// 15 minutes; 30 after the second burst within the hour, 60 from the third. At or above
-    /// the learned safe cap, an hour (12.6.0).
+    /// the learned safe cap, an hour (12.6.0); at it, the play before the next probe (12.7.1).
     fn burst_wait(&mut self, now: Ms) -> Ms {
         self.bursts.retain(|&t| now - t < CTL_BURST_MEMORY);
         let wait = CTL_BURST_WAIT << (self.bursts.len().clamp(1, 3) as u32 - 1);
-        if self.learned > 0 && self.limit >= self.learned {
+        if self.learned > 0 && self.limit == self.learned {
+            wait.max(self.to_probe())
+        } else if self.learned > 0 && self.limit > self.learned {
             wait.max(CTL_LEARN_WAIT)
         } else {
             wait
         }
+    }
+
+    fn to_probe(&self) -> Ms {
+        if self.probe_wait > 0 {
+            self.probe_wait
+        } else {
+            CTL_LEARN_WAIT
+        }
+    }
+
+    /// This session's probes, for its report (12.7.1).
+    pub fn probe(&self) -> Option<Probe> {
+        (self.probe_tries > 0).then_some(Probe { cap: self.learned + 100, tries: self.probe_tries, failed: self.probe_failed, held: self.probe_held })
     }
 
     /// Starts the session at `cap` MHz, the safe cap learned from the game's earlier sessions
@@ -620,8 +683,8 @@ impl ThermalController {
         }
         self.learned = cap;
         self.limit = cap;
-        self.limit_wait = CTL_LEARN_WAIT;
-        self.limit_until = now + CTL_LEARN_WAIT;
+        self.limit_wait = self.to_probe();
+        self.limit_until = now + self.limit_wait;
         self.limit_played = 0;
     }
 }
@@ -1377,14 +1440,31 @@ pub(crate) mod tests {
         assert_eq!((step(3600).limit_note, step(3600).limit, most(3600, 7200)), ("probe", 3300, 3300));
         assert_eq!((step(7200).limit_note, step(7200).limit, most(7200, 10_800)), ("probe", 3400, 3400));
         assert_eq!((step(10_800).limit_note, step(10_800).limit, cap), ("raised", 0, 3500));
-        // A burst at 3.3 GHz brings the limit back to 3.2 for an hour, then the next try.
+        // A burst at 3.3 GHz brings the limit back to 3.2, and the next try waits two hours
+        // (12.7.1; one before), a third four, and four at most.
         let mut c = ThermalController { weak_cuts: true, ..Default::default() };
         c.learn(3200, T0);
-        let (_, ds) = hold_run(&mut c, &|t| bursts_at(t, &[4000], 77.0), 3500, 0, 7700);
+        let (_, ds) = hold_run(&mut c, &|t| bursts_at(t, &[4000, 11_500, 26_000], 77.0), 3500, 0, 40_500);
         let step = |t: i64| ds.iter().find(|(u, _)| *u == t).unwrap().1;
         let b = step(4005);
-        assert!(b.paused == "throttling" && b.cap == 3200 && b.limit_note == "lower" && b.limit == 3200 && (b.limit_until - T0) / SECOND == 4005 + 3600, "{b:?}");
-        assert_eq!((step(7605).limit_note, step(7605).limit), ("probe", 3300));
+        assert!(b.paused == "throttling" && b.cap == 3200 && b.limit_note == "lower" && b.limit == 3200 && (b.limit_until - T0) / SECOND == 4005 + 7200, "{b:?}");
+        let probes: Vec<i64> = ds.iter().filter(|(_, d)| d.limit_note == "probe").map(|(t, _)| *t).collect();
+        assert_eq!(probes, [3600, 11_205, 25_905, 40_405]);
+        assert_eq!(c.probe(), Some(Probe { cap: 3300, tries: 4, failed: 3, held: false }));
+        assert_eq!([probe_wait(0), probe_wait(1), probe_wait(2), probe_wait(9)], [3600, 7200, 14_400, 14_400].map(|s| s * SECOND));
+        // From earlier sessions: two probes that brought bursts make the first try wait four
+        // hours; one that holds its hour starts the waits over.
+        let mut c = ThermalController { weak_cuts: true, probe_wait: probe_wait(2), ..Default::default() };
+        c.learn(3200, T0);
+        let (_, ds) = hold_run(&mut c, &calm, 3500, 0, 18_100);
+        let probes: Vec<i64> = ds.iter().filter(|(_, d)| d.limit_note == "probe").map(|(t, _)| *t).collect();
+        assert_eq!(probes, [14_400, 18_000]);
+        assert_eq!(c.probe(), Some(Probe { cap: 3300, tries: 1, failed: 0, held: true }));
+        // 12.6.0 tried again after an hour.
+        let mut c = ThermalController { weak_cuts: true, v126: true, ..Default::default() };
+        c.learn(3200, T0);
+        let (_, ds) = hold_run(&mut c, &|t| bursts_at(t, &[4000], 77.0), 3500, 0, 7700);
+        assert_eq!(ds.iter().filter(|(_, d)| d.limit_note == "probe").map(|(t, _)| *t).collect::<Vec<_>>(), [3600, 7605]);
         // A burst at 3.2 GHz takes the limit to 3.1 for 15 minutes, then back to 3.2 for an hour
         // (12.7.0; in 12.6.0 3.2 GHz was as low as it went).
         let mut c = ThermalController { weak_cuts: true, ..Default::default() };

@@ -8,6 +8,7 @@ pub mod builtin_sensors;
 pub mod cpu_topology;
 pub mod display_guard;
 pub mod display_timeout;
+pub mod game_finder;
 pub mod input_lock;
 #[cfg(test)]
 pub(crate) mod gorand;

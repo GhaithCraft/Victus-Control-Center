@@ -65,7 +65,7 @@ PAGE is one of overview, guard, games, profile, health, cpu, sensors, system, ev
 
 ## Tests
 
-- **`cargo test`: 156 tests on any OS.** All 88 test functions of the Go program pass in
+- **`cargo test`: 160 tests on any OS.** All 88 test functions of the Go program pass in
   Rust, with the same tables (since 12.4.0, one of them pins the cut between 1.5 and 5 °C
   above the target after a minute instead of at once). The closed-loop simulations of the adaptive engine use
   Go's `math/rand` streams, reproduced bit for bit.
@@ -237,6 +237,22 @@ PAGE is one of overview, guard, games, profile, health, cpu, sensors, system, ev
       the session, and the cap stayed: a lower one would not cool it"; the report has
       `ByCapPlay` (3.1 GHz: 73 of its 81 readings in play; 3.4 GHz, the menu: none);
     - the Health card's new text fits; the Game profile page's new line fits.
+  - **12.8.0, a game not in the library.** Wine has no GPU engine counters: in the test
+    build `C:\fakedev\gpu3d.txt` gives every process one 3D use (85 %). `cover.exe 150`
+    filled the screen. Checked:
+    - a minute later the log said "Possible game: cover.exe filled the screen with the GPU's
+      3D engine busy (85% now) for a minute, and it is not in your game library. Nothing was
+      changed"; settings.json gained `"SuggestedGames": ["cover.exe"]`;
+    - the Games page: "cover.exe" in the box, and "if it is a game, its name is in the box
+      above; press Add name"; Add name listed it (7 games) and the note went back to "No
+      settings changed".
+  - **12.7.1, play on the GPU's average, probe waits.** The user's nine reports, the last
+    given a probe of 3.2 GHz that brought a burst; `fake_hwinfo` replayed 82 °C with the GPU
+    at 87 W and, at 2 minutes, two throttled readings at 95 °C with the GPU at 8 W. Checked:
+    - the session start said "3.2 GHz is tried after 2 hours of play without a short burst
+      (its last try brought one)";
+    - the report's `ByCapPlay` kept the throttled reading (3.1 GHz: 19 readings, 1
+      throttled), as `ByCap`; no `Probe` (no try in a 3-minute session).
   - **12.5.2, a lock while the screen is off.** `fakeevent` 102 sends WM_WTSSESSION_CHANGE,
     and `fakeevent seq` posts several events from one process (each new Wine process brings
     input with it, which the lock-screen check counts). With the fake input desktop
@@ -379,7 +395,7 @@ PAGE is one of overview, guard, games, profile, health, cpu, sensors, system, ev
 
 ## Install, update, uninstall (details)
 
-Run `VictusPointerGuardV12_7_0_Setup.exe`. It asks for administrator permission, as 11.x
+Run `VictusPointerGuardV12_8_0_Setup.exe`. It asks for administrator permission, as 11.x
 did. The sign-in task is registered for your account, so use the same account.
 
 - **Start automatically when I sign in** creates the task (highest privileges,

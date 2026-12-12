@@ -39,6 +39,9 @@ pub struct Settings {
     /// Only Ctrl+Alt+F9 / F12 wake the screen during a display guard (12.0.5); 11.x ignores it.
     #[serde(rename = "WakeShortcutOnly")]
     pub wake_shortcut_only: bool,
+    /// Programs the app has named as possible games in a notification (12.8.0): each once.
+    #[serde(rename = "SuggestedGames")]
+    pub suggested_games: Vec<String>,
 }
 
 impl Default for Settings {
@@ -56,6 +59,7 @@ impl Default for Settings {
             hwinfo_path: String::new(),
             hwinfo_chosen: false,
             wake_shortcut_only: true,
+            suggested_games: Vec::new(),
         }
     }
 }

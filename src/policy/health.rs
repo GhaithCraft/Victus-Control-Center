@@ -387,6 +387,21 @@ pub fn game_safe_cap(reports: &[Report], game: &str) -> Option<SafeCap> {
     safe_cap(&reports.iter().filter(|r| r.game == game).collect::<Vec<_>>())
 }
 
+/// The probes of `cap` MHz that brought a short burst in the game's latest sessions, back to
+/// one that held its hour or one of another cap (12.7.1): each doubles the play before the next.
+pub fn probe_failures(reports: &[Report], game: &str, cap: u32) -> u32 {
+    let mut of: Vec<&Report> = reports.iter().filter(|r| r.game == game).collect();
+    of.sort_by_key(|r| std::cmp::Reverse(r.start));
+    let mut failed = 0;
+    for p in of.iter().filter_map(|r| r.probe) {
+        if p.cap != cap || p.held {
+            break;
+        }
+        failed += p.failed;
+    }
+    failed
+}
+
 /// Gauss-Jordan inverse of a small matrix; None when it is singular.
 fn invert(mut a: Vec<Vec<f64>>) -> Option<Vec<Vec<f64>>> {
     let k = a.len();
@@ -1228,6 +1243,27 @@ mod tests {
 
     /// Learned from play only (12.7.0): the probe's readings in a paused game no longer make
     /// 3.3 GHz safe; 3.2 and 3.3 GHz throttled alike, 3.1 GHz and below never.
+    /// Probes that brought bursts in the latest sessions, back to one that held or another cap
+    /// (12.7.1).
+    #[test]
+    fn probes_that_failed() {
+        use crate::policy::adaptive::Probe;
+        let rep = |start: i64, probe: Option<(u32, u32, bool)>| Report {
+            game: "rdr2.exe".into(),
+            start,
+            probe: probe.map(|(cap, failed, held)| Probe { cap, tries: failed.max(1), failed, held }),
+            ..Default::default()
+        };
+        let all = [rep(1, Some((3200, 1, false))), rep(2, Some((3200, 0, true))), rep(3, Some((3200, 1, false))), rep(4, None), rep(5, Some((3200, 0, false))), rep(6, Some((3200, 2, false)))];
+        assert_eq!(probe_failures(&all, "rdr2.exe", 3200), 3);
+        assert_eq!(probe_failures(&all, "rdr2.exe", 3300), 0);
+        assert_eq!(probe_failures(&all, "other.exe", 3200), 0);
+        // Another cap tried last: it starts over.
+        let mut more = all.to_vec();
+        more.push(rep(7, Some((3300, 1, false))));
+        assert_eq!(probe_failures(&more, "rdr2.exe", 3200), 0);
+    }
+
     #[test]
     fn safe_cap_from_play() {
         let all = rdr2_caps_1211();

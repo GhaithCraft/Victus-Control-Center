@@ -5,8 +5,8 @@
 
 use crate::forms::{self, cap_name, ProfileForm, PRESETS};
 use crate::logf;
-use crate::policy::adaptive::{ControlConfig, SessionStats, ThermalController, CTL_CEILING, CTL_DEAD_DOWN, CTL_RECOVER_DUTY_IN, CTL_RECOVER_MARGIN, CTL_SAFE_MARGIN, GUARD_MARGIN, SOURCE_HWINFO, SOURCE_WINDOWS};
-use crate::policy::health::{alert_notice, alerts, game_cuts_little, game_safe_cap, to_tell};
+use crate::policy::adaptive::{probe_wait, ControlConfig, SessionStats, ThermalController, CTL_CEILING, CTL_DEAD_DOWN, CTL_RECOVER_DUTY_IN, CTL_RECOVER_MARGIN, CTL_SAFE_MARGIN, GUARD_MARGIN, SOURCE_HWINFO, SOURCE_WINDOWS};
+use crate::policy::health::{alert_notice, alerts, game_cuts_little, game_safe_cap, probe_failures, to_tell};
 use crate::policy::auto_cpu::{change_game, parse_games, AutoCpuState, AutoNoticeState, DEFAULT_GAMES};
 use crate::policy::auto_profile::{apply_profile, choose_game, game_profile, new_auto_session, AutoProfileConfig, AutoProfileSession, ProfileStore};
 use crate::policy::builtin_sensors::{effective_target, hwinfo_starting, merge_calibration, pick_source, wait_reason, Calibrator, HWINFO_STARTING, SOURCE_NONE};
@@ -81,6 +81,42 @@ impl App {
             }
         }
         Ok(choose_game(&matches, &self.saved.auto_profile, &self.saved.game_profiles))
+    }
+
+    /// A program filling the screen with the GPU's 3D engine busy for a minute, not in the
+    /// library (12.8.0): named once, in a notification the first time ever, and in the Games
+    /// page's box. Nothing is applied until it is added.
+    fn look_for_game(&mut self, now: i64) {
+        if self.suggested.as_ref().is_some_and(|g| self.game_names.contains(g)) {
+            self.suggested = None;
+        }
+        let pid = crate::win::window::full_screen_pid(self.hwnd);
+        if pid.is_none() {
+            // Nothing fills the screen: the counters close until something does.
+            self.gpu_engines = None;
+        }
+        let front = pid.and_then(|pid| {
+            let exe = crate::policy::hwinfo_launch::win_base(&crate::win::hwinfo::process_path(pid)).to_lowercase();
+            if exe.is_empty() || self.game_names.contains(&exe) {
+                return None;
+            }
+            let busy = crate::policy::game_finder::gpu_3d(&self.gpu_engines.get_or_insert_with(crate::win::builtin::GpuEngines::open).read(pid), pid)?;
+            Some((exe, busy))
+        });
+        let Some(exe) = self.finder.look(now, front.as_ref().map(|(e, b)| (e.as_str(), *b))) else { return };
+        let busy = front.map(|f| f.1).unwrap_or_default();
+        logf!("Possible game: {exe} filled the screen with the GPU's 3D engine busy ({busy:.0}% now) for a minute, and it is not in your game library. Nothing was changed; add it on the Games page to give it a profile.");
+        self.suggested = Some(exe.clone());
+        let mut buf = [0u16; 8];
+        if unsafe { GetWindowTextW(self.edit, buf.as_mut_ptr(), buf.len() as i32) } == 0 {
+            let w = crate::win::sys::wide(&exe);
+            unsafe { SetWindowTextW(self.edit, w.as_ptr()) };
+        }
+        if !self.saved.suggested_games.contains(&exe) {
+            self.saved.suggested_games.push(exe.clone());
+            let _ = self.save_settings();
+            crate::win::window::game_notice(self, &format!("Is {exe} a game?"), "It filled the screen with the GPU busy, and it is not in your game library. Click to open Games: its name is in the box. Nothing changes until you add it.");
+        }
     }
 
     /// Saves a new game list (profiles of removed games are dropped).
@@ -255,7 +291,11 @@ impl App {
         if name.is_empty() {
             let Some(delay) = self.auto_session.as_ref().map(|s| s.delay_seconds) else {
                 self.sensor_status("Idle | sensor polling off");
-                self.auto_message("Auto ready: no listed game. No settings changed.");
+                self.look_for_game(now);
+                match &self.suggested {
+                    Some(g) => self.auto_message(format!("Auto ready: no listed game. {g} filled the screen with the GPU busy: if it is a game, its name is in the box above; press Add name.")),
+                    None => self.auto_message("Auto ready: no listed game. No settings changed."),
+                }
                 return;
             };
             if !self.cpu_state.ready(now, false, delay) {
@@ -450,6 +490,7 @@ impl App {
             }
         }
         if let Some(mut rec) = self.report.take() {
+            rec.probe = self.adaptive.probe();
             rec.battery_full_wh = self.session_battery.as_mut().and_then(|b| b.full_wh());
             rec.own_cpu_end = Some(crate::win::setup_check::own_use().0);
             rec.threads = crate::win::setup_check::cpu_threads();
@@ -556,10 +597,13 @@ impl App {
                 // at the highest cap that did not throttle in earlier sessions (12.6.0).
                 if little {
                     if let Some((sc, cap)) = game_safe_cap(&self.reports, &s.game).and_then(|sc| Some((sc, sc.start(s.upper, s.floor)?))) {
+                        // Probes that kept bringing bursts wait longer (12.7.1).
+                        let failed = probe_failures(&self.reports, &s.game, cap + 100);
+                        self.adaptive.probe_wait = probe_wait(failed);
                         self.adaptive.learn(cap, now);
                         self.adaptive_stats.learned = cap;
                         logf!(
-                            "Adaptive: in earlier {} sessions, while it played, the CPU throttled in {} of {} readings at {} and above, and in {} of {} at {} and below ({} likely by chance): the session starts at {}, and {} is tried after an hour of play without a short burst",
+                            "Adaptive: in earlier {} sessions, while it played, the CPU throttled in {} of {} readings at {} and above, and in {} of {} at {} and below ({} likely by chance): the session starts at {}, and {} is tried after {} of play without a short burst{}",
                             s.game,
                             sc.hot_thr,
                             sc.hot_n,
@@ -569,7 +613,16 @@ impl App {
                             cap_name(sc.cap),
                             if sc.chance < 0.0001 { "under 0.01%".to_string() } else { format!("{:.2}%", 100.0 * sc.chance) },
                             cap_name(cap),
-                            cap_name(cap + 100)
+                            cap_name(cap + 100),
+                            match probe_wait(failed) / 3_600_000 {
+                                1 => "an hour".to_string(),
+                                h => format!("{h} hours"),
+                            },
+                            match failed {
+                                0 => String::new(),
+                                1 => " (its last try brought one)".to_string(),
+                                n => format!(" (its last {n} tries brought one)"),
+                            }
                         );
                     }
                 }

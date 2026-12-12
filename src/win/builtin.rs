@@ -97,6 +97,44 @@ fn utf16_at(b: &[u8], off: usize) -> String {
     String::from_utf16_lossy(&u)
 }
 
+/// Every instance of one counter, formatted as doubles.
+fn pdh_array(fns: &PdhFns, c: isize) -> Result<Vec<(String, f64)>, String> {
+    unsafe {
+        let (mut size, mut count) = (0u32, 0u32);
+        let r = (fns.array)(c, PDH_FMT_DOUBLE, &mut size, &mut count, std::ptr::null_mut());
+        if r == 0 {
+            return Ok(Vec::new());
+        }
+        if r != PDH_MORE_DATA || size == 0 || size > 1 << 20 {
+            return Err(format!("no reading (0x{r:08X})"));
+        }
+        // u64 storage keeps the buffer aligned for the doubles and pointers inside it.
+        let mut store = vec![0u64; (size as usize).div_ceil(8)];
+        let r = (fns.array)(c, PDH_FMT_DOUBLE, &mut size, &mut count, store.as_mut_ptr().cast());
+        if r != 0 {
+            return Err(format!("no reading (0x{r:08X})"));
+        }
+        let buf = std::slice::from_raw_parts(store.as_ptr().cast::<u8>(), store.len() * 8);
+        let base = buf.as_ptr() as usize;
+        let mut out = Vec::new();
+        for i in 0..count as usize {
+            if (i + 1) * PDH_ITEM_SIZE > buf.len() {
+                break;
+            }
+            let item = &buf[i * PDH_ITEM_SIZE..];
+            let status = u32::from_le_bytes(item[8..12].try_into().unwrap());
+            if status != 0 && status != 1 {
+                // PDH_CSTATUS_VALID_DATA, PDH_CSTATUS_NEW_DATA
+                continue;
+            }
+            let name = u64::from_le_bytes(item[0..8].try_into().unwrap()) as usize;
+            let value = f64::from_bits(u64::from_le_bytes(item[16..24].try_into().unwrap()));
+            out.push((utf16_at(buf, name.wrapping_sub(base)), value));
+        }
+        Ok(out)
+    }
+}
+
 impl PdhQuery {
     pub fn open() -> PdhQuery {
         let mut q = PdhQuery { lib: None, h: 0, zones: 0, energy: 0, perf: 0, precise: false, zone_err: None, energy_err: None };
@@ -152,40 +190,7 @@ impl PdhQuery {
         if self.h == 0 || c == 0 {
             return Err("unavailable".into());
         }
-        unsafe {
-            let (mut size, mut count) = (0u32, 0u32);
-            let r = (fns.array)(c, PDH_FMT_DOUBLE, &mut size, &mut count, std::ptr::null_mut());
-            if r == 0 {
-                return Ok(Vec::new());
-            }
-            if r != PDH_MORE_DATA || size == 0 || size > 1 << 20 {
-                return Err(format!("no reading (0x{r:08X})"));
-            }
-            // u64 storage keeps the buffer aligned for the doubles and pointers inside it.
-            let mut store = vec![0u64; (size as usize).div_ceil(8)];
-            let r = (fns.array)(c, PDH_FMT_DOUBLE, &mut size, &mut count, store.as_mut_ptr().cast());
-            if r != 0 {
-                return Err(format!("no reading (0x{r:08X})"));
-            }
-            let buf = std::slice::from_raw_parts(store.as_ptr().cast::<u8>(), store.len() * 8);
-            let base = buf.as_ptr() as usize;
-            let mut out = Vec::new();
-            for i in 0..count as usize {
-                if (i + 1) * PDH_ITEM_SIZE > buf.len() {
-                    break;
-                }
-                let item = &buf[i * PDH_ITEM_SIZE..];
-                let status = u32::from_le_bytes(item[8..12].try_into().unwrap());
-                if status != 0 && status != 1 {
-                    // PDH_CSTATUS_VALID_DATA, PDH_CSTATUS_NEW_DATA
-                    continue;
-                }
-                let name = u64::from_le_bytes(item[0..8].try_into().unwrap()) as usize;
-                let value = f64::from_bits(u64::from_le_bytes(item[16..24].try_into().unwrap()));
-                out.push((utf16_at(buf, name.wrapping_sub(base)), value));
-            }
-            Ok(out)
-        }
+        pdh_array(fns, c)
     }
 
     /// One sample of every available built-in counter.
@@ -239,6 +244,59 @@ impl Drop for PdhQuery {
             if self.h != 0 {
                 unsafe { (fns.close)(self.h) };
                 self.h = 0;
+            }
+        }
+    }
+}
+
+/// The GPU engines' use by process (12.8.0), held open only while another program fills the
+/// screen and Auto waits for a listed game. A rate counter: each read compares with the last.
+pub struct GpuEngines {
+    lib: Option<(Library, PdhFns)>,
+    h: isize,
+    c: isize,
+}
+
+impl GpuEngines {
+    pub fn open() -> GpuEngines {
+        let mut g = GpuEngines { lib: None, h: 0, c: 0 };
+        let Ok((lib, fns)) = load_pdh() else { return g };
+        unsafe {
+            if (fns.open)(std::ptr::null(), 0, &mut g.h) != 0 {
+                g.h = 0;
+                return g;
+            }
+            let p = crate::win::sys::wide(r"\GPU Engine(*)\Utilization Percentage");
+            if (fns.add)(g.h, p.as_ptr(), 0, &mut g.c) != 0 {
+                g.c = 0;
+            }
+            (fns.collect)(g.h);
+        }
+        g.lib = Some((lib, fns));
+        g
+    }
+
+    /// Every engine instance's use since the last read, % ("pid_..._engtype_3D"). The test
+    /// build (Wine has no GPU engine counters): C:\fakedev\gpu3d.txt holds one use for every
+    /// process.
+    pub fn read(&self, #[allow(unused_variables)] pid: u32) -> Vec<(String, f64)> {
+        #[cfg(feature = "fakedev")]
+        if let Some(v) = std::fs::read_to_string(r"C:\fakedev\gpu3d.txt").ok().and_then(|t| t.trim().parse::<f64>().ok()) {
+            return vec![(format!("pid_{pid}_luid_0x0_0x1_phys_0_eng_0_engtype_3D"), v)];
+        }
+        let Some((_, fns)) = &self.lib else { return Vec::new() };
+        if self.h == 0 || self.c == 0 || unsafe { (fns.collect)(self.h) } != 0 {
+            return Vec::new();
+        }
+        pdh_array(fns, self.c).unwrap_or_default()
+    }
+}
+
+impl Drop for GpuEngines {
+    fn drop(&mut self) {
+        if let Some((_, fns)) = &self.lib {
+            if self.h != 0 {
+                unsafe { (fns.close)(self.h) };
             }
         }
     }

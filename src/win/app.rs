@@ -238,6 +238,12 @@ pub struct App {
     pub adaptive_game: Option<(String, Ms)>,
     pub session_started: Ms,
     pub session_pdh: Option<PdhQuery>,
+    /// A game not in the library (12.8.0): who fills the screen, the GPU engines' use while
+    /// one does, the program named in this run, and whether the last notification named it.
+    pub finder: crate::policy::game_finder::Finder,
+    pub gpu_engines: Option<crate::win::builtin::GpuEngines>,
+    pub suggested: Option<String>,
+    pub games_balloon: bool,
     pub calib: Calibrator,
     pub sensor_status: String,
     pub last_session_sample: Option<SensorSample>,
@@ -371,6 +377,10 @@ impl App {
             adaptive_game: None,
             session_started: 0,
             session_pdh: None,
+            finder: Default::default(),
+            gpu_engines: None,
+            suggested: None,
+            games_balloon: false,
             calib: Calibrator::default(),
             sensor_status: "Idle | sensor polling off".into(),
             last_session_sample: None,

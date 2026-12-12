@@ -6,7 +6,7 @@ on. Run your games at the CPU speed and temperature you choose.**
 A Windows app made for the HP Victus 16, written in Rust. It installs as *Victus Pointer
 Guard*.
 
-![Version 12.7.0](https://img.shields.io/badge/version-12.7.0-38bdf8)
+![Version 12.8.0](https://img.shields.io/badge/version-12.8.0-38bdf8)
 ![Windows 10 and 11, 64-bit](https://img.shields.io/badge/Windows-10%20%7C%2011%20(64--bit)-0078D6)
 ![Written in Rust](https://img.shields.io/badge/written%20in-Rust-b7410e)
 
@@ -94,6 +94,8 @@ Downloads, renders, music and game servers keep running.
 - **Game library.** Add a game by picking its EXE, or by typing its name.
 - **Auto.**
   - While a listed game runs, its profile is applied.
+  - A program not in the list that fills the screen with the GPU busy for a minute is named
+    once, its name ready in the box to add (new in 12.8.0); nothing is applied until you do.
   - When the game closes, the CPU goes back to Default / Work, or to the settings from
     before, after a delay you choose (5 to 60 seconds).
   - Windows notifications say what happened, if you want them.
@@ -137,7 +139,8 @@ Downloads, renders, music and game servers keep running.
   game, the engine finds the highest cap where the CPU did not throttle while the caps above
   it did, by more than chance. Since 12.7.0 it learns only from play (the GPU busy), not
   from a paused game. The session starts there (at most 500 MHz below the profile's cap),
-  tries 100 MHz more after an hour of play without a burst, and comes back after one. Your
+  tries 100 MHz more after an hour of play without a burst, and comes back after one. Since
+  12.7.1 each try that brought a burst doubles the wait for the next, up to four hours. Your
   profile's cap stays as you set it.
 - **It holds where a cut buys little (new in 12.3.0).** In some games the GPU makes most of
   the heat, and the shared cooling brings it to the CPU: a lower CPU cap then barely cools
@@ -256,6 +259,22 @@ the laptop to Hybrid graphics, Game Mode off. The System page tells you when tha
 - The installer updates in place, and closes a running copy for you. Uninstalling keeps
   your settings and logs.
 
+## New in 12.8.0
+
+- **It notices a game you have not added.** When a program not in your library fills the
+  screen and keeps the GPU busy for a minute, the app names it once (a notification the
+  first time) and puts its name in the Games page's box: press Add name. Nothing changes
+  until you do.
+
+## New in 12.7.1
+
+- **Throttled readings count as play.** A throttled CPU makes the GPU's power dip for a
+  moment, and 12.7.0 left those readings out of what the safe cap learns from. Play is now
+  judged on the GPU's 20-second average.
+- **A probe that keeps failing waits longer.** Trying 100 MHz above the safe cap waits an
+  hour of play, then two, then four after each try that brought a short burst; a try that
+  holds its hour starts over.
+
 ## New in 12.7.0
 
 - **No more cuts for the GPU's heat.** In a long Red Dead Redemption 2 session with 12.6.0,
@@ -353,7 +372,7 @@ If your F keys control brightness and volume, hold **Fn** as well.
 
 ## Install
 
-1. Download `VictusPointerGuardV12_7_0_Setup.exe` from
+1. Download `VictusPointerGuardV12_8_0_Setup.exe` from
    [Releases](https://github.com/GhaithCraft/Victus-Control-Center/releases).
 2. Run it, and allow administrator access: the app needs it to switch USB devices and
    power settings.
