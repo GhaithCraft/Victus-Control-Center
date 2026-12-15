@@ -65,7 +65,7 @@ impl Page {
             Page::Profile => "What Auto applies while a listed game runs",
             Page::Health => "What your games cost the laptop: comfort, the GPU, cooling over time, the battery",
             Page::Cpu => "Manual CPU profiles in the Windows Balanced plan",
-            Page::Sensors => "HWiNFO and the Windows sensors the adaptive engine uses",
+            Page::Sensors => "Manage tools for listed games and check your temperature readings",
             Page::System => "Checks your Windows and GPU setup against the one you saved; changes nothing",
             Page::Events => "What the program did (events.log), newest last",
         }
@@ -94,6 +94,7 @@ pub enum Btn {
     ThermalRefresh,
     ChooseHwinfo,
     TestHwinfo,
+    RescanTools,
     CheckSensors,
     CheckSetup,
     SaveSetup,
@@ -108,6 +109,9 @@ pub enum Tog {
     WakeShortcut,
     AutoSleep,
     AutoCpu,
+    Afterburner,
+    Rtss,
+    EndHidden,
     Notifications,
     Adaptive,
 }
@@ -175,6 +179,7 @@ pub struct LiveView {
     pub watts: Option<f64>,
     pub gpu: Option<f64>,
     pub gpu_load: Option<f64>,
+    pub gpu_detail: String,
     pub fps: Option<f64>,
     pub fps_note: String,
     /// Where the readings come from ("HWiNFO", "Windows sensor"), or "" without data.
@@ -259,6 +264,11 @@ pub struct View {
     pub hwinfo_path: String,
     pub hwinfo_note: String,
     pub hwinfo_start: usize,
+    pub tool_status: [String; 3],
+    pub tool_note: String,
+    pub afterburner_games: bool,
+    pub rtss_games: bool,
+    pub end_hidden_tools: bool,
     pub check_note: String,
     pub calibration: String,
     // System (12.1.0)
@@ -711,7 +721,7 @@ fn overview(p: &mut P, v: &View) {
     p.card(rect(x, y, w, h), "AUTO CPU");
     p.toggle(rect(x + 20.0, y + 40.0, w - 40.0, 30.0), "Auto game profiles", v.auto_cpu, Act::Toggle(Tog::AutoCpu));
     p.para(rect(x + 20.0, y + 80.0, w - 40.0, 54.0), v.auto_message.clone(), 11.5, BODY);
-    let (s, sc) = if v.session.is_empty() { ("No game session".to_string(), MUTED) } else { (format!("Gaming · {}", v.session), CAP) };
+    let (s, sc) = if v.session.is_empty() { (if v.auto_cpu { "No game session" } else { "No CPU profile session" }.to_string(), MUTED) } else { (format!("Gaming · {}", v.session), CAP) };
     p.text(rect(x + 20.0, y + 146.0, w - 40.0, 28.0), s, 12.5, true, sc, Align::Left);
     // CPU power.
     let x = X0 + 2.0 * (w + 17.0);
@@ -790,13 +800,14 @@ fn live(p: &mut P, v: &View) {
         ("CPU PACKAGE POWER", metric(l.watts, |w| format!("{w:.1} W")), String::new()),
         (
             "GPU",
-            metric(l.gpu, |g| format!("{g:.0} °C")),
-            match l.gpu_load {
-                Some(u) if u.is_finite() => format!("load {u:.0} %"),
-                _ => String::new(),
+            match (l.gpu, l.gpu_load) {
+                (Some(g), Some(u)) if g.is_finite() && u.is_finite() => (format!("{g:.0} °C  ·  {u:.0}%"), TEXT),
+                (_, Some(u)) if u.is_finite() => (format!("{u:.0}% load"), TEXT),
+                _ => metric(l.gpu, |g| format!("{g:.0} °C")),
             },
+            l.gpu_detail.clone(),
         ),
-        ("FPS", metric(l.fps, |f| format!("{f:.0}")), l.fps_note.clone()),
+        ("GAME FPS", metric(l.fps, |f| format!("{f:.0}")), l.fps_note.clone()),
         ("FREQUENCY CAP (AC)", (l.cap.clone(), if l.cap == "--" { MUTED } else { TEXT }), l.cap_note.clone()),
     ];
     for (k, (label, (value, vc), detail)) in tiles.into_iter().enumerate() {
@@ -922,7 +933,7 @@ fn games(p: &mut P, v: &View) {
 
     let c = rect(X0 + 556.0, 400.0, 348.0, 300.0);
     p.card(c, "ADAPTIVE ENGINE");
-    let (s, sc) = if v.session.is_empty() { ("No game session".to_string(), MUTED) } else { (format!("Gaming · {}", v.session), CAP) };
+    let (s, sc) = if v.session.is_empty() { (if v.auto_cpu { "No game session" } else { "No CPU profile session" }.to_string(), MUTED) } else { (format!("Gaming · {}", v.session), CAP) };
     p.text(rect(c.x + 20.0, c.y + 40.0, c.w - 40.0, 24.0), s, 13.0, true, sc, Align::Left);
     p.para(rect(c.x + 20.0, c.y + 72.0, c.w - 40.0, 210.0), v.sensor_status.clone(), 12.0, BODY);
 }
@@ -1000,37 +1011,65 @@ fn cpu(p: &mut P, v: &View) {
     p.para(rect(c.x + 20.0, c.y + 40.0, c.w - 40.0, 64.0), v.processor.clone(), 12.5, BODY);
 }
 
+fn tool_tag(p: &mut P, x: f32, y: f32, label: &str) {
+    let color = match label {
+        "Managed" => COOL,
+        "Ready" | "Already open" => ACCENT,
+        "Not found" | "Start failed" | "Stopped" | "Still open" => WARM,
+        _ => MUTED,
+    };
+    p.fill(rect(x, y, 100.0, 24.0), 12.0, color.alpha(26));
+    p.text(rect(x + 3.0, y, 94.0, 24.0), label, 11.0, true, color, Align::Center);
+}
+
 fn sensors(p: &mut P, v: &View) {
-    let c = rect(X0, 84.0, CW, 250.0);
-    p.card(c, "HWINFO");
-    p.text(rect(c.x + 20.0, c.y + 38.0, 500.0, 16.0), "Location", 11.0, false, MUTED, Align::Left);
-    let (path, pc) = if v.hwinfo_path.is_empty() { ("Not found".to_string(), WARM) } else { (v.hwinfo_path.clone(), TEXT) };
-    p.text(rect(c.x + 20.0, c.y + 56.0, 520.0, 24.0), path, 13.0, true, pc, Align::Left);
-    p.text(rect(c.x + 20.0, c.y + 82.0, 520.0, 18.0), v.hwinfo_note.clone(), 11.0, false, MUTED, Align::Left);
-    p.button(rect(c.x + 20.0, c.y + 116.0, 180.0, 38.0), "Choose HWiNFO...", Kind::Normal, Act::Btn(Btn::ChooseHwinfo));
-    p.button(rect(c.x + 210.0, c.y + 116.0, 190.0, 38.0), "Test HWiNFO start", Kind::Normal, Act::Btn(Btn::TestHwinfo));
+    use crate::policy::game_tools::Tool;
+    let c = rect(X0, 84.0, CW, 302.0);
+    let x = c.x + 20.0;
+    p.card(c, "GAME TOOLS");
+    p.text(rect(x + 146.0, c.y + 10.0, 580.0, 26.0), v.tool_note.clone(), 12.0, true, ACCENT, Align::Right);
+    p.button(rect(x + 746.0, c.y + 9.0, 118.0, 28.0), "Rescan tools", Kind::Normal, Act::Btn(Btn::RescanTools));
+    p.text(rect(x, c.y + 48.0, 94.0, 26.0), "HWiNFO", 14.0, true, TEXT, Align::Left);
+    tool_tag(p, x + 94.0, c.y + 49.0, &v.tool_status[Tool::Hwinfo.i()]);
+    let path = if v.hwinfo_path.is_empty() { v.hwinfo_note.clone() } else { v.hwinfo_path.clone() };
+    p.text(rect(x, c.y + 77.0, 346.0, 22.0), path, 11.5, false, BODY, Align::Left);
+    p.button(rect(x + 356.0, c.y + 61.0, 143.0, 36.0), "Choose HWiNFO", Kind::Normal, Act::Btn(Btn::ChooseHwinfo));
+    p.button(rect(x + 511.0, c.y + 61.0, 103.0, 36.0), "Test start", Kind::Normal, Act::Btn(Btn::TestHwinfo));
     let d = Drop::Field(Field::HwinfoStart);
-    p.dropdown(rect(c.x + 580.0, c.y + 116.0, c.w - 600.0, 38.0), "Start HWiNFO", drop_value(v, d), d);
-    p.para(
-        rect(c.x + 20.0, c.y + 170.0, c.w - 40.0, 64.0),
-        "Manually: you start HWiNFO yourself. With games: started minimized when a game session begins. With this app: started with this program. Only a copy this program started is ever closed; HWiNFO itself is never bundled or modified.",
-        11.0,
-        MUTED,
-    );
+    p.dropdown(rect(x + 636.0, c.y + 61.0, 228.0, 36.0), "Start HWiNFO", drop_value(v, d), d);
+    p.fill(rect(x, c.y + 113.0, 864.0, 1.0), 0.0, LINE);
+    for (offset, title, enabled, act, tool, help) in [
+        (0.0, "MSI Afterburner", v.afterburner_games, Tog::Afterburner, Tool::Afterburner, "Starts with games. Your GPU profile stays under your control."),
+        (446.0, "RivaTuner (RTSS)", v.rtss_games, Tog::Rtss, Tool::Rtss, "Starts with games to supply FPS when available."),
+    ] {
+        let left = x + offset;
+        p.toggle(rect(left, c.y + 126.0, 284.0, 30.0), title, enabled, Act::Toggle(act));
+        tool_tag(p, left + 318.0, c.y + 129.0, &v.tool_status[tool.i()]);
+        let text = if enabled { help } else { "Manual start. Victus leaves this tool to you." };
+        p.text(rect(left, c.y + 159.0, 418.0, 20.0), text, 11.5, false, BODY, Align::Left);
+    }
+    p.fill(rect(x, c.y + 194.0, 864.0, 1.0), 0.0, LINE);
+    p.text(rect(x, c.y + 207.0, 864.0, 22.0),
+        "After the last game, Victus waits for the profile delay and closes only the tools it started. Apps you opened stay open.",
+        12.0, false, TEXT, Align::Left);
+    p.toggle(rect(x, c.y + 242.0, 330.0, 32.0), "Force-close hidden MSI and RTSS", v.end_hidden_tools, Act::Toggle(Tog::EndHidden));
+    p.para(rect(x + 350.0, c.y + 241.0, 514.0, 45.0),
+        "If a managed tool stays in the tray for 4 seconds after a close request, this can end it. Unsaved changes may be lost. HWiNFO is never forced to quit.", 11.5, MUTED);
 
-    let c = rect(X0, 350.0, 444.0, 200.0);
+    let c = rect(X0, 402.0, 444.0, 162.0);
     p.card(c, "CHECK SENSORS");
-    p.para(rect(c.x + 20.0, c.y + 38.0, c.w - 40.0, 64.0), "One read-only check of HWiNFO, the Windows sensors and the applied CPU settings. Changes nothing; the full report is saved as sensor-check.txt.", 11.5, BODY);
-    p.button(rect(c.x + 20.0, c.y + 132.0, 170.0, 40.0), "Check sensors", Kind::Accent, Act::Btn(Btn::CheckSensors));
-    p.para(rect(c.x + 204.0, c.y + 128.0, c.w - 224.0, 56.0), v.check_note.clone(), 11.0, MUTED);
+    p.para(rect(c.x + 20.0, c.y + 38.0, c.w - 40.0, 54.0),
+        "Check HWiNFO, Windows sensors and CPU settings. The read-only report is saved as sensor-check.txt.", 11.5, BODY);
+    p.button(rect(c.x + 20.0, c.y + 103.0, 162.0, 38.0), "Check sensors", Kind::Accent, Act::Btn(Btn::CheckSensors));
+    p.para(rect(c.x + 200.0, c.y + 95.0, c.w - 220.0, 57.0), v.check_note.clone(), 11.0, MUTED);
 
-    let c = rect(X0 + 460.0, 350.0, 444.0, 200.0);
+    let c = rect(X0 + 460.0, 402.0, 444.0, 162.0);
     p.card(c, "WINDOWS SENSOR CALIBRATION");
-    p.para(rect(c.x + 20.0, c.y + 38.0, c.w - 40.0, 140.0), v.calibration.clone(), 11.5, BODY);
+    p.para(rect(c.x + 20.0, c.y + 38.0, c.w - 40.0, 110.0), v.calibration.clone(), 11.5, BODY);
 
-    let c = rect(X0, 566.0, CW, 134.0);
+    let c = rect(X0, 580.0, CW, 120.0);
     p.card(c, "ADAPTIVE ENGINE STATUS");
-    p.para(rect(c.x + 20.0, c.y + 40.0, c.w - 40.0, 82.0), v.sensor_status.clone(), 12.5, TEXT);
+    p.para(rect(c.x + 20.0, c.y + 38.0, c.w - 40.0, 72.0), v.sensor_status.clone(), 12.5, TEXT);
 }
 
 fn mark_color(m: Mark) -> Color {
@@ -1047,10 +1086,11 @@ fn health_card(p: &mut P, c: Rect, title: &str, card: &crate::policy::health::Ca
     p.card(c, title);
     p.text(rect(c.x + 20.0, c.y + 36.0, c.w - 40.0, 22.0), card.head.clone(), 13.5, true, mark_color(card.mark), Align::Left);
     let mut y = y;
-    for (label, value) in card.rows.iter().take(6) {
-        p.text(rect(c.x + 20.0, y, 108.0, 19.0), label.clone(), 11.0, false, MUTED, Align::Left);
-        p.text(rect(c.x + 130.0, y, c.w - 150.0, 19.0), value.clone(), 11.5, false, TEXT, Align::Left);
-        y += 19.0;
+    let row_height = match card.rows.len() { 0..=6 => 19.0, 7 => 17.0, _ => 16.0 };
+    for (label, value) in card.rows.iter().take(8) {
+        p.text(rect(c.x + 20.0, y, 108.0, row_height), label.clone(), 11.0, false, MUTED, Align::Left);
+        p.text(rect(c.x + 130.0, y, c.w - 150.0, row_height), value.clone(), 11.5, false, TEXT, Align::Left);
+        y += row_height;
     }
     y
 }
@@ -1281,6 +1321,10 @@ pub mod tests {
             Act::Btn(Btn::ThermalRefresh),
             Act::Btn(Btn::ChooseHwinfo),
             Act::Btn(Btn::TestHwinfo),
+            Act::Btn(Btn::RescanTools),
+            Act::Toggle(Tog::Afterburner),
+            Act::Toggle(Tog::Rtss),
+            Act::Toggle(Tog::EndHidden),
             Act::Btn(Btn::CheckSensors),
             Act::Btn(Btn::CheckSetup),
             Act::Btn(Btn::SaveSetup),

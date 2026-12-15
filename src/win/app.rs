@@ -58,6 +58,7 @@ pub const TIMER_HWINFO_TEST: usize = 6;
 pub const TIMER_WAKE: usize = 7;
 /// Tries the notification-area icon again until Windows takes it (12.5.1).
 pub const TIMER_TRAY: usize = 9;
+pub const TIMER_TOOL_CLOSE: usize = 10;
 
 /// Questions whose answer continues a command.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,6 +90,8 @@ pub enum Effect {
 pub struct Live {
     pub points: VecDeque<(i64, f64, bool)>,
     pub last: Option<SensorSample>,
+    /// FPS is kept separate so an RTSS-only reading cannot create fake CPU/GPU values.
+    pub tool_fps: Option<(String, f64)>,
     pub source: String,
     pub note: String,
     pub now: i64,
@@ -251,8 +254,8 @@ pub struct App {
     pub thermal_text: String,
     pub preset: Option<usize>,
     pub applied: Option<[u32; 3]>,
-    // hwinfo_launch_windows.go
-    pub owned: hwinfo::Owned,
+    // Process handles and game-only lifecycle, independent of CPU policy.
+    pub(super) tools: crate::win::game_tools::GameTools,
     pub hw_test: Option<(String, Ms)>,
     pub check_note: String,
     // The window
@@ -387,7 +390,7 @@ impl App {
             thermal_text: "Reading CPU settings...".into(),
             preset: None,
             applied: None,
-            owned: hwinfo::Owned::default(),
+            tools: Default::default(),
             hw_test: None,
             check_note: String::new(),
             ui: Ui { page: Some(Page::Overview), ..Default::default() },
@@ -1501,11 +1504,16 @@ impl App {
     /// its data, otherwise what the adaptive engine read last.
     pub fn read_live(&mut self) {
         let now = now_ms();
-        let (sample, err) = hwinfo::live_sensors(hwinfo::unix_secs(now));
+        let game = self.auto_session.as_ref().map(|s| s.game.as_str()).unwrap_or_else(|| self.tools.game());
+        let (mut sample, err) = hwinfo::live_sensors(hwinfo::unix_secs(now), game);
+        // Reuse the session's PID-checked RTSS interval. No extra poll while drawing the UI.
+        if let Some(last) = self.last_session_sample.as_ref().filter(|s| s.from_rtss() && (0..=5).contains(&(now / 1000 - s.poll))) {
+            if let Some(rate) = last.game_fps(game) { sample.use_rtss(game, rate); }
+        }
         let (sample, source) = match err {
             None => (Some(sample), "HWiNFO · live, read every 2 s while this window is in view".to_string()),
             Some(e) => match &self.last_session_sample {
-                Some(s) if now / 1000 - s.poll < 15 => (Some(s.clone()), "Adaptive engine readings (Windows sensor)".to_string()),
+                Some(s) if (0..=5).contains(&(now / 1000 - s.poll)) => (Some(s.clone()), "Latest game session reading".to_string()),
                 _ => {
                     self.live.note = match e {
                         crate::policy::sensors::Fault::Sm(crate::policy::sensors::SmError::NoMutex | crate::policy::sensors::SmError::Unavailable) => {
@@ -1517,6 +1525,12 @@ impl App {
                 }
             },
         };
+        self.live.tool_fps = if sample.as_ref().and_then(|s| s.game_fps(game)).is_none() {
+            self.tools.live_fps(game).map(|rate| (game.to_string(), rate))
+        } else { None };
+        if sample.is_none() && self.live.tool_fps.is_some() {
+            self.live.note = "RTSS is reporting game FPS. Waiting for HWiNFO sensor data.".into();
+        }
         self.live.now = now / 1000;
         self.live.source = source;
         if let Some(s) = sample {

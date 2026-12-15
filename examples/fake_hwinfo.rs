@@ -8,7 +8,8 @@
 //! and optionally gpu_watts (published as the GPU's "GPU Power", 12.1.0), gpu_hotspot ("GPU Hot
 //! Spot Temperature", 12.2.0), then gpu_limit_power and gpu_limit_thermal (0 or 1, "Performance
 //! Limit - Power" and "- Thermal"), vram_mb ("GPU Memory Allocated") and vram_pct ("GPU Memory
-//! Usage"), 12.3.1.
+//! Usage"), 12.3.1. Optional columns from 12.9: clock MHz, core mV, effective MHz, memory MHz,
+//! memory junction C, presented window 1% low FPS, presented average frame time ms.
 //! fake_hwinfo idle        runs without sharing anything (name the exe HWiNFO64.exe to test that)
 //! "freeze" publishes the first row once and never updates it (stale data).
 
@@ -73,9 +74,16 @@ fn main() {
                 (13, "Performance Limit - Thermal", &b"Yes/No"[..]),
                 (14, "GPU Memory Allocated", &b"MB"[..]),
                 (15, "GPU Memory Usage", &b"%"[..]),
+                (16, "GPU Clock", &b"MHz"[..]),
+                (17, "GPU Core Voltage", &b"mV"[..]),
+                (18, "GPU Effective Clock", &b"MHz"[..]),
+                (19, "GPU Memory Clock", &b"MHz"[..]),
+                (20, "GPU Memory Junction Temperature", DEG_C),
+                (21, "Framerate Presented (1% low)", &b"FPS"[..]),
+                (22, "Frame Time Presented (avg)", &b"ms"[..]),
             ] {
                 if let Some(&v) = r.get(i).filter(|v| v.is_finite()) {
-                    readings.push(Reading(1, label, unit, v));
+                    readings.push(Reading(if i >= 21 { 3 } else { 1 }, label, unit, v));
                 }
             }
             let image = layout(now, b"HWiS", 2, 392, 460, &groups, &readings);

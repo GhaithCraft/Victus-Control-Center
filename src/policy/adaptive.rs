@@ -865,11 +865,11 @@ impl SessionStats {
         if cap <= floor {
             self.at_floor += 1;
         }
-        if !finite(x.fps, 0.0, 1000.0) {
+        if !finite(x.fps, 1.0, 1000.0) {
             return;
         }
         self.fps_seen += 1;
-        if game.is_empty() || !x.fps_group.contains(&format!("[{game}]")) {
+        if x.game_fps(game).is_none() {
             if let Some(name) = fps_process(&x.fps_group) {
                 *self.fps_other.entry(name).or_default() += 1;
             }
@@ -980,7 +980,7 @@ impl SessionStats {
         } else if self.fps_seen > 0 {
             out += " | FPS not attributed: HWiNFO's PresentMon group did not follow the game";
             if let Some((name, _)) = self.fps_other.iter().max_by_key(|(_, n)| **n) {
-                out += &format!(" (it followed {name}, the process with the highest frame rate)");
+                out += &format!(" (it followed {name})");
             }
         }
         out
@@ -1196,7 +1196,7 @@ pub(crate) mod tests {
         other.add(&x(1, 80.0, 0.0, false, 140.0, "presentmon [dwm.exe]"), 3500, 3000, 0, "rdr2.exe", SOURCE_HWINFO);
         other.held();
         let sum = other.summary(false);
-        assert!(sum.contains("FPS not attributed: HWiNFO's PresentMon group did not follow the game (it followed dwm.exe, the process with the highest frame rate)"), "{sum}");
+        assert!(sum.contains("FPS not attributed: HWiNFO's PresentMon group did not follow the game (it followed dwm.exe)"), "{sum}");
         assert!(sum.contains("cap held in 100% of the session"), "{sum}");
 
         // Small shares read as counts: one throttled reading in 200 is not "0%".

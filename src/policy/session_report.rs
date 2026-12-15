@@ -5,7 +5,7 @@
 //! - CPU: comfortable up to 80 °C, worth watching up to 90 °C, worth a look above;
 //! - GPU: comfortable up to 75 °C, worth watching up to 82 °C, worth a look above.
 //!
-//! FPS comes from HWiNFO's PresentMon readings, every 5 s, so "lowest" is the lowest 5-second
+//! FPS comes from game-matched PresentMon or RTSS, sampled every 5 s, so "lowest" is the lowest 5-second
 //! reading, not a frame-time percentile (which those readings cannot give). FPS per watt counts
 //! the CPU package and the GPU only, not the whole laptop.
 //!
@@ -75,6 +75,7 @@ pub struct Recorder {
     pub game: String,
     pub start: i64,
     last: i64,
+    performance: super::performance::Collector,
     cpu: Vec<f64>,
     gpu: Vec<f64>,
     gpu_load: Vec<f64>,
@@ -172,6 +173,9 @@ pub struct Report {
     /// (12.3.0).
     #[serde(rename = "FpsFollowed", default, skip_serializing_if = "String::is_empty")]
     pub fps_followed: String,
+    /// Optional for reports saved before 12.9.
+    #[serde(rename = "Performance", default, skip_serializing_if = "Option::is_none")]
+    pub performance: Option<super::performance::Performance>,
 }
 
 /// The readings at one frequency cap, as sums and counts so sessions add up.
@@ -362,7 +366,7 @@ impl Recorder {
         Recorder { game: game.to_string(), start, ..Default::default() }
     }
 
-    /// One reading (taken every 5 s). The FPS counts only when HWiNFO's PresentMon group follows
+    /// One reading (taken every 5 s). The FPS counts only when the source identifies
     /// this game. `cap` is the frequency cap in MHz (0: none); `e` what was read beside the
     /// sensors.
     pub fn add(&mut self, x: &SensorSample, cap: u32, e: &Extras) {
@@ -373,9 +377,10 @@ impl Recorder {
         self.last = x.poll;
         self.samples += 1;
         let ok = |v: f64, lo: f64, hi: f64| if finite(v, lo, hi) { v } else { f64::NAN };
-        let fps = if !self.game.is_empty() && x.fps_group.contains(&format!("[{}]", self.game)) { ok(x.fps, 1.0, 1000.0) } else { f64::NAN };
-        if fps.is_nan() && finite(x.fps, 1.0, 1000.0) {
-            if let Some(p) = fps_process(&x.fps_group) {
+        let fps = x.game_fps(&self.game).unwrap_or(f64::NAN);
+        self.performance.add(x, &self.game);
+        if fps.is_nan() {
+            if let Some(p) = fps_process(&x.fps_group).filter(|p| !p.eq_ignore_ascii_case(&self.game)) {
                 *self.others.entry(p).or_default() += 1;
             }
         }
@@ -528,6 +533,7 @@ impl Recorder {
                 (Some(a), Some(b)) if b >= a && self.threads > 0 => Some(crate::policy::setup_check::cpu_share_of(b - a, seconds as u64 * 1000, self.threads)),
                 _ => None,
             },
+            performance: Some(self.performance.finish()),
             fps_followed: match self.others.iter().max_by_key(|(_, n)| **n) {
                 Some((p, n)) if fps.is_none() && *n >= MIN_SAMPLES => p.clone(),
                 _ => String::new(),
@@ -629,6 +635,10 @@ impl Report {
 
     /// FPS per watt of CPU package and GPU, when all three were measured.
     pub fn fps_per_watt(&self) -> Option<f64> {
+        if let Some(stats) = &self.performance {
+            return stats.fps_per_watt;
+        }
+        // Legacy reports did not store simultaneous readings.
         match (self.fps, self.cpu_watts, self.gpu_watts) {
             (Some(f), Some(c), Some(g)) if c + g > 0.0 => Some(f.mean / (c + g)),
             _ => None,
@@ -644,6 +654,10 @@ impl Report {
         let mut perf = Vec::new();
         if let Some(f) = self.fps {
             perf.push(format!("{:.0} FPS (lowest {:.0})", f.mean, f.lowest));
+        } else if !self.fps_followed.is_empty() {
+            perf.push(format!("FPS unavailable (ignored {})",self.fps_followed));
+        } else if self.performance.is_some() {
+            perf.push("FPS unavailable".into());
         }
         match (self.cpu_watts, self.gpu_watts) {
             (Some(c), Some(g)) => perf.push(format!("CPU+GPU {:.0} W", c + g)),
@@ -745,6 +759,9 @@ impl Report {
                 s += &format!(", full charge {w:.1} Wh");
             }
             parts.push(s);
+        }
+        if let Some(stats) = &self.performance {
+            stats.append_log(&mut parts);
         }
         if let Some(c) = self.own_cpu {
             parts.push(format!("this program used {} of the CPU", crate::policy::setup_check::cpu_share(c)));

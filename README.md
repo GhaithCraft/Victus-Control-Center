@@ -6,7 +6,7 @@ on. Run your games at the CPU speed and temperature you choose.**
 A Windows app made for the HP Victus 16, written in Rust. It installs as *Victus Pointer
 Guard*.
 
-![Version 12.8.0](https://img.shields.io/badge/version-12.8.0-38bdf8)
+![Version 12.10.0](https://img.shields.io/badge/version-12.10.0-38bdf8)
 ![Windows 10 and 11, 64-bit](https://img.shields.io/badge/Windows-10%20%7C%2011%20(64--bit)-0078D6)
 ![Written in Rust](https://img.shields.io/badge/written%20in-Rust-b7410e)
 
@@ -23,7 +23,7 @@ The **HP Victus 16** with:
 - an NVIDIA GeForce RTX 4060 Laptop GPU;
 - Windows 11 with Modern Standby.
 
-Every feature is developed and tested on this laptop. The app began as the screen-off
+The app was designed for this configuration. It began as the screen-off
 button the laptop lacks: for when the lid stays open, or the laptop does not notice that
 the lid is closed.
 
@@ -39,8 +39,8 @@ None of these is tested yet. This is what each feature needs:
 | Desktop PCs | The Sleep guard and the CPU profiles. There is no screen brightness to lower |
 | 32-bit or ARM Windows, Windows 8.1 or older | Not supported |
 
-Without HWiNFO, the adaptive engine reads the GPU through the NVIDIA driver, so other GPUs
-need HWiNFO for GPU readings. On the System page, the GPU's rows (driver, Resizable BAR, PCIe
+In-game GPU readings require HWiNFO shared memory. The standalone sensor check can
+also query an NVIDIA GPU outside the session polling loop. On the System page, the GPU's rows (driver, Resizable BAR, PCIe
 link) need an NVIDIA GPU; with others they show Unknown. So do the Health page's GPU limits and
 video memory.
 
@@ -116,8 +116,9 @@ Downloads, renders, music and game servers keep running.
     80 °C and the GPU at or below 75 °C.
 
   The Games page shows the selected game's last session, and the Health page all of them.
-  The readings come from HWiNFO (FPS needs its PresentMon readings), or, in adaptive
-  sessions without it, from the Windows sensors and the NVIDIA driver.
+  HWiNFO supplies the GPU data. A calibrated Windows sensor can supply CPU temperature
+  in adaptive sessions. Game FPS comes from PresentMon in HWiNFO or from
+  RivaTuner Statistics Server (RTSS) when it is monitoring the game.
 
 ![The Games page](docs/images/games.png)
 
@@ -178,8 +179,8 @@ Downloads, renders, music and game servers keep running.
 - **Overview**, from HWiNFO while the window is in view:
   - CPU temperature, as a 20-second average and a 5-minute chart;
   - CPU package power;
-  - GPU temperature and load;
-  - FPS;
+  - GPU temperature, load, core clock, core voltage and power;
+  - game FPS and its source, or the reason a reading was ignored;
   - the current cap.
 - **HWiNFO, if you use it.**
   - The app finds it automatically, or you choose it.
@@ -258,6 +259,74 @@ the laptop to Hybrid graphics, Game Mode off. The System page tells you when tha
 - The **Events** page shows everything the app did (`events.log`).
 - The installer updates in place, and closes a running copy for you. Uninstalling keeps
   your settings and logs.
+
+## Game tools in 12.10.0
+
+Keep Victus in the notification area. The window's close button hides it. **Exit
+completely** stops detection. To make detection automatic after sign-in, enable startup
+for Victus at installation and switch off independent startup in each helper.
+
+1. Keep your own installations of HWiNFO, MSI Afterburner and RTSS. None of these
+   programs is bundled or downloaded. For temperature readings, set HWiNFO to
+   **Sensors-only**, enable **Shared Memory Support** and skip its welcome screen.
+2. Open **Sensors → Game tools**. **With games** starts HWiNFO on new installations.
+   Upgrades keep the existing HWiNFO mode and chosen path. Both GPU switches default
+   to on. Use **Choose HWiNFO** for a portable copy. Victus looks up the GPU tools in
+   Windows machine installation records and the standard Program Files folders.
+3. Confirm the game's actual executable is listed in **Games**. Victus checks at
+   startup and about every five seconds, including with Auto CPU off, on battery or
+   outside the Balanced plan. CPU control and session reporting retain their own
+   requirements. The game tools work for both fixed and adaptive profiles.
+4. **Ready** means the executable was found. **Managed** means Victus started the
+   process. **Already open** means it was running independently and will stay open.
+   **Rescan tools** repeats discovery and can retry a missing tool during a game.
+   Details of a failed launch or shutdown are in **Events**. An application can
+   display a prompt even when Victus requests a minimized start.
+5. The first listed game starts one shared session. When the last game exits, the
+   delay from that first game's profile starts. Launching another game during the
+   delay cancels the countdown. An unreadable process list restarts the wait.
+   A manually closed tool stays closed for the rest of the session.
+6. Victus requests a normal close from processes it started. **Still open** means a
+   program did not exit. If MSI or RTSS keeps hiding in the tray, an optional switch
+   can end a managed process that remains hidden for four seconds after the request.
+   This is off by default. Unsaved changes can be lost. HWiNFO only gets a normal
+   close request. If Victus crashes, earlier processes are treated as already open.
+
+Victus never selects, changes or restores an Afterburner profile. Afterburner may
+apply its own saved settings. Exiting it does not guarantee a GPU reset. The RTSS
+integration reads matching FPS samples. It does not change overlay or limiter settings.
+
+## GPU measurements introduced in 12.9.0
+
+### Checking a GPU tuning session
+
+1. Enable **Shared Memory Support** in HWiNFO and keep **Auto** on with the game in
+   **Games**. The existing **With games** option can launch HWiNFO.
+2. Open **Overview** to see the RTX 4060 clock in MHz, core voltage in mV and GPU power
+   in watts. **Game FPS** accepts a PresentMon reading only for the active game's exact
+   executable name. If it follows another process such as dwm.exe, the app checks for
+   a fresh RTSS reading with the game's name and live process ID. RTSS is optional.
+   Enable game monitoring in RTSS if you need that fallback. The visible dashboard
+   can display a verified RTSS rate even while HWiNFO data is unavailable.
+3. After the game closes, open **Health**. The GPU row shows mean clock, voltage and
+   effective clock at 90% GPU load or above. A separate row shows the mean clock at
+   the most common observed voltage under that load. The number of readings indicates
+   how often that point was actually sampled. With fewer than ten usable high-load
+   readings, the row can show a labeled whole-session average instead.
+4. For comparisons use the same game, scene, frame cap and graphics settings. Look at
+   FPS, power, temperature and the sample count together. A higher clock alone cannot
+   establish an FPS improvement. All readings are observational. The app leaves GPU
+   voltage, clocks, fan controls and power limits alone.
+
+Reports require at least one minute and ten samples. See the new **Performance** section
+in `%LOCALAPPDATA%\VictusPointerGuardV11\session-reports.json` and the summary in `events.log`.
+Both the complete session and high-load subset include sample counts, core voltage,
+core and effective clocks, memory clock, memory junction temperature, load, GPU watts,
+temperature, game FPS and limits when available. The **CommonPoint** values are paired
+by poll with voltage rounded to the nearest mV. Frame efficiency uses only simultaneous
+FPS and CPU + GPU power readings. The source counts tell you how much of the session
+was covered. The lowest sampled FPS and the mean of HWiNFO's per-window 1% lows are
+different measurements. Neither gives the 1% low of every frame in the session.
 
 ## New in 12.8.0
 
@@ -372,12 +441,10 @@ If your F keys control brightness and volume, hold **Fn** as well.
 
 ## Install
 
-1. Download `VictusPointerGuardV12_8_0_Setup.exe` from
-   [Releases](https://github.com/GhaithCraft/Victus-Control-Center/releases).
+1. Use the supplied VictusPointerGuardV12_10_0_Setup.exe or build it from this source tree.
 2. Run it, and allow administrator access: the app needs it to switch USB devices and
    power settings.
-   - Windows may warn that the publisher is unknown. Choose **More info**, then **Run
-     anyway**.
+   - The local build is unsigned. Verify its SHA-256 against the supplied manifest.
 3. Choose whether it starts when you sign in.
 
 ![The installer](docs/images/setup.png)
@@ -388,12 +455,13 @@ If your F keys control brightness and volume, hold **Fn** as well.
 
 ## What it changes on your PC
 
-- Only Windows power settings, and all of them are put back:
+- Windows power settings are restored after the corresponding session.
   - while the guard runs: the display timeout, sleep timeouts, brightness, and overrides
     for programs that keep the screen on;
   - for CPU profiles: the processor cap, boost and EPP.
 - External USB mice stay switched off only until the app turns them back on, or Windows
   restarts.
+- Enabled game companions start and close on game boundaries.
 - The System page, the session reports and the Health page only read. They change nothing.
 - It never changes fans, BIOS, firmware, drivers or security settings.
 
@@ -401,14 +469,13 @@ If your F keys control brightness and volume, hold **Fn** as well.
 
 - **Rust** (2021 edition).
   - One native 64-bit Windows program of about 1.3 MB, with a 2.4 MB installer.
-  - No .NET, no browser engine, nothing else to install.
+  - Native Win32 UI. Third-party sensors and GPU tools are optional, separate installations.
 - The **Win32 API**, through Microsoft's `windows-sys` crate:
   - power management, device management, raw input and low-level keyboard hooks;
   - GDI+, with which the app draws its own interface.
 - `serde` and `serde_json` for the settings files.
 - The rules live apart from the Windows code:
-  - `src/policy` holds them. With the interface, forms and settings, 147 unit tests run on
-    any system (`cargo test`);
+  - `src/policy` holds them. Run `cargo test --locked` for the portable test suite.
   - `src/win` talks to Windows.
 - An earlier version was written in Go (11.x). The app was ported to Rust module by module,
   with its tests.

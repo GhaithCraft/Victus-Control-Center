@@ -322,8 +322,17 @@ fn demo_view(page: Page, csv: Option<&str>) -> ui::View {
             live.watts = num(&last[2]);
             live.gpu = num(&last[4]);
             live.gpu_load = num(&last[5]);
-            live.fps = num(&last[6]);
-            live.fps_note = "PresentMon in HWiNFO".into();
+            let get = |i: usize| last.get(i).and_then(|value| num(value));
+            let sample = victus::policy::sample::SensorSample {
+                fps: get(6).unwrap_or(f64::NAN),
+                fps_group: format!("presentmon [{}]", last.get(7).cloned().unwrap_or_default()),
+                gpu_watts: get(10).unwrap_or(f64::NAN),
+                gpu_clock_mhz: get(16), gpu_mv: get(17),
+                ..Default::default()
+            };
+            live.fps = sample.game_fps("rdr2.exe");
+            live.fps_note = sample.fps_label("rdr2.exe");
+            live.gpu_detail = sample.gpu_detail();
             live.source = "HWiNFO · live, read every 2 s while this window is in view".into();
         }
         None => live.note = "No live data: HWiNFO is not running (readings are taken only while this window is in view)".into(),
@@ -390,6 +399,11 @@ fn demo_view(page: Page, csv: Option<&str>) -> ui::View {
         hwinfo_path: r"C:\Users\Sam\Downloads\hwi_860\HWiNFO64.exe".into(),
         hwinfo_note: "Found automatically (the copy that was running). Start mode: With games.".into(),
         hwinfo_start: 1,
+        tool_note: if gaming { "Playing  ·  rdr2.exe".into() } else { "Waiting for a listed game".into() },
+        tool_status: if gaming { ["Managed", "Managed", "Managed"] } else { ["Ready", "Ready", "Ready"] }.map(str::to_owned),
+        afterburner_games: true,
+        rtss_games: true,
+        end_hidden_tools: false,
         check_note: "Last check 21:04: HWiNFO data usable; Windows sensor not calibrated yet.".into(),
         calibration: "Not calibrated yet. The program learns how a Windows thermal zone follows the CPU during adaptive sessions with HWiNFO running; afterwards the engine can work without HWiNFO.".into(),
         setup_rows: ui::setup_rows(&setup, &saved),
@@ -440,6 +454,12 @@ fn demo_reports() -> Vec<victus::policy::session_report::Report> {
                 battery: Some(BatteryUse { n: 864, mean_pct: 100.0, full: 0.97, plugged: 1.0, charging: 0.03, temp: None, full_wh: Some(74.6 - w as f64 * 0.05) }),
                 own_cpu: Some(0.000_08),
                 fps_followed: String::new(),
+                performance: {
+                    use victus::policy::performance::{Performance, GpuSummary, Stats, OperatingPoint};
+                    let stat = |mean| Some(Stats { n: 720, mean, p05: mean, median: mean, p95: mean, max: mean });
+                    let high = GpuSummary { n: 720, core_mv: stat(948.0), clock_mhz: stat(2582.0), effective_mhz: stat(2561.0), common_point: Some(OperatingPoint { mv: 950, mean_mhz: 2602.0, n: 570 }), ..Default::default() };
+                    Some(Performance { high_load_min_pct: 90.0, high_load: Some(high), rtss_n: 856, paired_power_n: 856, fps_per_watt: Some(89.6 / 145.5), ..Default::default() })
+                },
             }
         })
         .collect()

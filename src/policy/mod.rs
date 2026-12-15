@@ -9,14 +9,17 @@ pub mod cpu_topology;
 pub mod display_guard;
 pub mod display_timeout;
 pub mod game_finder;
+pub mod game_tools;
 pub mod input_lock;
 #[cfg(test)]
 pub(crate) mod gorand;
 pub mod guard_health;
 pub mod hwinfo_check;
 pub mod hwinfo_launch;
+pub mod performance;
 pub mod power;
 pub mod protected;
+pub mod rtss;
 pub mod sample;
 pub mod selection;
 pub mod health;

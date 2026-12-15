@@ -5,6 +5,7 @@
 
 use crate::policy::hwinfo_launch::is_hwinfo_process;
 use crate::policy::sample::SensorSample;
+use crate::policy::game_tools::Tool;
 use crate::policy::sensors::{read_sensors, Fault, SmError};
 use crate::policy::Ms;
 use crate::win::sys::{errno, from_wide, last_error, wide, Handle};
@@ -16,7 +17,7 @@ use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, PostMessageW, SW_SHOWMINNOACTIVE, WM_CLOSE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SW_SHOWMINNOACTIVE, WM_CLOSE};
 
 /// The lock state the read saw: "missing", "acquired", "abandoned" or "busy".
 pub type MutexState = &'static str;
@@ -90,8 +91,8 @@ pub fn read_shared_memory<R>(tries: u32, diagnostic: bool, use_: impl FnOnce(&[u
 }
 
 /// One non-blocking read for the Auto loop, through the same parser Check sensors uses.
-pub fn live_sensors(now_unix: i64) -> (SensorSample, Option<Fault>) {
-    match read_shared_memory(1, false, |b| read_sensors(b, now_unix, None)) {
+pub fn live_sensors(now_unix: i64, game: &str) -> (SensorSample, Option<Fault>) {
+    match read_shared_memory(1, false, |b| crate::policy::sensors::read_for_game(b, now_unix, None, game)) {
         (_, _, Err(e)) => (SensorSample::default(), Some(e)),
         (_, _, Ok((s, perr))) => (s, perr.map(Fault::Sm)),
     }
@@ -158,7 +159,7 @@ pub fn file_exists(p: &str) -> bool {
     std::fs::metadata(p).map(|m| !m.is_dir()).unwrap_or(false)
 }
 
-fn reg_string(key: HKEY, name: &str) -> String {
+pub(super) fn reg_string(key: HKEY, name: &str) -> String {
     unsafe {
         let n16 = wide(name);
         let (mut typ, mut n) = (0u32, 0u32);
@@ -177,9 +178,9 @@ fn join(dir: &str, file: &str) -> String {
     Path::new(dir).join(file).to_string_lossy().into_owned()
 }
 
-/// Where an installed HWiNFO64 should be: the installer's InstallLocation (both registry
-/// views), then the standard Program Files folders.
-pub fn installed() -> Vec<String> {
+/// Read machine registrations in both 32- and 64-bit views. Only use installation
+/// directories. DisplayIcon, UninstallString and shell command lines are never executed.
+pub(super) fn installation_dirs() -> Vec<(Tool, String)> {
     let mut out = Vec::new();
     unsafe {
         let sub = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall");
@@ -198,10 +199,18 @@ pub fn installed() -> Vec<String> {
                 if RegOpenKeyExW(root, name.as_ptr(), 0, KEY_READ | view, &mut key) != 0 {
                     continue;
                 }
-                if reg_string(key, "DisplayName").to_lowercase().starts_with("hwinfo") {
+                let name = reg_string(key, "DisplayName").to_ascii_lowercase();
+                let product = if name.starts_with("hwinfo") {
+                    Some(Tool::Hwinfo)
+                } else if name == "msi afterburner" || name.starts_with("msi afterburner ") {
+                    Some(Tool::Afterburner)
+                } else if name == "rivatuner statistics server" || name.starts_with("rivatuner statistics server ") {
+                    Some(Tool::Rtss)
+                } else { None };
+                if let Some(product) = product {
                     let loc = reg_string(key, "InstallLocation");
                     if !loc.is_empty() {
-                        out.push(join(&loc, "HWiNFO64.EXE"));
+                        out.push((product, loc));
                     }
                 }
                 RegCloseKey(key);
@@ -209,6 +218,13 @@ pub fn installed() -> Vec<String> {
             RegCloseKey(root);
         }
     }
+    out
+}
+
+pub fn installed() -> Vec<String> {
+    let mut out: Vec<String> = installation_dirs().into_iter()
+        .filter(|(tool, _)| *tool == Tool::Hwinfo)
+        .map(|(_, loc)| join(&loc, Tool::Hwinfo.exe())).collect();
     for env in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
         if let Some(pf) = std::env::var_os(env).filter(|v| !v.is_empty()) {
             out.push(Path::new(&pf).join("HWiNFO64").join("HWiNFO64.EXE").to_string_lossy().into_owned());
@@ -221,7 +237,8 @@ fn parent_dir(path: &str) -> String {
     Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// The HWiNFO process this program started, if any. Only this instance is ever closed.
+/// Keep the exact process handle from creation. Never reopen by PID to take ownership.
+/// This guard is also used for the two GPU companions.
 #[derive(Default)]
 pub struct Owned {
     process: Option<Handle>,
@@ -231,9 +248,14 @@ pub struct Owned {
 }
 
 impl Owned {
-    /// Starts the user's HWiNFO minimized and without activation, so no window appears over a
-    /// game that is starting. Returns a note for the log when the Windows shell had to start it.
-    pub fn start(&mut self, path: &str) -> Result<Option<String>, String> {
+    /// Request a minimized start. Some tools may choose to show their own welcome UI.
+    pub fn start(&mut self, tool: Tool, path: &str) -> Result<Option<String>, String> {
+        if self.running() {
+            return Err("an owned instance is already running".into());
+        }
+        if !tool.matches_path(path) || !file_exists(path) {
+            return Err(format!("select a local installation of {}", tool.exe()));
+        }
         unsafe {
             let mut si: STARTUPINFOW = std::mem::zeroed();
             si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
@@ -242,7 +264,7 @@ impl Owned {
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let mut cmd = wide(&format!("\"{path}\""));
             let dir = wide(&parent_dir(path));
-            if CreateProcessW(std::ptr::null(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, 0, std::ptr::null(), dir.as_ptr(), &si, &mut pi) == 0 {
+            if CreateProcessW(wide(path).as_ptr(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, 0, std::ptr::null(), dir.as_ptr(), &si, &mut pi) == 0 {
                 let e = last_error();
                 // ERROR_ELEVATION_REQUIRED: Windows refuses a direct start for programs whose
                 // manifest or compatibility settings ask for elevation handling (seen on this
@@ -251,10 +273,14 @@ impl Owned {
                     return Err(errno(e));
                 }
                 let h = shell_start(path).map_err(|err| format!("{}; the Windows shell could not start it either: {err}", errno(e)))?;
-                self.pid = GetProcessId(h.0);
+                let pid = GetProcessId(h.0);
+                if pid == 0 || !process_path(pid).eq_ignore_ascii_case(path) {
+                    return Err("the shell returned an unverified process, leaving it alone".into());
+                }
+                self.pid = pid;
                 self.process = Some(h);
                 self.started = Some(std::time::Instant::now());
-                return Ok(Some(format!("Start HWiNFO: started through the Windows shell (a direct start needs elevation handling): {path}")));
+                return Ok(Some(format!("{} started through the Windows shell: {path}", tool.name())));
             }
             CloseHandle(pi.hThread);
             self.process = Handle::new(pi.hProcess);
@@ -264,7 +290,7 @@ impl Owned {
         }
     }
 
-    /// Seconds since this program last started HWiNFO.
+    /// Seconds since this program last started this tool.
     pub fn started_secs(&self) -> Option<i64> {
         self.started.map(|t| t.elapsed().as_secs() as i64)
     }
@@ -280,22 +306,50 @@ impl Owned {
         false
     }
 
-    /// Asks the HWiNFO this program started to close, like its close button; it is never
-    /// forced. A user-started HWiNFO is left alone. Returns the log line, if any.
-    pub fn close(&mut self) -> Option<&'static str> {
-        if !self.running() {
-            return None;
-        }
+    /// Ordinary WM_CLOSE, including hidden tray windows. The retained process handle
+    /// and nonzero PID, never a filename or a window title, authorize the request.
+    pub fn request_close(&mut self) {
+        if !self.running() || self.pid == 0 { return; }
         unsafe extern "system" fn close_window(h: HWND, pid: LPARAM) -> BOOL {
             let mut p = 0u32;
-            GetWindowThreadProcessId(h, &mut p);
-            if p == pid as u32 {
+            if GetWindowThreadProcessId(h, &mut p) != 0 && p == pid as u32 {
                 PostMessageW(h, WM_CLOSE, 0, 0);
             }
             1
         }
-        let h = self.process.take()?;
         unsafe { EnumWindows(Some(close_window), self.pid as LPARAM) };
+    }
+
+    /// An explicit opt-in fallback. Fail closed on enumeration errors, no window,
+    /// a visible window (including a prompt), or a lost process handle.
+    pub fn hidden(&mut self) -> bool {
+        if !self.running() || self.pid == 0 { return false; }
+        struct Check { pid: u32, found: bool, visible: bool }
+        unsafe extern "system" fn inspect(w: HWND, arg: LPARAM) -> BOOL {
+            let state = &mut *(arg as *mut Check);
+            let mut pid = 0;
+            if GetWindowThreadProcessId(w, &mut pid) != 0 && pid == state.pid {
+                state.found = true;
+                state.visible |= IsWindowVisible(w) != 0;
+            }
+            1
+        }
+        let mut check = Check { pid: self.pid, found: false, visible: false };
+        let ok = unsafe { EnumWindows(Some(inspect), (&mut check as *mut Check) as LPARAM) };
+        ok != 0 && check.found && !check.visible
+    }
+
+    pub fn end_hidden(&mut self) -> bool {
+        if !self.hidden() { return false; }
+        let Some(h) = &self.process else { return false };
+        unsafe { TerminateProcess(h.0, 0) != 0 && WaitForSingleObject(h.0, 250) == WAIT_OBJECT_0 }
+    }
+
+    /// The standalone HWiNFO start test and app lifetime use a graceful close only.
+    pub fn close(&mut self) -> Option<&'static str> {
+        if !self.running() { return None; }
+        self.request_close();
+        let h = self.process.take()?;
         let line = if unsafe { WaitForSingleObject(h.0, 3000) } == WAIT_TIMEOUT {
             "HWiNFO (started by this program) did not close within 3 s; left running"
         } else {

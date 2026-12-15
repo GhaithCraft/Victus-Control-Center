@@ -98,7 +98,7 @@ impl App {
     fn setup_busy(&self) -> bool {
         // A game in a borderless window does not count as full screen for Windows' own test, so
         // any window covering a whole monitor waits too (12.3.0).
-        if self.auto_session.is_some() || self.active || (self.display_known && self.display_off) || crate::win::window::full_screen_other(self.hwnd).is_some() {
+        if self.auto_session.is_some() || self.tools.active() || self.active || (self.display_known && self.display_off) || crate::win::window::full_screen_other(self.hwnd).is_some() {
             return true;
         }
         let mut q = 0;

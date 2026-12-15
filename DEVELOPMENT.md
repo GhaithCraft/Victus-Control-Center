@@ -5,7 +5,9 @@ How the project is built, tested and published. What the program does is in
 
 ## Build (reproducible, from Linux)
 
-Toolchain used:
+Toolchain used for 12.10.0 on Linux was Rust 1.97.0 with the official x86_64-pc-windows-gnu
+standard library for the same release, cargo-zigbuild 0.24.1 and ziglang 0.17.1.
+The earlier 12.8.0 build documented the following toolchain:
 
 - rustc / cargo 1.97.0.
 - The Windows standard library for `x86_64-pc-windows-gnu` 1.97.0, from conda-forge's
@@ -52,6 +54,7 @@ PAGE is one of overview, guard, games, profile, health, cpu, sensors, system, ev
 | `src/draw.rs` | Drawing commands shared by both, and the icon |
 | `src/win/` | Windows only, all `unsafe` lives here |
 | `src/win/app.rs` | Program state and the guard orchestration (`ui.go`) |
+| `src/policy/game_tools.rs`, `src/win/game_tools.rs` | Companion session policy, Windows discovery, process ownership and close requests |
 | `src/win/auto.rs` | Auto CPU, sessions, adaptive engine, CPU profiles, HWiNFO, Check sensors |
 | `src/win/device.rs` | USB mice, the recovery journal and the recovery worker (`device.go`) |
 | `src/win/power.rs`, `hwinfo.rs`, `builtin.rs` | Power settings, HWiNFO access and start, performance counters and NVML |
@@ -65,7 +68,51 @@ PAGE is one of overview, guard, games, profile, health, cpu, sensors, system, ev
 
 ## Tests
 
-- **`cargo test`: 160 tests on any OS.** All 88 test functions of the Go program pass in
+### 12.10.0
+
+Run `cargo test --locked` for 164 library tests and 17 integration tests. The nine
+game tool tests exercise 512 configurations of enabled, pre-existing and installed
+tools, consecutive and overlapping games, restarting the delay on failed scans,
+ownership loss, retry, disabled Auto CPU, hidden-window close policy and UI targets.
+
+The normal game timer gathers game and companion process names in one snapshot.
+Hardware access stays in the original sensor path. Each launched process has a
+retained handle. Shutdown uses an on-demand timer and waits for MSI before RTSS.
+The hidden-window fallback requires opt-in, an original live handle, a completed
+grace period, at least one window and no visible window. It excludes HWiNFO.
+
+Windows verification still needed on the target laptop. With startup in the
+helpers disabled, start two listed games back to back, verify just one managed
+instance per helper and close both. Check the delay and the Events page. Repeat
+with RTSS already running, one missing installation and Auto CPU off. Check a
+manual exit from the tray and a HWiNFO test outside a game. Confirm a visible
+prompt stays safe even with the hidden fallback enabled. The portable simulations
+do not exercise the vendor programs' own Windows message handlers.
+
+### 12.9.0
+
+12.9.0 has 163 library tests and 8 integration tests. Run cargo test --locked. The
+additional tests exercise dual-GPU sensor selection, current and original PresentMon
+names, exact attribution, process changes, stale RTSS data, invalid mappings, tick
+rollover, high-load filtering and sample pairing. To check the installer targets,
+build the release first and then run cargo check --locked --target x86_64-pc-windows-gnu
+--features setup --all-targets.
+
+The RTSS reader implements the v2 header and the first 280 bytes of the app descriptor
+described in RTSSSharedMemory.h in the RTSS SDK. It checks the signature, offsets and
+stride, rejects a changed header or entry, and uses the measured interval and frame
+count. The app only opens an existing mapping with FILE_MAP_READ and closes it after
+the poll. No RTSS binary is distributed. HWiNFO is still required for GPU telemetry.
+
+Manual Windows verification for 12.9.0 is outstanding. Check a listed game with
+HWiNFO sharing enabled. Compare the GPU tile with the discrete adapter's current
+readings. Exercise PresentMon on the game, a different process with RTSS closed,
+and the same mismatch with RTSS tracking the game. Verify the source on Overview,
+the corresponding report counts, then the Health rows after the game exits.
+
+### Earlier releases
+
+- **`cargo test`: 160 tests on any OS in 12.8.0.** All 88 test functions of the Go program pass in
   Rust, with the same tables (since 12.4.0, one of them pins the cut between 1.5 and 5 °C
   above the target after a minute instead of at once). The closed-loop simulations of the adaptive engine use
   Go's `math/rand` streams, reproduced bit for bit.
@@ -395,7 +442,7 @@ PAGE is one of overview, guard, games, profile, health, cpu, sensors, system, ev
 
 ## Install, update, uninstall (details)
 
-Run `VictusPointerGuardV12_8_0_Setup.exe`. It asks for administrator permission, as 11.x
+Run `VictusPointerGuardV12_10_0_Setup.exe`. It asks for administrator permission, as 11.x
 did. The sign-in task is registered for your account, so use the same account.
 
 - **Start automatically when I sign in** creates the task (highest privileges,

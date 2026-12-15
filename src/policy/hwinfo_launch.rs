@@ -8,7 +8,7 @@
 
 /// Never start or close HWiNFO.
 pub const HWINFO_MANUAL: i32 = 0;
-/// Start when an adaptive game session begins; close it when the session ends.
+/// Start when a listed game begins; close it when the session ends.
 pub const HWINFO_WITH_GAMES: i32 = 1;
 /// Start with this program; close it on Exit completely.
 pub const HWINFO_WITH_APP: i32 = 2;

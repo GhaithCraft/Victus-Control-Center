@@ -6,6 +6,7 @@
 use crate::forms::{self, cap_name, ProfileForm, PRESETS};
 use crate::logf;
 use crate::policy::adaptive::{probe_wait, ControlConfig, SessionStats, ThermalController, CTL_CEILING, CTL_DEAD_DOWN, CTL_RECOVER_DUTY_IN, CTL_RECOVER_MARGIN, CTL_SAFE_MARGIN, GUARD_MARGIN, SOURCE_HWINFO, SOURCE_WINDOWS};
+use crate::policy::game_tools::{Flags, Tool};
 use crate::policy::health::{alert_notice, alerts, game_cuts_little, game_safe_cap, probe_failures, to_tell};
 use crate::policy::auto_cpu::{change_game, parse_games, AutoCpuState, AutoNoticeState, DEFAULT_GAMES};
 use crate::policy::auto_profile::{apply_profile, choose_game, game_profile, new_auto_session, AutoProfileConfig, AutoProfileSession, ProfileStore};
@@ -15,7 +16,7 @@ use crate::policy::hwinfo_check::HwinfoCheck;
 use crate::policy::hwinfo_launch::{check_hwinfo_choice, choose_hwinfo_path, hwinfo_plan, hwinfo_test_message, valid_hwinfo_start, HwinfoEvent, HwinfoTestResult, HWINFO_START_LABELS, HWINFO_TEST_WAIT, HWINFO_WITH_APP};
 use crate::policy::sample::SensorSample;
 use crate::policy::session_report::{gpu_strain, keep, Extras, Recorder, Report};
-use crate::policy::sensors::{fps_source, metric, read_sensors};
+use crate::policy::sensors::{fps_source, metric, read_for_game};
 use crate::policy::thermal::{apply_thermal, thermal_preset, ThermalStore};
 use crate::policy::{format_clock, Ms};
 use crate::store::write_atomic;
@@ -60,8 +61,11 @@ impl App {
     }
 
     /// The running listed game Auto should serve now, "" if none.
-    fn scan_games(&self) -> Result<String, String> {
+    /// Reuse the same snapshot to verify RTSS against the live session's process IDs.
+    pub(super) fn scan_games(&self) -> Result<(String, Vec<u32>, Flags), String> {
+        let mut running = [false; 3];
         let mut matches = Vec::new();
+        let mut ids = Vec::new();
         unsafe {
             let Some(snap) = Handle::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)) else {
                 return Err(last_error_text());
@@ -71,8 +75,11 @@ impl App {
             let mut ok = Process32FirstW(snap.0, &mut pe);
             while ok != 0 {
                 let n = from_wide(&pe.szExeFile).to_lowercase();
-                if self.game_names.contains(&n) {
+                if let Some(tool) = Tool::from_process(&n) {
+                    running[tool.i()] = true;
+                } else if self.game_names.contains(&n) {
                     matches.push(n);
+                    ids.push(pe.th32ProcessID);
                 }
                 ok = Process32NextW(snap.0, &mut pe);
             }
@@ -80,7 +87,10 @@ impl App {
                 return Err(last_error_text());
             }
         }
-        Ok(choose_game(&matches, &self.saved.auto_profile, &self.saved.game_profiles))
+        let chosen = choose_game(&matches, &self.saved.auto_profile, &self.saved.game_profiles);
+        let active = self.auto_session.as_ref().map(|s| &s.game).unwrap_or(&chosen);
+        let pids = matches.iter().zip(ids).filter_map(|(n, id)| (n == active).then_some(id)).collect();
+        Ok((chosen, pids, running))
     }
 
     /// A program filling the screen with the GPU's 3D engine busy for a minute, not in the
@@ -189,7 +199,7 @@ impl App {
 
     pub fn reset_games(&mut self) {
         self.effects.push(Effect::Ask(
-            "Replace your game library with the four built-in names?".into(),
+            "Replace your game library with the six built-in names?".into(),
             "Reset game library".into(),
             MB_YESNO | MB_ICONWARNING | 0x100, // MB_DEFBUTTON2
             Then::ResetGames,
@@ -218,13 +228,13 @@ impl App {
             }
             match self.finish_auto_session() {
                 Err(e) => self.auto_message(format!("Restore pending: {e}")),
-                Ok(()) => self.auto_message("Auto off. No automatic session active."),
+                Ok(()) => self.auto_message("Auto CPU off. Game tools follow your Sensors settings."),
             }
         }
     }
 
     pub fn update_auto_timer(&mut self) {
-        if self.saved.auto_cpu || self.auto_session.is_some() {
+        if self.saved.auto_cpu || self.auto_session.is_some() || self.uses_game_tools() {
             self.set_timer(TIMER_AUTO_CPU, 5000);
         } else {
             self.kill_timer(TIMER_AUTO_CPU);
@@ -242,9 +252,19 @@ impl App {
         }
     }
 
-    /// Every 5 seconds while Auto is on or a session exists.
+    /// One process snapshot for games, companion detection and RTSS PIDs.
+    /// Companions work even with Auto CPU off or paused, on battery, or if
+    /// a changed power plan prevents restoring a CPU profile.
     pub fn auto_cpu_tick(&mut self) {
         let now = now_ms();
+        let scan = if self.uses_game_tools() {
+            let result = self.scan_games();
+            match &result {
+                Ok((name, pids, running)) => self.sync_tools(name, pids, *running),
+                Err(_) => self.tools.scan_failed(),
+            }
+            Some(result)
+        } else { None };
         if self.active || self.releasing || (self.display_known && self.display_off) || self.cpu_paused_until.is_some_and(|t| now < t) {
             self.cpu_state = AutoCpuState::default();
             return;
@@ -269,7 +289,7 @@ impl App {
             }
             return;
         }
-        // Do not scan processes or sensors on battery when there is no AC session to restore.
+        // No CPU profile or sensor polling on battery without an AC session to restore.
         if !on_ac() && self.auto_session.is_none() {
             self.sensor_status("Battery | sensor polling off");
             self.auto_message("Auto ready: AC only");
@@ -280,7 +300,7 @@ impl App {
             self.auto_message("Auto paused: Windows Balanced plan required.");
             return;
         }
-        let mut name = match self.scan_games() {
+        let (mut name, pids, _) = match scan.unwrap_or_else(|| self.scan_games()) {
             Ok(n) => n,
             Err(_) => {
                 self.cpu_state = AutoCpuState::default();
@@ -347,7 +367,7 @@ impl App {
                 profile_notice(self, "Gaming mode active", &format!("{name}: {}. AC CPU settings verified.", cap_name(s.target[0])));
             }
         }
-        if let Err(e) = self.adjust_session(now) {
+        if let Err(e) = self.adjust_session(now, &pids) {
             self.auto_message(format!("Adaptive write failed: {e}"));
             return;
         }
@@ -502,7 +522,6 @@ impl App {
             }
         }
         self.close_windows_sensors();
-        self.hwinfo_act(HwinfoEvent::SessionEnd);
         self.auto_session = None;
         self.update_auto_timer();
         self.adaptive_game = None;
@@ -540,14 +559,29 @@ impl App {
         e
     }
 
+    fn session_frames(sample: &mut SensorSample, game: &str, pids: &[u32]) {
+        if pids.is_empty() {
+            sample.fps = f64::NAN;
+            sample.fps_group.clear();
+            sample.fps_low_window = None;
+            sample.frame_ms = None;
+        } else if sample.game_fps(game).is_none() {
+            if let Some(rate) = crate::win::rtss::fps(game, pids) {
+                sample.use_rtss(game, rate);
+            }
+        }
+    }
+
     /// One step of the adaptive engine for the running session.
-    pub fn adjust_session(&mut self, now: Ms) -> Result<(), String> {
+    fn adjust_session(&mut self, now: Ms, pids: &[u32]) -> Result<(), String> {
         let Some(mut s) = self.auto_session.clone() else { return Ok(()) };
         if !s.adaptive {
             // A fixed profile needs no readings. HWiNFO's, when it runs, still go into the
             // session report (12.1.0), with the GPU's strain and the battery (12.2.0).
-            let (sample, err) = hwinfo::live_sensors(unix_secs(now));
+            let (mut sample, err) = hwinfo::live_sensors(unix_secs(now), &s.game);
             if err.is_none() {
+                Self::session_frames(&mut sample, &s.game, pids);
+                self.last_session_sample = Some(sample.clone());
                 let e = self.session_extras(now, &sample);
                 if let Some(r) = self.report.as_mut() {
                     r.add(&sample, s.target[0], &e);
@@ -635,17 +669,16 @@ impl App {
             self.warned_floor = false;
             self.floor_since = None;
             self.adaptive_game = Some(id);
-            self.hwinfo_act(HwinfoEvent::SessionStart);
         }
         // HWiNFO when it runs (per-core sensors and throttling flags); otherwise a Windows
         // thermal zone calibrated against HWiNFO in an earlier session.
-        let (mut sample, hw_err) = hwinfo::live_sensors(unix_secs(now));
+        let (mut sample, hw_err) = hwinfo::live_sensors(unix_secs(now), &s.game);
         let pdh = self.session_pdh.get_or_insert_with(PdhQuery::open);
         let win = pdh.read();
         let (source, estimate) = pick_source(hw_err.as_ref(), &self.saved.sensor_cal, &win);
         if source == SOURCE_NONE {
             let found = process_info().ok().filter(|(n, _)| !n.is_empty());
-            let starting = hwinfo_starting(found.as_ref().and_then(|(_, pid)| process_age(*pid)), self.owned.started_secs());
+            let starting = hwinfo_starting(found.as_ref().and_then(|(_, pid)| process_age(*pid)), self.tools.hwinfo().started_secs());
             let why = wait_reason(found.is_some(), hw_err.as_ref(), &self.saved.sensor_cal, &self.missing_hwinfo(), starting);
             self.adaptive_stats.wait(&why);
             let since = *self.adaptive_wait_since.get_or_insert(now);
@@ -669,6 +702,7 @@ impl App {
             // runs (12.3.1), so the GPU's readings stay unknown on this path.
             sample = SensorSample { poll: unix_secs(now), temp: estimate, watts: f64::NAN, gpu: f64::NAN, gpu_usage: f64::NAN, gpu_watts: f64::NAN, fps: f64::NAN, p_clock: f64::NAN, e_clock: f64::NAN, ..Default::default() };
         }
+        Self::session_frames(&mut sample, &s.game, pids);
         self.last_session_sample = Some(sample.clone());
         if self.adaptive_wait_since.is_some() {
             logf!("Adaptive: temperature data available (source {source})");
@@ -742,10 +776,12 @@ impl App {
                 100.0 * dec.duty,
                 metric(sample.watts, |w| format!("{w:.1} W")),
                 metric(sample.gpu, |g| format!("{g:.0} °C")),
-                metric(sample.fps, |f| format!("{f:.0}")),
+                metric(sample.game_fps(&s.game).unwrap_or(f64::NAN), |f| format!("{f:.0}")),
                 fps_source(&sample, &s.game)
             );
         }
+        let detail = sample.gpu_detail();
+        if !detail.is_empty() { status += &format!(" | {detail}"); }
         if dec.fresh && dec.recovering {
             self.adaptive_stats.recovery(dec.best);
         }
@@ -1065,26 +1101,29 @@ impl App {
     }
 
     fn start_hwinfo(&mut self, path: &str) -> Result<(), String> {
-        if let Some(note) = self.owned.start(path)? {
+        if let Some(note) = self.tools.hwinfo().start(Tool::Hwinfo, path)? {
             logf!("{note}");
         }
         Ok(())
     }
 
     fn close_owned_hwinfo(&mut self) {
-        if let Some(line) = self.owned.close() {
+        if let Some(line) = self.tools.hwinfo().close() {
             logf!("{line}");
         }
     }
 
     /// Applies the start mode to an event.
     pub fn hwinfo_act(&mut self, ev: HwinfoEvent) {
-        let (name, pid) = process_info().unwrap_or_default();
+        let Ok((name, pid)) = process_info() else {
+            logf!("Skipping HWiNFO start because process detection failed");
+            return;
+        };
         if !name.is_empty() {
             let p = process_path(pid);
             self.remember_running_hwinfo(&p);
         }
-        let owned = self.owned.running();
+        let owned = self.tools.hwinfo().running();
         let (start, stop) = hwinfo_plan(self.saved.hwinfo_start, ev, !name.is_empty(), owned);
         if stop {
             self.close_owned_hwinfo();
@@ -1118,24 +1157,32 @@ impl App {
         if !valid_hwinfo_start(sel) || sel == self.saved.hwinfo_start {
             return;
         }
+        let previous = self.saved.hwinfo_start;
         self.saved.hwinfo_start = sel;
-        let _ = self.save_settings();
+        if let Err(e) = self.save_settings() {
+            self.saved.hwinfo_start = previous;
+            self.alert(format!("Could not save HWiNFO mode. {e}"));
+            return;
+        }
         logf!("Start HWiNFO set to {}", HWINFO_START_LABELS[sel as usize]);
         self.hwinfo_act(HwinfoEvent::ModeChanged);
+        self.hw_mode_lifecycle(previous);
     }
 
     pub fn hwinfo_test_command(&mut self) {
         if self.hw_test.is_some() {
             return;
         }
-        if let Ok((name, pid)) = process_info() {
-            if !name.is_empty() {
-                let path = process_path(pid);
-                self.remember_running_hwinfo(&path);
-                let r = if hwinfo::sharing(unix_secs(now_ms())) { HwinfoTestResult::AlreadySharing } else { HwinfoTestResult::AlreadyNotSharing };
-                self.hwinfo_test_done(r, &path, 0, "");
-                return;
-            }
+        let Ok((name, pid)) = process_info() else {
+            self.alert("Windows could not check for a running HWiNFO. Try again.");
+            return;
+        };
+        if !name.is_empty() {
+            let path = process_path(pid);
+            self.remember_running_hwinfo(&path);
+            let r = if hwinfo::sharing(unix_secs(now_ms())) { HwinfoTestResult::AlreadySharing } else { HwinfoTestResult::AlreadyNotSharing };
+            self.hwinfo_test_done(r, &path, 0, "");
+            return;
         }
         let path = self.find_hwinfo();
         if path.is_empty() {
@@ -1161,7 +1208,7 @@ impl App {
         let secs = ((now_ms() - begin) / 1000).max(0) as u32;
         if hwinfo::sharing(unix_secs(now_ms())) {
             self.hwinfo_test_done(HwinfoTestResult::SharedAfter, &path, secs, "");
-        } else if !self.owned.running() {
+        } else if !self.tools.hwinfo().running() {
             self.hwinfo_test_done(HwinfoTestResult::ClosedEarly, &path, secs, "");
         } else if secs >= HWINFO_TEST_WAIT {
             self.hwinfo_test_done(HwinfoTestResult::NoData, &path, secs, "");
@@ -1179,7 +1226,7 @@ impl App {
             self.hw_test = None;
         }
         let (ok, mut msg) = hwinfo_test_message(r, path, secs, err);
-        if started && self.saved.hwinfo_start != HWINFO_WITH_APP && self.auto_session.is_none() {
+        if started && self.saved.hwinfo_start != HWINFO_WITH_APP && !(self.tools.active() && self.saved.game_tools()[Tool::Hwinfo.i()]) {
             self.close_owned_hwinfo();
             msg += "\n\nThe test closed the copy of HWiNFO it started.";
         }
@@ -1202,9 +1249,14 @@ impl App {
             self.alert(format!("Choose HWiNFO: {e}"));
             return;
         }
+        if !Tool::Hwinfo.matches_path(&path) {
+            self.alert("Choose a local HWiNFO executable, such as HWiNFO64.exe.");
+            return;
+        }
         self.saved.hwinfo_path = path.clone();
         self.saved.hwinfo_chosen = true;
         let _ = self.save_settings();
+        self.locate_tools();
         logf!("HWiNFO location chosen: {path}");
         self.effects.push(Effect::Ask(format!("The program will use HWiNFO from:\n{path}\n\nTest starting it now?"), "Choose HWiNFO".into(), MB_YESNO | MB_ICONINFORMATION, Then::TestHwinfo));
     }
@@ -1233,7 +1285,8 @@ impl App {
         c.chosen = self.saved.hwinfo_chosen && c.exe_path == self.saved.hwinfo_path;
         c.missing_at = self.missing_hwinfo();
         let mut trace = Default::default();
-        let (m, size, r) = read_shared_memory(5, true, |b| read_sensors(b, unix_secs(now), Some(&mut trace)));
+        let game = self.auto_session.as_ref().map(|s| s.game.as_str()).unwrap_or_else(|| self.tools.game());
+        let (m, size, r) = read_shared_memory(5, true, |b| read_for_game(b, unix_secs(now), Some(&mut trace), game));
         c.mutex = m.to_string();
         c.map_size = size;
         c.trace = trace;

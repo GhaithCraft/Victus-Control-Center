@@ -11,9 +11,11 @@ pub mod input_lock;
 pub mod entry;
 pub(crate) mod gdip;
 pub mod hwinfo;
+pub(crate) mod game_tools;
 #[cfg(feature = "setup")]
 pub mod install;
 pub mod power;
+pub(crate) mod rtss;
 pub mod setup_check;
 pub mod sys;
 pub mod window;

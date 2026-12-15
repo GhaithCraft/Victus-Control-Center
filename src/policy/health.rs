@@ -678,6 +678,14 @@ fn last_card(r: &Report, when: &str) -> Card {
     if let Some(t) = r.gpu {
         rows.push(("GPU".to_string(), format!("{:.0} °C (P95 {:.0}, max {:.0}){}", t.mean, t.p95, t.max, w(r.gpu_watts))));
     }
+    if let Some(stats) = &r.performance {
+        if let Some(row) = stats.gpu_row() {
+            rows.push(row);
+        }
+        if let Some(point) = stats.high_load.as_ref().and_then(|h| h.common_point) {
+            rows.push((format!("At {} mV", point.mv), format!("{:.0} MHz avg · {} high-load readings", point.mean_mhz, point.n)));
+        }
+    }
     if let Some(h) = r.hotspot {
         rows.push(("GPU hot spot".to_string(), format!("{:.0} °C (P95 {:.0}, max {:.0})", h.mean, h.p95, h.max)));
     }
@@ -709,9 +717,16 @@ fn last_card(r: &Report, when: &str) -> Card {
     }
     let mut perf = Vec::new();
     if let Some(f) = r.fps {
-        perf.push(format!("{:.0} FPS (lowest {:.0})", f.mean, f.lowest));
+        if let Some(p) = &r.performance {
+            perf.push(format!("{:.0} FPS · {}", f.mean, p.frame_source()));
+        } else {
+            perf.push(format!("{:.0} FPS (lowest {:.0})", f.mean, f.lowest));
+        }
     } else if !r.fps_followed.is_empty() {
         perf.push(format!("FPS not measured: HWiNFO followed {}", r.fps_followed));
+    } else if let Some(p) = &r.performance {
+        let n = p.present_mon_n + p.rtss_n;
+        perf.push(if n == 0 { "No game FPS · check RTSS or PresentMon".into() } else { format!("Only {n} game FPS readings") });
     }
     if let Some(e) = r.fps_per_watt() {
         perf.push(format!("{e:.2} FPS/W"));

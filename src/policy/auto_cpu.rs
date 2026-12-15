@@ -5,7 +5,7 @@ use super::thermal::ThermalValues;
 use super::{Ms, SECOND};
 use std::collections::BTreeSet;
 
-pub const DEFAULT_GAMES: &str = "FarCry5.exe, RDR2.exe, ItTakesTwo.exe, TheWolfAmongUs.exe";
+pub const DEFAULT_GAMES: &str = "ACOdyssey.exe, FarCry5.exe, RDR2.exe, RE8.exe, ItTakesTwo.exe, TheWolfAmongUs.exe";
 
 /// Executable names separated by , ; or new lines, lowercased; names only, .exe or .dat.
 pub fn parse_games(raw: &str) -> Result<BTreeSet<String>, String> {

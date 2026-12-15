@@ -11,6 +11,7 @@ use crate::draw::palette;
 use crate::forms::{self, Field};
 use crate::logf;
 use crate::policy::hwinfo_launch::HwinfoEvent;
+use crate::policy::game_tools::Tool;
 use crate::ui::{self, Act, Btn, Drop, Frame, List, LiveView, Page, Scroller, Tog, Tone, View};
 use crate::win::app::*;
 use crate::win::gdip::Gdip;
@@ -230,6 +231,7 @@ fn handle(app: &mut App, ev: Event) {
         Event::Escape => app.ui.open = None,
         Event::Timer(id) => match id {
             TIMER_AUTO_CPU => app.auto_cpu_tick(),
+            TIMER_TOOL_CLOSE => app.tool_close_tick(),
             TIMER_POLL => app.poll(),
             crate::win::app::TIMER_WAKE => app.wake_tick(),
             TIMER_HWINFO_TEST => app.hwinfo_test_tick(),
@@ -245,6 +247,7 @@ fn handle(app: &mut App, ev: Event) {
         Event::DeviceChange(notice) => app.on_device_change(notice),
         Event::RawDevice(arrival, h) => app.raw_device_change(arrival, h),
         Event::QueryEnd => {
+            app.close_tools_on_exit(false);
             if let Err(e) = app.finish_auto_session() {
                 logf!("Shutdown CPU recovery pending: {e}");
             }
@@ -296,7 +299,7 @@ fn exit(app: &mut App) {
         app.alert(format!("Cannot restore CPU profile: {e}"));
         return;
     }
-    app.hwinfo_act(HwinfoEvent::AppExit);
+    app.close_tools_on_exit(true);
     let active = app.active;
     app.stop("exit", active);
     app.effects.push(Effect::Destroy);
@@ -329,6 +332,7 @@ fn act(app: &mut App, a: Act) {
             Btn::ThermalRefresh => app.thermal_command(None),
             Btn::ChooseHwinfo => app.effects.push(Effect::PickHwinfo),
             Btn::TestHwinfo => app.hwinfo_test_command(),
+            Btn::RescanTools => app.rescan_tools(),
             Btn::CheckSensors => app.hwinfo_check_command(),
             Btn::CheckSetup => app.check_setup(),
             Btn::SaveSetup => app.save_setup(),
@@ -354,6 +358,9 @@ fn act(app: &mut App, a: Act) {
                 app.sleep_options_changed();
             }
             Tog::AutoCpu => app.toggle_auto_cpu(),
+            Tog::Afterburner => app.toggle_companion(Tool::Afterburner),
+            Tog::Rtss => app.toggle_companion(Tool::Rtss),
+            Tog::EndHidden => app.toggle_hidden_close(),
             Tog::Notifications => app.form.notifications = !app.form.notifications,
             Tog::Adaptive => app.form.adaptive = !app.form.adaptive,
         },
@@ -436,6 +443,8 @@ fn view_of(a: &App) -> View {
     let recent: Vec<f64> = l.points.iter().filter(|p| p.0 > l.now - 20).map(|p| p.1).collect();
     let (cap, cap_note) = a.cap_text();
     let (own, own_note) = own_use_text(a);
+    let game = a.auto_session.as_ref().map(|s| s.game.as_str()).unwrap_or_else(|| a.tools.game());
+    let fallback = l.tool_fps.as_ref().filter(|(name, _)| name == game).map(|(_,fps)| *fps);
     let live = LiveView {
         now: l.now,
         points: l.points.iter().copied().collect(),
@@ -444,8 +453,9 @@ fn view_of(a: &App) -> View {
         watts: last.and_then(|s| fin(s.watts)),
         gpu: last.and_then(|s| fin(s.gpu)),
         gpu_load: last.and_then(|s| fin(s.gpu_usage)),
-        fps: last.and_then(|s| fin(s.fps)),
-        fps_note: if last.and_then(|s| fin(s.fps)).is_some() { "PresentMon in HWiNFO".into() } else { String::new() },
+        gpu_detail: last.map(|s| s.gpu_detail()).unwrap_or_default(),
+        fps: last.and_then(|s| s.game_fps(game)).or(fallback),
+        fps_note: if fallback.is_some() { format!("RTSS · {game}") } else { last.map(|s| s.fps_label(game)).unwrap_or_default() },
         source: l.source.clone(),
         note: if l.note.is_empty() { "Readings start when the window opens".into() } else { l.note.clone() },
         target,
@@ -480,7 +490,12 @@ fn view_of(a: &App) -> View {
         thermal_text: a.thermal_text.clone(),
         preset: a.preset,
         processor: format!("Processor: {}", a.types.describe()),
-        hwinfo_path: a.saved.hwinfo_path.clone(),
+        hwinfo_path: if a.tools.path(Tool::Hwinfo).is_empty() { a.saved.hwinfo_path.clone() } else { a.tools.path(Tool::Hwinfo).to_string() },
+        tool_status: crate::policy::game_tools::START.map(|t| a.tools.status(t).into()),
+        tool_note: if a.uses_game_tools() { a.tools.note() } else { "Game tools off".into() },
+        afterburner_games: a.saved.afterburner_games,
+        rtss_games: a.saved.rtss_games,
+        end_hidden_tools: a.saved.end_hidden_tools,
         hwinfo_note: hwinfo_note(a),
         hwinfo_start: a.saved.hwinfo_start.max(0) as usize,
         check_note: if a.check_note.is_empty() { "Not checked since the program started.".into() } else { a.check_note.clone() },
@@ -532,8 +547,10 @@ fn own_use_text(a: &App) -> (String, String) {
 
 fn hwinfo_note(a: &App) -> String {
     let p = &a.saved.hwinfo_path;
-    if p.is_empty() {
-        "Not found yet: start HWiNFO once, or press Choose HWiNFO... (free for personal use from hwinfo.com).".into()
+    if !a.tools.path(Tool::Hwinfo).is_empty() && a.tools.path(Tool::Hwinfo) != p {
+        "Found in the installed programs.".into()
+    } else if p.is_empty() {
+        "Select HWiNFO64.exe if you use a portable copy.".into()
     } else if !crate::win::hwinfo::file_exists(p) {
         "This file no longer exists: press Choose HWiNFO... to select its new folder.".into()
     } else if a.saved.hwinfo_chosen {
@@ -1440,7 +1457,11 @@ pub fn run(mut app: App, auto_start: bool) {
             ShowWindow(hwnd, SW_SHOWNORMAL);
             UpdateWindow(hwnd);
         }
-        dispatch_with(|app| app.hwinfo_act(HwinfoEvent::AppStart));
+        dispatch_with(|app| {
+            app.hwinfo_act(HwinfoEvent::AppStart);
+            app.locate_tools();
+            app.auto_cpu_tick();
+        });
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

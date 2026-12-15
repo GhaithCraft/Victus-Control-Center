@@ -6,7 +6,7 @@
 //! used 264/316. Field offsets are the same in both, so the arrays are always strided by the
 //! header-reported sizes.
 
-use super::sample::{finite, SensorSample};
+use super::sample::{finite, fps_process, matches_game, SensorSample};
 use std::fmt;
 
 pub const HW_HEADER_SIZE: usize = 44;
@@ -91,13 +91,13 @@ pub fn display(b: &[u8]) -> String {
 /// Names where FPS came from: nothing when PresentMon follows the session's game, otherwise
 /// the process it follows, so an unrelated FPS is never mistaken for the game's.
 pub fn fps_source(s: &SensorSample, game: &str) -> String {
-    if s.fps.is_nan() || (!game.is_empty() && s.fps_group.contains(&format!("[{game}]"))) {
-        return String::new();
+    if s.game_fps(game).is_some() {
+        return if s.from_rtss() { " (RTSS)".into() } else { String::new() };
     }
-    match (s.fps_group.rfind('['), s.fps_group.rfind(']')) {
-        (Some(i), Some(j)) if j > i + 1 => format!(" ({}, not the game)", &s.fps_group[i + 1..j]),
-        _ => " (not attributed)".into(),
+    if let Some(p) = fps_process(&s.fps_group) {
+        return if p.eq_ignore_ascii_case(game) { " (no current reading)".into() } else { format!(" ({p}, not the game)") };
     }
+    if s.fps.is_nan() { String::new() } else { " (not attributed)".into() }
 }
 
 /// "--" for NaN, otherwise the value formatted by `f`.
@@ -200,7 +200,13 @@ pub fn used_len(b: &[u8]) -> Option<usize> {
 
 /// Decodes one snapshot taken at `now` (Unix seconds). Like Go, the sample comes back with
 /// what was read even when an error says it cannot be used.
-pub fn read_sensors(b: &[u8], now: i64, mut t: Option<&mut SensorTrace>) -> (SensorSample, Option<SmError>) {
+pub fn read_sensors(b: &[u8], now: i64, t: Option<&mut SensorTrace>) -> (SensorSample, Option<SmError>) {
+    read_for_game(b, now, t, "")
+}
+
+/// Prefer the active game's PresentMon group regardless of the order of the readings.
+/// The unfiltered diagnostic path can still explain a mismatch such as dwm.exe.
+pub fn read_for_game(b: &[u8], now: i64, mut t: Option<&mut SensorTrace>, game: &str) -> (SensorSample, Option<SmError>) {
     let nan = f64::NAN;
     let mut s = SensorSample { temp: nan, watts: nan, gpu: nan, fps: nan, gpu_usage: nan, gpu_watts: nan, gpu_hotspot: nan, p_clock: nan, e_clock: nan, ..Default::default() };
     if b.len() < HW_HEADER_SIZE {
@@ -232,7 +238,7 @@ pub fn read_sensors(b: &[u8], now: i64, mut t: Option<&mut SensorTrace>) -> (Sen
     if !hw_version_ok(version) {
         return (s, Some(SmError::Version(version)));
     }
-    let age = now - s.poll;
+    let age = now.saturating_sub(s.poll);
     if !(-2..=15).contains(&age) {
         return (s, Some(SmError::Stale));
     }
@@ -251,12 +257,33 @@ pub fn read_sensors(b: &[u8], now: i64, mut t: Option<&mut SensorTrace>) -> (Sen
     let mut groups = Vec::with_capacity(sn as usize);
     for i in 0..sn {
         let p = (so + i * ss) as usize;
-        groups.push(zstr(&b[p + 8..p + 136]));
+        let orig = &b[p + 8..p + 136];
+        let current = &b[p + 136..p + 264];
+        let mut name = zstr(orig);
+        let mut shown = orig;
+        // Some publishers put the process only in the current sensor name. Do not
+        // attribute a custom alias when the original names a different process.
+        if name == "presentmon" || name.starts_with("presentmon [") {
+            let cur = zstr(current);
+            if cur.starts_with("presentmon [") && fps_process(&cur).is_some() {
+                if fps_process(&name).is_some() && fps_process(&name) != fps_process(&cur) {
+                    name = "presentmon".to_owned();
+                    shown = b"PresentMon (ambiguous)";
+                } else {
+                    name = cur;
+                    shown = current;
+                }
+            }
+        }
+        groups.push(name);
         if let Some(t) = t.as_deref_mut() {
-            t.groups.push(display(&b[p + 8..p + 136]));
+            t.groups.push(display(shown));
         }
     }
     let mut core_load = false;
+    #[derive(Default)]
+    struct Frames { avg: Option<f64>, low: Option<f64>, ms: Option<f64> }
+    let mut frames = std::collections::BTreeMap::<usize, Frames>::new();
     for i in 0..rn {
         let p = (ro + i * rs) as usize;
         let r = &b[p..p + HW_MIN_READING as usize];
@@ -301,6 +328,35 @@ pub fn read_sensors(b: &[u8], now: i64, mut t: Option<&mut SensorTrace>) -> (Sen
             role = "gpu-temp";
             s.gpu = v;
         }
+        // Exact labels keep clocks and voltages of the iGPU, memory and power rails apart.
+        if gpu {
+            match (l.as_str(), unit.as_str()) {
+                ("gpu core voltage", "v" | "mv") => {
+                    let mv = if unit == "v" { 1000.0 * v } else { v };
+                    if finite(mv, 100.0, 2000.0) {
+                        role = "gpu-voltage";
+                        s.gpu_mv = Some(mv);
+                    }
+                }
+                ("gpu clock" | "gpu core clock", "mhz") if finite(v, 1.0, 6000.0) => {
+                    role = "gpu-clock";
+                    s.gpu_clock_mhz = Some(v);
+                }
+                ("gpu effective clock", "mhz") if finite(v, 1.0, 6000.0) => {
+                    role = "gpu-effective";
+                    s.gpu_effective_mhz = Some(v);
+                }
+                ("gpu memory clock", "mhz") if finite(v, 1.0, 30000.0) => {
+                    role = "gpu-memory-clock";
+                    s.gpu_memory_mhz = Some(v);
+                }
+                ("gpu memory junction temperature", u) if u.ends_with('c') && finite(v, 1.0, 150.0) => {
+                    role = "gpu-memory-temp";
+                    s.gpu_memory_temp = Some(v);
+                }
+                _ => {}
+            }
+        }
         // The GPU's hot spot for session reports (12.2.0), where HWiNFO shows it.
         if gpu && l == "gpu hot spot temperature" && finite(v, 0.0, 150.0) && unit.ends_with('c') {
             role = "gpu-hotspot";
@@ -335,12 +391,27 @@ pub fn read_sensors(b: &[u8], now: i64, mut t: Option<&mut SensorTrace>) -> (Sen
             s.gpu_usage = v;
             core_load = core_load || l == "gpu core load";
         }
-        // FPS is display-only: HWiNFO's PresentMon group follows one process (named in the
-        // group, e.g. "PresentMon [dwm.exe]"), not necessarily the selected game.
-        if matches!(l.as_str(), "framerate" | "frame rate" | "fps" | "framerate presented (avg)") && unit == "fps" && finite(v, 0.0, 1000.0) {
-            role = "fps";
-            s.fps = v;
-            s.fps_group = g.clone();
+        if g == "presentmon" || g.starts_with("presentmon [") {
+            let frame = frames.entry(idx).or_default();
+            match (l.as_str(), unit.as_str()) {
+                ("framerate presented (avg)", "fps") if finite(v, 0.0, 1000.0) => {
+                    role = "fps";
+                    frame.avg = Some(v);
+                }
+                ("framerate" | "frame rate" | "fps", "fps") if finite(v, 0.0, 1000.0) => {
+                    role = "fps";
+                    frame.avg.get_or_insert(v);
+                }
+                ("framerate presented (1% low)", "fps") if finite(v, 0.1, 1000.0) => {
+                    role = "fps-low-window";
+                    frame.low = Some(v);
+                }
+                ("frame time presented (avg)", "ms") if finite(v, 0.1, 1000.0) => {
+                    role = "frame-time";
+                    frame.ms = Some(v);
+                }
+                _ => {}
+            }
         }
         if let Some(t) = t.as_deref_mut() {
             if !role.is_empty() || context_group(g) {
@@ -350,6 +421,15 @@ pub fn read_sensors(b: &[u8], now: i64, mut t: Option<&mut SensorTrace>) -> (Sen
                     t.truncated = true;
                 }
             }
+        }
+    }
+    if let Some((i, f)) = frames.iter().filter(|(_, f)| f.avg.is_some())
+        .max_by_key(|(i, f)| (matches_game(&groups[**i], game), f.avg.unwrap_or(0.0) >= 1.0, fps_process(&groups[**i]).is_some())) {
+        s.fps_group = groups[*i].clone();
+        s.fps = f.avg.unwrap_or(f64::NAN);
+        if s.game_fps(game).is_some() {
+            s.fps_low_window = f.low;
+            s.frame_ms = f.ms;
         }
     }
     if !finite(s.temp, 0.0, 125.0) {

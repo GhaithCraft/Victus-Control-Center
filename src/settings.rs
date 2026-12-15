@@ -5,7 +5,7 @@
 use crate::policy::auto_cpu::DEFAULT_GAMES;
 use crate::policy::auto_profile::{default_auto_profile, AutoProfileConfig};
 use crate::policy::builtin_sensors::SensorCalibration;
-use crate::policy::hwinfo_launch::{valid_hwinfo_start, HWINFO_MANUAL};
+use crate::policy::hwinfo_launch::{valid_hwinfo_start, HWINFO_MANUAL, HWINFO_WITH_GAMES};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -30,6 +30,14 @@ pub struct Settings {
     /// 0 manually, 1 with games, 2 with this app (11.8.0).
     #[serde(rename = "HWiNFOStart")]
     pub hwinfo_start: i32,
+    /// The game tools are independent of Auto CPU. No GPU profile is selected.
+    #[serde(rename = "AfterburnerWithGames")]
+    pub afterburner_games: bool,
+    #[serde(rename = "RTSSWithGames")]
+    pub rtss_games: bool,
+    /// Off by default. Applies only to hidden, handle-owned game processes.
+    #[serde(rename = "EndHiddenGameTools")]
+    pub end_hidden_tools: bool,
     /// The user's HWiNFO executable, found or remembered.
     #[serde(rename = "HWiNFOPath")]
     pub hwinfo_path: String,
@@ -55,7 +63,10 @@ impl Default for Settings {
             auto_profile: default_auto_profile(),
             game_profiles: BTreeMap::new(),
             sensor_cal: SensorCalibration::default(),
-            hwinfo_start: HWINFO_MANUAL,
+            hwinfo_start: HWINFO_WITH_GAMES,
+            afterburner_games: true,
+            rtss_games: true,
+            end_hidden_tools: false,
             hwinfo_path: String::new(),
             hwinfo_chosen: false,
             wake_shortcut_only: true,
@@ -78,6 +89,10 @@ impl Settings {
             s.hwinfo_start = HWINFO_MANUAL;
         }
         s
+    }
+
+    pub fn game_tools(&self) -> crate::policy::game_tools::Flags {
+        [self.hwinfo_start == HWINFO_WITH_GAMES, self.rtss_games, self.afterburner_games]
     }
 
     /// The file's text: indented with two spaces, as Go's json.MarshalIndent writes it.
@@ -116,6 +131,19 @@ mod tests {
         // What 12.x writes back reads the same, so 11.11.x can read it too.
         assert_eq!(Settings::load(Some(&s.to_json())), s);
         assert!(s.to_json().contains("\n  \"AutoProfile\": {\n    \"Cap\": 3500,"), "{}", s.to_json());
+    }
+
+    #[test]
+    fn game_tool_upgrade_preserves_explicit_choices() {
+        let mut s = Settings::load(Some(USER_FILE));
+        assert_eq!(s.game_tools(), [true; 3]);
+        assert!(!s.end_hidden_tools);
+        assert_eq!(Settings::load(None).game_tools(), [true; 3]);
+        s.hwinfo_start = 0;
+        s.rtss_games = false;
+        s.afterburner_games = false;
+        assert_eq!(Settings::load(Some(&s.to_json())).game_tools(), [false; 3]);
+        assert_eq!(Settings::load(Some(r#"{"HWiNFOStart":2}"#)).game_tools(), [false, true, true]);
     }
 
     #[test]

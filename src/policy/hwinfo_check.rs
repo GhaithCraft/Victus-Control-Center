@@ -116,13 +116,20 @@ pub fn format_reading(v: f64, unit: &str) -> String {
     }
 }
 
-const ROLE_TITLES: [(&str, &str); 8] = [
+const ROLE_TITLES: [(&str, &str); 15] = [
     ("temp", "CPU temperature (the engine uses the highest)"),
     ("watts", "CPU package power"),
     ("throttle", "Thermal throttling readings that are active"),
     ("gpu-temp", "GPU temperature (display only)"),
     ("gpu-load", "GPU load (display only)"),
-    ("fps", "FPS (display only; PresentMon follows the process named in its group)"),
+    ("gpu-voltage", "GPU core voltage"),
+    ("gpu-clock", "GPU core clock"),
+    ("gpu-effective", "GPU effective clock"),
+    ("gpu-memory-clock", "GPU memory clock"),
+    ("gpu-memory-temp", "GPU memory junction"),
+    ("fps", "PresentMon FPS and monitored process"),
+    ("fps-low-window", "PresentMon 1% low for this polling window"),
+    ("frame-time", "Presented frame time for this polling window"),
     ("p-clock", "P-core clocks (the highest is checked against the cap's limit)"),
     ("e-clock", "E-core clocks (the highest is checked against the cap's limit)"),
 ];
@@ -196,17 +203,26 @@ impl HwinfoCheck {
         }
     }
 
+    /// A raw sensor diagnostic always identifies its source. Game FPS is shown in Overview.
+    fn frame_diagnostic(&self) -> String {
+        let s = &self.sample;
+        match super::sample::fps_process(&s.fps_group) {
+            Some(p) => format!("PresentMon [{p}] {}", metric(s.fps, |v| format!("{v:.0} FPS"))),
+            None => "PresentMon process unavailable".into(),
+        }
+    }
+
     /// The one-line reading the engine would act on.
     pub fn summary(&self) -> String {
         let s = &self.sample;
         format!(
-            "CPU {} | package {} | throttling {} | GPU {}, load {} | FPS {}",
+            "CPU {} | package {} | throttling {} | GPU {}, load {} | {}",
             metric(s.temp, |v| format!("{v:.0} °C")),
             metric(s.watts, |v| format!("{v:.1} W")),
             yes_no(s.throttle),
             metric(s.gpu, |v| format!("{v:.0} °C")),
             metric(s.gpu_usage, |v| format!("{v:.0} %")),
-            metric(s.fps, |v| format!("{v:.0}"))
+            self.frame_diagnostic()
         )
     }
 
@@ -292,13 +308,15 @@ impl HwinfoCheck {
         if source == SOURCE_HWINFO {
             let s = &self.sample;
             b += &format!(
-                "\n\nCPU {} | package {} | throttling {}\nGPU {} | FPS {} (display only)",
+                "\n\nCPU {} | package {} | throttling {}\nGPU {} | {} (sensor only)",
                 metric(s.temp, |v| format!("{v:.0} °C")),
                 metric(s.watts, |v| format!("{v:.1} W")),
                 yes_no(s.throttle),
                 metric(s.gpu, |v| format!("{v:.0} °C")),
-                metric(s.fps, |v| format!("{v:.0}"))
+                self.frame_diagnostic()
             );
+            let detail = s.gpu_detail();
+            if !detail.is_empty() { b += &format!("\nGPU · {detail}"); }
         } else if source == SOURCE_WINDOWS {
             b += &format!("\n\nGPU {}, load {} (NVIDIA driver)", metric(self.win.gpu_temp, |v| format!("{v:.0} °C")), metric(self.win.gpu_load, |v| format!("{v:.0} %")));
         }

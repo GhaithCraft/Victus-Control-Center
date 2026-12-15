@@ -3,6 +3,33 @@
 Every version of Victus Control Center, newest first. Each one installs over the one
 before it, keeping settings, game library and logs.
 
+## 12.10.0 • Game tools
+
+- The Sensors page now manages HWiNFO, MSI Afterburner and RTSS across the entire
+  game list. Their lifecycle is independent of the CPU profile. Each new GPU tool has
+  a switch. Existing HWiNFO start choices and game-specific settings are preserved.
+- Start each missing helper once. Keep a handle to the exact process. Leave earlier
+  copies alone. Use the first game's restore delay after the last game closes.
+- The Sensors page shows discovery, current state and shutdown problems. Rescan tools
+  retries manually. An optional forced exit for hidden MSI and RTSS is off by default.
+- The visible dashboard can show live RTSS FPS without a temperature source. It
+  checks the executable name, process ID and freshness and keeps missing sensors blank.
+- Fresh installs and library resets include AC Odyssey and RE8. Existing lists stay intact.
+  No third-party executables, GPU tuning commands or external profile changes are included.
+
+## 12.9.0 • GPU measurements and game FPS
+
+- Overview now shows RTX core voltage, clock and watts. Health shows the mean core and
+  effective clocks and the clock actually observed at the most common high-load voltage.
+- Session reports separate all samples from those at 90% GPU load or higher. They include
+  memory clock, memory junction temperature, power and thermal limit shares when measured.
+- PresentMon must identify the session game. Other processes, including dwm.exe, never
+  supply game FPS. The optional read-only RTSS fallback verifies both PID and executable.
+- FPS per watt uses simultaneous samples. The report keeps sample counts by source and
+  distinguishes per-window frame metrics from a whole-session frame percentile.
+- The CPU controller, game profile settings, power plan, sleep guard and GPU settings
+  are unchanged. Existing settings and reports remain readable.
+
 ## 12.8.0: a game not in the library
 
 Auto applies profiles only to the games you list, by their EXE names. A new game you had not
