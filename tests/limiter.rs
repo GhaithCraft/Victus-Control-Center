@@ -15,6 +15,7 @@ struct Mock {
     writes: Cell<u32>,
     fail: Cell<bool>,
     edits: Cell<u8>,
+    saves: Cell<u32>,
     rejected: Cell<bool>,
     remove_fails: Cell<bool>,
 }
@@ -34,6 +35,7 @@ impl Mock {
             writes: Cell::new(0),
             fail: Cell::new(false),
             edits: Cell::new(0),
+            saves: Cell::new(0),
             rejected: Cell::new(false),
             remove_fails: Cell::new(false),
         }
@@ -53,7 +55,9 @@ impl Drop for Mock {
 impl Profiles for Mock {
     fn file(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
         assert_eq!(name, GAME);
-        Ok(self.exists.get().then(|| vec![self.edits.get(), self.now.get().value as u8]))
+        Ok(self.exists.get().then(|| {
+            format!("Timestamp={}\r\nOther={}\r\nLimit={}\r\n", self.saves.get(), self.edits.get(), self.now.get().value).into_bytes()
+        }))
     }
     fn read(&self, name: &str) -> Result<Limit, String> {
         assert_eq!(name, GAME);
@@ -69,6 +73,7 @@ impl Profiles for Mock {
             self.now.set(v);
             self.exists.set(true)
         }
+        self.saves.set(self.saves.get() + 1);
         self.writes.set(self.writes.get() + 1);
         Ok(())
     }
@@ -214,4 +219,39 @@ fn never_pass_global_or_path_to_sdk() {
     }
     assert!(!a.path.exists());
     assert!(valid_name("game-win64_shipping.exe"));
+}
+#[test]
+fn helper_accepts_only_one_fresh_edit_of_a_game() {
+    let now = 1_000_000;
+    let until = (now + EDIT_WAIT_MS).to_string();
+    for edit in [
+        Edit::Remove,
+        Edit::Write(limit(120)),
+        Edit::Write(Limit { value: 0, denominator: None }),
+        Edit::Write(Limit { value: 5994, denominator: Some(100) }),
+    ] {
+        assert_eq!(Edit::parse(GAME, &edit.text(), &until, now), Some(edit));
+    }
+    for name in ["", "global.exe", "..\\x.exe", "RDR2.exe", "rtss.exe"] {
+        assert_eq!(Edit::parse(name, "120/1", &until, now), None, "{name}");
+    }
+    for text in ["", "x", "120/", "/1", "-1", "120/1/1", "10000001", "delete"] {
+        assert_eq!(Edit::parse(GAME, text, &until, now), None, "{text}");
+    }
+    for late in [now, now - 1, now + EDIT_WAIT_MS + 1] {
+        assert_eq!(Edit::parse(GAME, "120/1", &late.to_string(), now), None);
+    }
+    assert_eq!(Edit::parse(GAME, "120/1", "soon", now), None);
+}
+#[test]
+fn a_background_limit_does_not_leave_the_new_profile_behind() {
+    let a = Mock::new(limit(0), false);
+    let child = a.path.with_file_name("child.json");
+    a.apply().unwrap();
+    scoped(&a, &a.path, &child, GAME, 90, 30).unwrap();
+    assert_eq!(a.now.get().value, 30);
+    restore(&a, &child).unwrap();
+    assert_eq!(a.now.get().value, 90);
+    a.restore().unwrap();
+    assert!(!a.exists.get());
 }

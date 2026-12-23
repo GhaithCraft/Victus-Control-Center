@@ -1,8 +1,8 @@
 # Development
 
-## 15.2.0 build and checks
+## 15.2.1 build and checks
 
-15.2.0 was built on Windows with the `x86_64-pc-windows-gnu` toolchain and Python:
+15.2.1 was built on Windows with the `x86_64-pc-windows-gnu` toolchain and Python:
 `tools/build-windows.ps1` draws the icon, builds the program, uninstaller and installer, and
 puts the results in `dist`. Use a short folder path; a long one can stop cargo with "path not
 found".
@@ -10,7 +10,11 @@ found".
 - `cargo test --locked` runs the portable and Windows tests.
 - `cargo run --locked --example tool_close -- <HWiNFO64.exe> <RTSS.exe> <MSIAfterburner.exe>` starts them,
   times how long a window is visible, and closes them. It acts on the real tools.
-- Not checked yet: a full game session with the installed 15.2.0, and the installer itself.
+- `cargo run --locked --example limit_check -- <RTSS.exe>`, as a normal user, sets, lowers and
+  restores the limit of a made-up game and checks that the RTSS profile folder is unchanged.
+  With an OpenGL test program under RTSS the measured rate followed limits of 20 and 10 FPS and
+  went back after the profile was removed.
+- Not checked yet: a full game session with the installed 15.2.1, and the installer itself.
 
 README and guide screenshots come from the native preview, with sample data:
 `cargo run --locked --example preview -- native:PAGE[:ar]:icons out.png 1.25`.

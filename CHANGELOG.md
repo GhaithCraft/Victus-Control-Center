@@ -3,6 +3,17 @@
 Every version of Victus Control Center, newest first. Each one installs over the one
 before it, keeping settings, game library and logs.
 
+## 15.2.1 • The frame limit works again
+
+- Apply and restore the RTSS limit of a game again, and the 30 FPS background limit with it.
+  Since 15.0 Victus runs without administrator rights and could not write RTSS profiles in
+  Program Files, so it only measured. A short elevated helper now makes that one change to that
+  one game's profile. Victus still makes the decision and keeps the recovery record.
+- It needs Windows to elevate without a consent prompt. Otherwise Victus measures only and
+  says why.
+- Remove a temporary profile after a background limit too. RTSS writes the save time into the
+  file, which looked like an edit by the user and left an unlimited profile behind.
+
 ## 15.2.0 • Tools close again, quietly
 
 - Close HWiNFO, RTSS and MSI Afterburner after the last game again. Since 15.0 Victus runs

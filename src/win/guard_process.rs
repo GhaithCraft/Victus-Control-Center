@@ -1,6 +1,6 @@
 //! Keep the interactive UI at the caller's integrity level. The only elevated
-//! commands are a bounded device cycle, recovery of its journal and requests to
-//! close, hide or show the windows of a game companion.
+//! commands are a bounded device cycle, recovery of its journal, requests to close,
+//! hide or show the windows of a game companion, and one edit of a game's RTSS profile.
 use super::{
     device,
     sys::{wide, wide_path, Handle},
@@ -36,6 +36,22 @@ fn request(arg: &str) -> io::Result<Handle> {
 /// Runs "close", "hide" or "show" on a companion's own windows, elevated as it is.
 pub fn tool_request(action: &str, pid: u32) -> io::Result<()> {
     request(&format!("--tool {action} {pid}")).map(drop)
+}
+/// Has an elevated copy make one edit of a game's RTSS profile, and waits for its answer.
+pub(super) fn limit_request(rtss: &Path, game: &str, edit: &str, until: i64) -> io::Result<bool> {
+    let rtss = rtss.to_str().filter(|p| !p.contains('"')).ok_or_else(|| io::Error::other("unsupported RTSS path"))?;
+    let helper = request(&format!("--limit \"{rtss}\" \"{game}\" {edit} {until}"))?;
+    let mut code = 1;
+    unsafe {
+        // Past `until` the helper refuses to write, so a longer wait only covers a slow save.
+        if WaitForSingleObject(helper.0, 8000) != 0 {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        if GetExitCodeProcess(helper.0, &mut code) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(code == 0)
 }
 pub fn needs_tool_helper() -> bool {
     !privileged() && elevates_silently()

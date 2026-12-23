@@ -43,6 +43,41 @@ pub fn valid_name(name: &str) -> bool {
             "global.exe" | "rtss.exe" | "dwm.exe" | "explorer.exe" | "msiafterburner.exe"
         )
 }
+/// One change to a game's profile, as handed to the elevated helper. Only the two edits the
+/// journal code makes exist here, for one checked game name and until a deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edit {
+    Write(Limit),
+    Remove,
+}
+impl Edit {
+    pub fn text(self) -> String {
+        match self {
+            Edit::Remove => "remove".into(),
+            Edit::Write(Limit { value, denominator: None }) => format!("{value}"),
+            Edit::Write(Limit { value, denominator: Some(d) }) => format!("{value}/{d}"),
+        }
+    }
+    /// `until` and `now` are in milliseconds. A late helper must not act: the program that
+    /// asked has given up by then and has removed its recovery record.
+    pub fn parse(game: &str, text: &str, until: &str, now: i64) -> Option<Self> {
+        let left = until.parse::<i64>().ok()?.checked_sub(now)?;
+        if !valid_name(game) || !(1..=EDIT_WAIT_MS).contains(&left) {
+            return None;
+        }
+        if text == "remove" {
+            return Some(Edit::Remove);
+        }
+        let (value, denominator) = match text.split_once('/') {
+            Some((v, d)) => (v, Some(d.parse().ok()?)),
+            None => (text, None),
+        };
+        let limit = Limit { value: value.parse().ok()?, denominator };
+        limit.valid().then_some(Edit::Write(limit))
+    }
+}
+/// How long a helper may take to start writing.
+pub const EDIT_WAIT_MS: i64 = 4000;
 /// Methods are only invoked after checking the profile name.
 pub trait Profiles {
     fn file(&self, name: &str) -> Result<Option<Vec<u8>>, String>;
@@ -121,6 +156,15 @@ fn apply_inner(api: &impl Profiles, path: &Path, game: &str, target: u32, expect
     result
 }
 
+/// RTSS stamps the time of every save into the profile. The temporary limit saves it again, so
+/// that line alone does not mean someone edited it.
+fn same_profile(a: &[u8], b: &[u8]) -> bool {
+    let settings = |bytes: &[u8]| -> Vec<Vec<u8>> {
+        bytes.split(|c| *c == b'\n').filter(|l| !l.starts_with(b"Timestamp=")).map(<[u8]>::to_vec).collect()
+    };
+    settings(a) == settings(b)
+}
+
 pub fn restore(api: &impl Profiles, path: &Path) -> Result<String, String> {
     let record = match fs::read(path) {
         Ok(v) => v,
@@ -144,7 +188,7 @@ pub fn restore(api: &impl Profiles, path: &Path) -> Result<String, String> {
             } else {
                 "external FPS change kept"
             };
-        } else if c.new_profile && c.created_bytes.as_ref() == Some(&bytes) {
+        } else if c.new_profile && c.created_bytes.as_ref().is_some_and(|created| same_profile(created, &bytes)) {
             // Never delete a pre-existing profile or a generated profile subsequently edited.
             api.remove_created(&c.game)?;
             if api.file(&c.game)?.is_some() {

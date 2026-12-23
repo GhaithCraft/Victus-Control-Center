@@ -163,7 +163,7 @@ def main():
     parser.add_argument("kind", choices=["program", "uninstall", "setup"])
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--version", default="15.2.0")
+    parser.add_argument("--version", default="15.2.1")
     parser.add_argument("--icon", type=Path, default=Path("assets/VictusPointerGuard.ico"))
     parser.add_argument("--manifest", type=Path, default=Path("assets/app.manifest"))
     args = parser.parse_args()

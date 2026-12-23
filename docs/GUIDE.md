@@ -1,6 +1,6 @@
 # Detailed guide
 
-How each part of Victus Control Center 15.2.0 works, and the rules it follows. For a short
+How each part of Victus Control Center 15.2.1 works, and the rules it follows. For a short
 overview read the [README](../README.md); for what changed in each version read the
 [changelog](../CHANGELOG.md). An [Arabic guide](GUIDE-AR.md) covers the everyday steps.
 
@@ -310,9 +310,10 @@ HWiNFO selection and history under `%LOCALAPPDATA%\VictusPointerGuardV11`.
 The installed executable and data directory retain the earlier names for compatibility.
 The two previews below use illustrative data.
 
-> **Known issue since 15.0.** On the test laptop RTSS did not save the game's profile, so no
-> FPS limit was applied and the app reported *Measuring only*. Until this is fixed, set the
-> limit in the game or in RTSS itself. Measurements are not affected.
+> **How the limit is written.** RTSS keeps its profiles in Program Files, so since 15.2.1 a
+> short elevated helper makes each change, to that one game's profile. Setting it takes about a
+> second. Where Windows asks for consent to elevate, Victus reports *Measuring only* and changes
+> nothing. From 15.0 to 15.2.0 the limit was not applied at all.
 
 ![Game tuning](images/tuning.png)
 

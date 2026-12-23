@@ -8,7 +8,7 @@ Guard* and works in Arabic and English.
 
 **[العربية](README.ar.md)** · [Download](https://github.com/GhaithCraft/Victus-Control-Center/releases) · [Detailed guide](docs/GUIDE.md) · [Changelog](CHANGELOG.md)
 
-![Version 15.2.0](https://img.shields.io/badge/version-15.2.0-22e3ff)
+![Version 15.2.1](https://img.shields.io/badge/version-15.2.1-22e3ff)
 ![Windows 10 and 11, 64-bit](https://img.shields.io/badge/Windows-10%20%7C%2011%20(64--bit)-0078D6)
 ![Written in Rust](https://img.shields.io/badge/written%20in-Rust-b7410e)
 ![Arabic and English](https://img.shields.io/badge/languages-Arabic%20%7C%20English-ff3da5)
@@ -17,8 +17,10 @@ Guard* and works in Arabic and English.
 
 <sub>Every screenshot here is drawn by the app's own renderer with sample data.</sub>
 
-## New in 15.2.0
+## New in 15.2
 
+- **The frame limit works again (15.2.1).** Victus sets a game's limit in RTSS and puts the old
+  one back after the session. The 30 FPS background limit works with it.
 - **Your tools close again after a game.** HWiNFO, RTSS and MSI Afterburner had stayed open
   since 15.0. Only a copy that Victus started is closed.
 - **They start quietly.** Their windows are hidden as they open and wait in the notification
@@ -26,7 +28,7 @@ Guard* and works in Arabic and English.
 - **The library shows each game's own icon**, read from its executable.
 - **A new neon look** on every page, with the pages and controls where they were.
 
-Closing and hiding the tools needs Windows to elevate your account without a consent prompt.
+Closing and hiding the tools, and the frame limit, need Windows to elevate your account without a consent prompt.
 [How that works](docs/GUIDE.md#game-tools-and-quiet-start).
 
 ## Features
@@ -97,15 +99,12 @@ More pages: [CPU power](docs/images/cpu-power.png) · [Game tuning](docs/images/
 
 ## Known issues
 
-- **The RTSS frame limit may not apply (since 15.0).** On the test laptop RTSS did not save the
-  game's profile, so the app only measured. The 30 FPS background limit depends on the same
-  profile. Set the limit in the game or in RTSS for now.
-- **Quiet start and the consent prompt.** If Windows asks for consent to elevate, Victus leaves
-  the tools for you to open.
+- **The Windows consent prompt.** If Windows asks for consent to elevate, Victus leaves the
+  tools for you to open and does not set the RTSS limit. Set it in the game or in RTSS.
 
 ## Install
 
-1. Download `VictusPointerGuardV15_2_0_Setup.exe` from
+1. Download `VictusPointerGuardV15_2_1_Setup.exe` from
    [Releases](https://github.com/GhaithCraft/Victus-Control-Center/releases).
 2. Compare its SHA-256 with `SHA256SUMS.txt`. The installer is not signed, so Windows may warn
    about an unknown publisher.

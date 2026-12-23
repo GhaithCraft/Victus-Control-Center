@@ -18,7 +18,7 @@ pub mod input_lock;
 #[cfg(feature = "setup")]
 pub mod install;
 pub(crate) mod language;
-pub(crate) mod limiter;
+pub mod limiter;
 pub(crate) mod omen;
 pub mod power;
 pub(crate) mod rtss;

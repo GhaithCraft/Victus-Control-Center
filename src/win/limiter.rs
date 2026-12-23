@@ -1,10 +1,13 @@
 //! RTSS SDK profile functions from the same, machine-installed copy as RTSS.exe.
 //! Only load from canonical Program Files paths. No bundled DLL or global write.
+//! The profiles are in Program Files, which Victus cannot write without administrator
+//! rights: there a short elevated copy makes the one change. Journals stay with the caller.
 use super::{
     app::root,
-    sys::{last_error_text, wide_path},
+    guard_process::{elevates_silently, limit_request, privileged},
+    sys::{last_error_text, now_ms, wide_path},
 };
-use crate::policy::limiter::{Limit, Profiles};
+use crate::policy::limiter::{Edit, Limit, Profiles, EDIT_WAIT_MS};
 use std::{
     ffi::{c_char, CString},
     fs,
@@ -29,6 +32,7 @@ impl Drop for Module {
 }
 struct Api {
     _module: Module,
+    exe: PathBuf,
     dir: PathBuf,
     load: Name,
     save: Name,
@@ -76,6 +80,7 @@ impl Api {
             }
             Ok(Self {
                 _module: module,
+                exe: exe.clone(),
                 dir: profiles,
                 load: sym!("LoadProfile", Name),
                 save: sym!("SaveProfile", Name),
@@ -97,6 +102,55 @@ impl Api {
             Ok(())
         }
     }
+}
+impl Api {
+    fn edit(&self, name: &str, edit: Edit) -> Result<(), String> {
+        if privileged() {
+            return self.edit_here(name, edit);
+        }
+        if !elevates_silently() {
+            return Err("Windows asks for approval to change RTSS profiles".into());
+        }
+        let until = now_ms() + EDIT_WAIT_MS;
+        match limit_request(&self.exe, name, &edit.text(), until) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("RTSS profile helper failed".into()),
+            Err(e) => Err(format!("RTSS profile helper unavailable ({e})")),
+        }
+    }
+    fn edit_here(&self, name: &str, edit: Edit) -> Result<(), String> {
+        let game = CString::new(name).map_err(|_| "invalid profile")?;
+        unsafe {
+            match edit {
+                Edit::Remove => (self.delete)(game.as_ptr()),
+                Edit::Write(limit) => {
+                    (self.load)(game.as_ptr());
+                    if let Some(d) = limit.denominator {
+                        self.set_number(DEN, d)?
+                    }
+                    self.set_number(FPS, limit.value)?;
+                    (self.save)(game.as_ptr());
+                }
+            }
+            (self.update)();
+        }
+        Ok(())
+    }
+}
+/// The elevated side of `edit`: one change to one game's profile, then it exits.
+pub(super) fn worker(rtss: &str, game: &str, edit: &str, until: &str) -> bool {
+    if !privileged() {
+        return false;
+    }
+    let result = Api::open(rtss).and_then(|api| {
+        // Checked last, so a slow start cannot write after the caller gave up.
+        let edit = Edit::parse(game, edit, until, now_ms()).ok_or("invalid or expired request")?;
+        api.edit_here(game, edit)
+    });
+    if let Err(e) = &result {
+        crate::logf!("RTSS profile helper: {e}");
+    }
+    result.is_ok()
 }
 const FPS: &[u8] = b"FramerateLimit\0";
 const DEN: &[u8] = b"FramerateLimitDenominator\0";
@@ -122,27 +176,10 @@ impl Profiles for Api {
         })
     }
     fn write(&self, name: &str, value: Limit) -> Result<(), String> {
-        let game = CString::new(name).map_err(|_| "invalid profile")?;
-        unsafe {
-            (self.load)(game.as_ptr());
-        }
-        if let Some(d) = value.denominator {
-            self.set_number(DEN, d)?
-        }
-        self.set_number(FPS, value.value)?;
-        unsafe {
-            (self.save)(game.as_ptr());
-            (self.update)();
-        }
-        Ok(())
+        self.edit(name, Edit::Write(value))
     }
     fn remove_created(&self, name: &str) -> Result<(), String> {
-        let game = CString::new(name).map_err(|_| "invalid profile")?;
-        unsafe {
-            (self.delete)(game.as_ptr());
-            (self.update)();
-        }
-        Ok(())
+        self.edit(name, Edit::Remove)
     }
 }
 pub fn journal() -> PathBuf {
@@ -161,11 +198,11 @@ pub fn restore(rtss: &str) -> Result<String, String> {
 pub(super) fn temporary_path() -> PathBuf {
     root().join("rtss-temporary-v15.json")
 }
-pub(super) fn temporary(rtss: &str, game: &str, base: u32, fps: u32) -> Result<String, String> {
+pub fn temporary(rtss: &str, game: &str, base: u32, fps: u32) -> Result<String, String> {
     let api = Api::open(rtss)?;
     crate::policy::limiter::scoped(&api, &journal(), &temporary_path(), game, base, fps)
 }
-pub(super) fn undo_temporary(rtss: &str) -> Result<String, String> {
+pub fn undo_temporary(rtss: &str) -> Result<String, String> {
     let p = temporary_path();
     if !p.try_exists().map_err(|e| e.to_string())? {
         return Ok(String::new());

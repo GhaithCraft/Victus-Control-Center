@@ -40,6 +40,9 @@ pub fn main() {
         super::hwinfo::tool_worker(&args[2], &args[3]);
         return;
     }
+    if args.len() == 6 && args[1] == "--limit" {
+        std::process::exit(!super::limiter::worker(&args[2], &args[3], &args[4], &args[5]) as i32);
+    }
     if args.len() == 5 && args[1] == "--worker" {
         if super::guard_process::privileged() {
             if let Some(path) = super::guard_process::cycle(&args[2], &args[3], &args[4]) {
