@@ -106,6 +106,8 @@ impl AutoProfileConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoProfileSession {
+    #[serde(default, rename = "LastApplied", skip_serializing_if = "Option::is_none")]
+    pub previous_target: Option<[u32; 5]>,
     #[serde(rename = "Game")]
     pub game: String,
     #[serde(rename = "Before")]
@@ -230,7 +232,7 @@ impl AutoProfileSession {
         if (self.count != 3 && self.count != 5) || !AUTO_DELAYS.contains(&self.delay_seconds) {
             return false;
         }
-        [self.before, self.target, self.restore]
+        [self.before, self.target, self.restore, self.previous_target.unwrap_or(self.target)]
             .iter()
             .all(|v| v[2] <= 6 && v[0] <= 10_000 && v[1] <= 10_000 && !(self.count == 5 && (v[3] > 100 || v[4] > 100)))
     }

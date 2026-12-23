@@ -10,6 +10,7 @@
 //! - `setup_scene`: the installer's screens
 //! - `draw`: the drawing commands shared by all of them
 
+pub mod arabic;
 pub mod draw;
 pub mod forms;
 pub mod policy;

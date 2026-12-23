@@ -18,17 +18,18 @@ impl Color {
 /// Dark gaming palette.
 pub mod palette {
     use super::Color;
-    pub const BG: Color = Color::hex(0x0A0E13);
-    pub const CARD: Color = Color::hex(0x121922);
-    pub const TRACK: Color = Color::hex(0x1F2833);
-    pub const GRID: Color = Color::hex(0x1B232D);
-    pub const TEXT: Color = Color::hex(0xE8EDF2);
-    pub const MUTED: Color = Color::hex(0x7D8A99);
-    pub const ACCENT: Color = Color::hex(0x39C5F7);
-    pub const COOL: Color = Color::hex(0x2BD9A8);
-    pub const WARM: Color = Color::hex(0xF5B041);
-    pub const HOT: Color = Color::hex(0xFF4D5E);
-    pub const CAP: Color = Color::hex(0x9B8CFF);
+    pub const BG: Color = Color::hex(0x06070E);
+    pub const CARD: Color = Color::hex(0x0F1322);
+    pub const TRACK: Color = Color::hex(0x2A3150);
+    pub const GRID: Color = Color::hex(0x222A45);
+    pub const TEXT: Color = Color::hex(0xF3F6FF);
+    pub const MUTED: Color = Color::hex(0xA0ACC6);
+    pub const ACCENT: Color = Color::hex(0x22E3FF);
+    pub const COOL: Color = Color::hex(0x36F5A2);
+    pub const WARM: Color = Color::hex(0xFFB938);
+    pub const HOT: Color = Color::hex(0xFF5470);
+    pub const CAP: Color = Color::hex(0xC08CFF);
+    pub const NEON: Color = Color::hex(0xFF3DA5);
 }
 use palette::*;
 
@@ -70,6 +71,14 @@ pub enum Cmd {
     /// Text wrapped at word boundaries inside `r`, from its top left; lines that do not fit
     /// are not drawn.
     Para { r: Rect, text: String, size: f32, bold: bool, color: Color },
+    /// The first icon of a program file, drawn by Windows only.
+    Icon { r: Rect, path: String },
+}
+
+/// The HUD panel shape: a rectangle with its top-right and bottom-left corners cut off.
+pub fn cut(r: Rect, k: f32) -> Vec<(f32, f32)> {
+    let (right, bottom) = (r.x + r.w, r.y + r.h);
+    vec![(r.x, r.y), (right - k, r.y), (right, r.y + k), (right, bottom), (r.x + k, bottom), (r.x, bottom - k)]
 }
 
 pub fn text(c: &mut Vec<Cmd>, r: Rect, s: impl Into<String>, size: f32, bold: bool, color: Color, align: Align) {

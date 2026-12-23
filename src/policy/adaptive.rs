@@ -257,6 +257,7 @@ pub struct ThermalController {
     /// Play before the next probe (12.7.1; 0: an hour), and this session's probes of 100 MHz
     /// above the safe cap: started, brought a burst, held their hour.
     pub probe_wait: Ms,
+    pub waits: std::collections::BTreeMap<u32, Ms>,
     probe_tries: u32,
     probe_failed: u32,
     probe_held: bool,
@@ -285,7 +286,54 @@ impl ThermalController {
     /// Consumes one sample taken at `now` (Unix ms) and returns the cap to apply. It never
     /// raises the cap on stale, duplicate or missing data and never leaves [floor, upper].
     pub fn step(&mut self, now: Ms, s: &SensorSample, cur: u32, cfg: &ControlConfig) -> ControlDecision {
-        let mut d = ControlDecision { cap: cur, filtered: self.ema, duty: self.duty, ..Default::default() };
+        self.thermal_step(now, s, cur, cfg, false)
+    }
+
+    /// Observe the sample through Live first. Thermal offers are provisional:
+    /// a vetoed recovery is not an applied change and earns no new dwell.
+    pub fn step_for_game(&mut self, now: Ms, s: &SensorSample, cur: u32, cfg: &ControlConfig, live: &mut super::tuning::Live) -> ControlDecision {
+        let managed = !live.ctx.prefs.thermal_only && live.ctx.cpu.adaptive && live.ctx.cpu.class1_cap == 0;
+        let previous_change = self.last_change;
+        let mut d = self.thermal_step(now, s, cur, cfg, managed);
+        if !d.fresh {
+            return d;
+        }
+        if matches!(d.limit_note, "burst" | "lower" | "again" | "kept") {
+            live.burst(cur);
+        }
+        if !managed || cur < cfg.floor || cur > cfg.upper {
+            return d;
+        }
+        let offer = d.cap;
+        let allowed = if live.governor.timing_available() { offer } else { offer.min(cur) };
+        let next = live.guide(cur, allowed, cfg.floor);
+        if next > cur {
+            d.reason = live.governor.reason;
+        }
+        if next != offer {
+            debug_assert!(next <= offer && next >= cfg.floor);
+            d.cap = next;
+            d.reason = live.governor.reason;
+            if next == cur {
+                self.last_change = previous_change;
+            } else {
+                self.last_change = Some(now);
+                if d.reason == "fast-heat" {
+                    self.last_down = Some(now);
+                    self.thr_new = false;
+                }
+            }
+        }
+        d
+    }
+
+    fn thermal_step(&mut self, now: Ms, s: &SensorSample, cur: u32, cfg: &ControlConfig, managed: bool) -> ControlDecision {
+        let mut d = ControlDecision {
+            cap: cur,
+            filtered: self.ema,
+            duty: self.duty,
+            ..Default::default()
+        };
         let unix = now.div_euclid(1000);
         if !finite(s.temp, 0.0, 125.0) || s.poll <= self.last_poll || unix - s.poll > 15 || s.poll > unix + 2 {
             return d;
@@ -438,11 +486,7 @@ impl ThermalController {
                 d.reason = "recovery-hot";
                 self.last_down = Some(now);
                 self.last_change = Some(now);
-            } else if self.slow < allowed - 0.5
-                && cur < top
-                && since(self.last_change, now, CTL_RECOVER_STEP)
-                && since(self.last_spike, now, CTL_SPIKE_HOLD)
-            {
+            } else if self.slow < allowed - 0.5 && cur < top && since(self.last_change, now, CTL_RECOVER_STEP) && since(self.last_spike, now, CTL_SPIKE_HOLD) {
                 d.cap = (cur + 100).min(top);
                 d.reason = "recover-speed";
                 self.last_change = Some(now);
@@ -465,7 +509,11 @@ impl ThermalController {
             let thr_hot = self.thr_new && (self.ema >= cfg.target + CTL_SAFE_MARGIN || self.duty >= CTL_DUTY_ALLOW);
             !spike && !thr_hot && self.duty < duty_max && self.ema < cfg.target + CTL_CEILING
         } else {
-            let (duty_max, above) = if self.paused { (CTL_RECOVER_DUTY_IN, GUARD_MARGIN - 1.0) } else { (CTL_DUTY_ALLOW, GUARD_MARGIN) };
+            let (duty_max, above) = if self.paused {
+                (CTL_RECOVER_DUTY_IN, GUARD_MARGIN - 1.0)
+            } else {
+                (CTL_DUTY_ALLOW, GUARD_MARGIN)
+            };
             !spike && self.duty < duty_max && self.ema < cfg.target + above
         };
         let hold = self.weak_cuts && calm && self.gpu_heavy();
@@ -516,7 +564,11 @@ impl ThermalController {
             if gpu_heat && !spike {
                 steps = 1;
             }
-            d.reason = if excess > self.ema - cfg.target || (gpu_heat && thr_hot && self.ema < cfg.target + CTL_CEILING) { "throttling" } else { "hot" };
+            d.reason = if excess > self.ema - cfg.target || (gpu_heat && thr_hot && self.ema < cfg.target + CTL_CEILING) {
+                "throttling"
+            } else {
+                "hot"
+            };
             if spike {
                 steps = steps.clamp(2, CTL_MAX_STEPS);
                 d.reason = "spike";
@@ -554,23 +606,31 @@ impl ThermalController {
         // little, only while the 20-second average is above it too (12.7.0): when the game
         // pauses, the GPU's heat keeps the three-minute average up for a minute while the CPU
         // cools, and a cut then cools nothing.
+        // With FPS guidance the lower edge is the selected target. Widen
+        // only the slow comfort band. Fast cuts, the burst ceiling, spikes
+        // and existing throttling checks above are unchanged.
+        let band = if managed { 4.0 } else { CTL_DEAD_DOWN };
         let warm = self.comfort - cfg.target;
         if !self.legacy
-            && warm > CTL_DEAD_DOWN
+            && warm > band
             && (!little || e > 0.0)
             && self.samples >= CTL_COMFORT_MIN
             && cur > cfg.floor
             && since(self.last_down, now, CTL_COMFORT_DWELL)
         {
-            let steps = ((warm / CTL_STEP_GAIN).round() as i64).clamp(1, CTL_COMFORT_STEPS);
+            let steps = if managed {
+                1
+            } else {
+                ((warm / CTL_STEP_GAIN).round() as i64).clamp(1, CTL_COMFORT_STEPS)
+            };
             d.cap = cur - (100 * steps as u32).min(cur - cfg.floor);
             d.reason = "warm";
             self.last_down = Some(now);
             self.last_change = Some(now);
             return d;
         }
-        if e < -CTL_DEAD_UP
-            && (self.legacy || warm <= CTL_DEAD_DOWN)
+        if e < (if managed { 0.0 } else { -CTL_DEAD_UP })
+            && (self.legacy || warm <= band)
             && self.duty < CTL_DUTY_ALLOW / 2.0
             && cur < top
             && since(self.last_change, now, CTL_DWELL_UP)
@@ -652,9 +712,9 @@ impl ThermalController {
         self.bursts.retain(|&t| now - t < CTL_BURST_MEMORY);
         let wait = CTL_BURST_WAIT << (self.bursts.len().clamp(1, 3) as u32 - 1);
         if self.learned > 0 && self.limit == self.learned {
-            wait.max(self.to_probe())
+            wait.max(self.to_probe()).max(*self.waits.get(&(self.limit + 100)).unwrap_or(&0))
         } else if self.learned > 0 && self.limit > self.learned {
-            wait.max(CTL_LEARN_WAIT)
+            wait.max(CTL_LEARN_WAIT).max(*self.waits.get(&(self.limit + 100)).unwrap_or(&0))
         } else {
             wait
         }
@@ -670,7 +730,12 @@ impl ThermalController {
 
     /// This session's probes, for its report (12.7.1).
     pub fn probe(&self) -> Option<Probe> {
-        (self.probe_tries > 0).then_some(Probe { cap: self.learned + 100, tries: self.probe_tries, failed: self.probe_failed, held: self.probe_held })
+        (self.probe_tries > 0).then_some(Probe {
+            cap: self.learned + 100,
+            tries: self.probe_tries,
+            failed: self.probe_failed,
+            held: self.probe_held,
+        })
     }
 
     /// Starts the session at `cap` MHz, the safe cap learned from the game's earlier sessions
@@ -683,7 +748,7 @@ impl ThermalController {
         }
         self.learned = cap;
         self.limit = cap;
-        self.limit_wait = self.to_probe();
+        self.limit_wait = self.to_probe().max(*self.waits.get(&(cap + 100)).unwrap_or(&0));
         self.limit_until = now + self.limit_wait;
         self.limit_played = 0;
     }
@@ -902,7 +967,11 @@ impl SessionStats {
             }
             return "no fresh samples".into();
         }
-        let w = if self.power_n > 0 { format!("{:.1} W", self.watts / self.power_n as f64) } else { "n/a".into() };
+        let w = if self.power_n > 0 {
+            format!("{:.1} W", self.watts / self.power_n as f64)
+        } else {
+            "n/a".into()
+        };
         let n = self.n as f64;
         let throttling = if self.throttle == 0 || self.throttle * 100 >= self.n {
             format!("{:.0}% of samples ({})", 100.0 * self.throttle as f64 / n, self.throttle)
@@ -922,7 +991,11 @@ impl SessionStats {
         );
         if self.waits > 0 {
             let all = self.waits + self.n;
-            let share = if self.waits * 100 >= all { format!("{:.0}% of the session", 100.0 * self.waits as f64 / all as f64) } else { format!("{} of {all} readings", self.waits) };
+            let share = if self.waits * 100 >= all {
+                format!("{:.0}% of the session", 100.0 * self.waits as f64 / all as f64)
+            } else {
+                format!("{} of {all} readings", self.waits)
+            };
             out += &format!(" | no temperature data in {share} ({})", self.last_wait);
         }
         if self.rec_n > 0 {
@@ -934,7 +1007,10 @@ impl SessionStats {
             );
         }
         if self.held_n > 0 {
-            out += &format!(" | cap held in {:.0}% of the session: the GPU made most of the heat, and earlier sessions showed that cuts buy little in this game", 100.0 * self.held_n as f64 / n);
+            out += &format!(
+                " | cap held in {:.0}% of the session: the GPU made most of the heat, and earlier sessions showed that cuts buy little in this game",
+                100.0 * self.held_n as f64 / n
+            );
         }
         if self.gpu_hot_n > 0 {
             out += &format!(
@@ -1004,7 +1080,17 @@ pub(crate) mod tests {
         for (i, &temp) in temps.iter().enumerate() {
             let now = T0 + (start + 5 * i as i64) * SECOND;
             let th = !throttle.is_empty() && throttle[i % throttle.len()];
-            let d = c.step(now, &SensorSample { poll: now / 1000, temp, throttle: th, ..Default::default() }, cap, cfg);
+            let d = c.step(
+                now,
+                &SensorSample {
+                    poll: now / 1000,
+                    temp,
+                    throttle: th,
+                    ..Default::default()
+                },
+                cap,
+                cfg,
+            );
             cap = d.cap;
             out.push(d);
         }
@@ -1057,7 +1143,13 @@ pub(crate) mod tests {
         let (cap, ds) = feed(&mut c, &cfg(80.0, 3800, 3000), 3800, 0, &repeat(95.0, 12), &[]);
         let cuts = (1..ds.len()).filter(|&i| ds[i].cap < ds[i - 1].cap).count();
         // 3 x 300 MHz would overshoot: the last cut stops at the floor; cuts are >= 10 s apart.
-        assert!(cap == 3000 && cuts <= 3 && ds[2].cap == 3500 && ds[3].cap == 3500 && ds[4].cap == 3200, "{cap} {cuts} {} {} {}", ds[2].cap, ds[3].cap, ds[4].cap);
+        assert!(
+            cap == 3000 && cuts <= 3 && ds[2].cap == 3500 && ds[3].cap == 3500 && ds[4].cap == 3200,
+            "{cap} {cuts} {} {} {}",
+            ds[2].cap,
+            ds[3].cap,
+            ds[4].cap
+        );
     }
 
     #[test]
@@ -1119,11 +1211,29 @@ pub(crate) mod tests {
         let mut c = ThermalController::default();
         for i in 0..5 {
             // the same poll time repeated: one fresh sample only
-            let d = c.step(T0 + 5 * i * SECOND, &SensorSample { poll: T0 / 1000, temp: 99.0, ..Default::default() }, 3800, &cf);
+            let d = c.step(
+                T0 + 5 * i * SECOND,
+                &SensorSample {
+                    poll: T0 / 1000,
+                    temp: 99.0,
+                    ..Default::default()
+                },
+                3800,
+                &cf,
+            );
             assert_eq!(d.cap, 3800, "acted on a duplicate");
         }
         let mut old = ThermalController::default();
-        let d = old.step(T0, &SensorSample { poll: T0 / 1000 - 20, temp: 99.0, ..Default::default() }, 3800, &cf);
+        let d = old.step(
+            T0,
+            &SensorSample {
+                poll: T0 / 1000 - 20,
+                temp: 99.0,
+                ..Default::default()
+            },
+            3800,
+            &cf,
+        );
         assert!(!d.fresh && d.cap == 3800, "acted on stale data");
         let mut nan = ThermalController::default();
         assert!(!feed(&mut nan, &cf, 3800, 0, &[f64::NAN; 4], &[]).1[3].fresh, "accepted NaN");
@@ -1133,14 +1243,29 @@ pub(crate) mod tests {
 
     #[test]
     fn coupled_epp_cases() {
-        for (base, top, cap, want) in [(33, 65, 3800, 33), (33, 65, 3700, 41), (33, 65, 3600, 49), (33, 65, 3400, 65), (33, 65, 2800, 65), (70, 65, 3000, 70)] {
+        for (base, top, cap, want) in [
+            (33, 65, 3800, 33),
+            (33, 65, 3700, 41),
+            (33, 65, 3600, 49),
+            (33, 65, 3400, 65),
+            (33, 65, 2800, 65),
+            (70, 65, 3000, 70),
+        ] {
             assert_eq!(coupled_epp(base, top, 3800, cap), want, "{base} {top} {cap}");
         }
     }
 
     #[test]
     fn separate_class_policies() {
-        let c = AutoProfileConfig { cap: 3500, class1_cap: 3300, class1_epp: 65, adaptive: true, target_temp: 85, floor: 3000, ..default_auto_profile() };
+        let c = AutoProfileConfig {
+            cap: 3500,
+            class1_cap: 3300,
+            class1_epp: 65,
+            adaptive: true,
+            target_temp: 85,
+            floor: 3000,
+            ..default_auto_profile()
+        };
         let b = [0, 0, 2, 20, 30];
         let s = new_auto_session(&c, b);
         assert!(c.valid() && s.valid() && s.target == [3500, 3300, 2, 20, 65] && s.restore == b, "{s:?}");
@@ -1150,10 +1275,20 @@ pub(crate) mod tests {
 
     #[test]
     fn session_plan_and_validity() {
-        let mut c = AutoProfileConfig { cap: 3800, adaptive: true, target_temp: 78, floor: 2800, epp_assist: 65, ..default_auto_profile() };
+        let mut c = AutoProfileConfig {
+            cap: 3800,
+            adaptive: true,
+            target_temp: 78,
+            floor: 2800,
+            epp_assist: 65,
+            ..default_auto_profile()
+        };
         let before = [0, 0, 2, 33, 25];
         let s = new_auto_session(&c, before);
-        assert!(c.valid() && s.valid() && s.count == 5 && s.epp_base == 33 && s.epp_base1 == 25 && s.epp_class1 && s.restore == [0, 0, 2, 33, 25], "{s:?}");
+        assert!(
+            c.valid() && s.valid() && s.count == 5 && s.epp_base == 33 && s.epp_base1 == 25 && s.epp_class1 && s.restore == [0, 0, 2, 33, 25],
+            "{s:?}"
+        );
         assert_eq!(s.plan(3400), [3400, 3400, 2, 65, 65]);
         assert_eq!(s.plan(3800), [3800, 3800, 2, 33, 25]);
         c.class1_epp = -1; // class 1 EPP left alone
@@ -1165,13 +1300,25 @@ pub(crate) mod tests {
         assert!(s.count == 3 && s.plan(3000) == [3000, 3000, 2, 33, 25], "assist off must leave EPP alone: {:?}", s.plan(3000));
         let bad: [fn(&mut AutoProfileConfig); 4] = [|c| c.target_temp = 74, |c| c.floor = 2500, |c| c.epp_assist = 70, |c| c.floor = 3900];
         for b in bad {
-            let mut x = AutoProfileConfig { cap: 3800, adaptive: true, target_temp: 75, floor: 2600, ..default_auto_profile() };
+            let mut x = AutoProfileConfig {
+                cap: 3800,
+                adaptive: true,
+                target_temp: 75,
+                floor: 2600,
+                ..default_auto_profile()
+            };
             assert!(x.valid(), "75 °C / 2600 MHz should be valid");
             b(&mut x);
             assert!(!x.valid(), "accepted {x:?}");
         }
         // A floor of 2600 MHz must be writable for the linked class 1 cap too.
-        let c = AutoProfileConfig { cap: 3500, adaptive: true, target_temp: 75, floor: 2600, ..default_auto_profile() };
+        let c = AutoProfileConfig {
+            cap: 3500,
+            adaptive: true,
+            target_temp: 75,
+            floor: 2600,
+            ..default_auto_profile()
+        };
         let mut s = new_auto_session(&c, before);
         s.target = s.plan(2600);
         assert!(s.valid() && s.target[1] == 2600, "{:?}", s.target);
@@ -1181,22 +1328,45 @@ pub(crate) mod tests {
     fn session_stats() {
         let mut s = SessionStats::default();
         let g = "presentmon [rdr2.exe]";
-        let x = |poll, temp, watts, throttle, fps, group: &str| SensorSample { poll, temp, watts, throttle, fps, fps_group: group.into(), ..Default::default() };
+        let x = |poll, temp, watts, throttle, fps, group: &str| SensorSample {
+            poll,
+            temp,
+            watts,
+            throttle,
+            fps,
+            fps_group: group.into(),
+            ..Default::default()
+        };
         s.add(&x(1, 85.0, 29.0, false, 88.0, g), 3500, 3000, 33, "rdr2.exe", SOURCE_HWINFO);
         s.add(&x(1, 90.0, 30.0, false, 0.0, ""), 3500, 3000, 33, "rdr2.exe", SOURCE_HWINFO); // duplicate poll
         s.add(&x(2, 95.0, f64::NAN, true, 86.0, g), 3300, 3000, 49, "rdr2.exe", SOURCE_HWINFO);
         s.add(&x(3, 80.0, 28.0, false, 140.0, "presentmon [dwm.exe]"), 3000, 3000, 65, "rdr2.exe", SOURCE_WINDOWS);
-        assert!(s.n == 3 && s.throttle == 1 && s.max == 95.0 && s.sum == 260.0 && s.power_n == 2 && s.cap_min == 3000 && s.at_floor == 1 && s.fps_n == 2 && s.fps_seen == 3, "{s:?}");
+        assert!(
+            s.n == 3 && s.throttle == 1 && s.max == 95.0 && s.sum == 260.0 && s.power_n == 2 && s.cap_min == 3000 && s.at_floor == 1 && s.fps_n == 2 && s.fps_seen == 3,
+            "{s:?}"
+        );
         assert_eq!(s.percentile(0.95), 95);
         let sum = s.summary(true);
-        for want in ["3 samples", "p95 95 C", "throttling in 33%", "cap mean 3.27 GHz", "at floor 33%", "EPP mean 49", "FPS (rdr2.exe) mean 87.0 in 2 samples", "source HWiNFO 67%, Windows 33%"] {
+        for want in [
+            "3 samples",
+            "p95 95 C",
+            "throttling in 33%",
+            "cap mean 3.27 GHz",
+            "at floor 33%",
+            "EPP mean 49",
+            "FPS (rdr2.exe) mean 87.0 in 2 samples",
+            "source HWiNFO 67%, Windows 33%",
+        ] {
             assert!(sum.contains(want), "summary lacks {want:?}: {sum}");
         }
         let mut other = SessionStats::default();
         other.add(&x(1, 80.0, 0.0, false, 140.0, "presentmon [dwm.exe]"), 3500, 3000, 0, "rdr2.exe", SOURCE_HWINFO);
         other.held();
         let sum = other.summary(false);
-        assert!(sum.contains("FPS not attributed: HWiNFO's PresentMon group did not follow the game (it followed dwm.exe)"), "{sum}");
+        assert!(
+            sum.contains("FPS not attributed: HWiNFO's PresentMon group did not follow the game (it followed dwm.exe)"),
+            "{sum}"
+        );
         assert!(sum.contains("cap held in 100% of the session"), "{sum}");
 
         // Small shares read as counts: one throttled reading in 200 is not "0%".
@@ -1215,8 +1385,14 @@ pub(crate) mod tests {
             rare.limit(if i < 60 { 3400 } else { 3300 }, note);
         }
         let sum = rare.summary(false);
-        assert!(sum.contains("throttling in 1 of 200 samples") && sum.contains("no temperature data in 1 of 201 readings (HWiNFO"), "{sum}");
-        assert!(sum.contains("short bursts 2: speed came back only to 100 MHz or more below them in 45% of the session (lowest limit 3.3 GHz)"), "{sum}");
+        assert!(
+            sum.contains("throttling in 1 of 200 samples") && sum.contains("no temperature data in 1 of 201 readings (HWiNFO"),
+            "{sum}"
+        );
+        assert!(
+            sum.contains("short bursts 2: speed came back only to 100 MHz or more below them in 45% of the session (lowest limit 3.3 GHz)"),
+            "{sum}"
+        );
         assert_eq!(fps_process("presentmon [dwm.exe]").as_deref(), Some("dwm.exe"));
         assert_eq!(fps_process("presentmon"), None);
     }
@@ -1226,14 +1402,29 @@ pub(crate) mod tests {
         // One reading every 5 s; the temperature, the CPU's and the GPU's power and the
         // throttling flag come from the time.
         let run_v = |weak: bool, v126: bool, world: &dyn Fn(i64) -> (f64, f64, f64, bool), start: u32, secs: i64| {
-            let cfg = ControlConfig { target: 78.0, upper: 3500, floor: 2800 };
-            let mut c = ThermalController { weak_cuts: weak, v126, ..Default::default() };
+            let cfg = ControlConfig {
+                target: 78.0,
+                upper: 3500,
+                floor: 2800,
+            };
+            let mut c = ThermalController {
+                weak_cuts: weak,
+                v126,
+                ..Default::default()
+            };
             let mut cap = start;
             let mut ds = Vec::new();
             for i in 0..secs / 5 {
                 let now = T0 + i * 5 * SECOND;
                 let (temp, watts, gpu_watts, throttle) = world(i * 5);
-                let s = SensorSample { poll: now / 1000, temp, watts, gpu_watts, throttle, ..Default::default() };
+                let s = SensorSample {
+                    poll: now / 1000,
+                    temp,
+                    watts,
+                    gpu_watts,
+                    throttle,
+                    ..Default::default()
+                };
                 let d = c.step(now, &s, cap, &cfg);
                 cap = d.cap;
                 ds.push(d);
@@ -1264,9 +1455,16 @@ pub(crate) mod tests {
         let (cap, ds) = run(true, &warmer, 3500, 1320);
         assert_eq!(ds.iter().filter(|d| !d.paused.is_empty()).count(), 1);
         let at = ds.iter().position(|d| d.paused == "hot").unwrap();
-        assert!((60..70).contains(&at) && ds[at].reason == "hot" && !ds[at].held && ds[at].limit_note == "burst" && ds[at].cap == 3200, "{at} {:?}", ds[at]);
+        assert!(
+            (60..70).contains(&at) && ds[at].reason == "hot" && !ds[at].held && ds[at].limit_note == "burst" && ds[at].cap == 3200,
+            "{at} {:?}",
+            ds[at]
+        );
         let calm = at + ds[at..].iter().position(|d| d.held).unwrap();
-        assert!(ds.iter().map(|d| d.cap).min().unwrap() == 3200 && calm == at + 1 && ds[calm..].iter().all(|d| d.held) && ds[calm..at + 180].iter().all(|d| d.gpu_heat), "{calm}");
+        assert!(
+            ds.iter().map(|d| d.cap).min().unwrap() == 3200 && calm == at + 1 && ds[calm..].iter().all(|d| d.held) && ds[calm..at + 180].iter().all(|d| d.gpu_heat),
+            "{calm}"
+        );
         assert!(ds[calm..at + 180].iter().all(|d| d.cap <= 3400) && ds[at + 180].limit_note == "raised");
         assert_eq!(cap, 3500);
         // 12.6.0 cut on, every 10 s, while that average stayed five degrees above the target.
@@ -1298,12 +1496,28 @@ pub(crate) mod tests {
     /// one reading every 5 s from `from` for `secs` seconds; the temperature and the
     /// throttling flag come from the time.
     fn hold_run(c: &mut ThermalController, world: &dyn Fn(i64) -> (f64, bool), mut cap: u32, from: i64, secs: i64) -> (u32, Vec<(i64, ControlDecision)>) {
-        let cfg = ControlConfig { target: 78.0, upper: 3500, floor: 2800 };
+        let cfg = ControlConfig {
+            target: 78.0,
+            upper: 3500,
+            floor: 2800,
+        };
         let mut out = Vec::new();
         for t in (from..from + secs).step_by(5) {
             let now = T0 + t * SECOND;
             let (temp, throttle) = world(t);
-            let d = c.step(now, &SensorSample { poll: now / 1000, temp, watts: 20.0, gpu_watts: 85.0, throttle, ..Default::default() }, cap, &cfg);
+            let d = c.step(
+                now,
+                &SensorSample {
+                    poll: now / 1000,
+                    temp,
+                    watts: 20.0,
+                    gpu_watts: 85.0,
+                    throttle,
+                    ..Default::default()
+                },
+                cap,
+                &cfg,
+            );
             cap = d.cap;
             out.push((t, d));
         }
@@ -1326,7 +1540,10 @@ pub(crate) mod tests {
     fn burst_limit() {
         let at = [300, 900, 1500, 2100];
         let world = |t: i64| bursts_at(t, &at, 77.0);
-        let mut c = ThermalController { weak_cuts: true, ..Default::default() };
+        let mut c = ThermalController {
+            weak_cuts: true,
+            ..Default::default()
+        };
         let (_, ds) = hold_run(&mut c, &world, 3500, 0, 8600);
         let step = |t: i64| ds.iter().find(|(u, _)| *u == t).unwrap().1;
         let most = |from: i64, to: i64| ds.iter().filter(|(t, _)| (from..to).contains(t)).map(|(_, d)| d.cap).max().unwrap();
@@ -1346,7 +1563,11 @@ pub(crate) mod tests {
         assert_eq!(limit(905), ("lower", 3300, 905 + 1800));
         assert_eq!(limit(1505), ("lower", 3200, 1505 + 3600));
         assert_eq!(limit(2105), ("lower", 3100, 2105 + 3600));
-        assert!(step(2105).paused == "throttling" && step(2105).reason == "throttling" && step(2105).cap == 3100, "{:?}", step(2105));
+        assert!(
+            step(2105).paused == "throttling" && step(2105).reason == "throttling" && step(2105).cap == 3100,
+            "{:?}",
+            step(2105)
+        );
         assert_eq!((most(905, 1505), most(1505, 2105), most(2105, 5705)), (3300, 3200, 3100));
         // Then it lifts 100 MHz every 15 minutes, once those bursts are an hour old, and the
         // hold gives the speed back.
@@ -1356,26 +1577,44 @@ pub(crate) mod tests {
         assert_eq!(limit(8405), ("raised", 0, 0));
         assert_eq!((most(5705, 6605), most(6605, 7505), most(7505, 8405), step(8595).cap), (3200, 3300, 3400, 3500));
         // 12.6.0 stopped 300 MHz below the profile's cap.
-        let mut c = ThermalController { weak_cuts: true, v126: true, ..Default::default() };
+        let mut c = ThermalController {
+            weak_cuts: true,
+            v126: true,
+            ..Default::default()
+        };
         let (_, ds) = hold_run(&mut c, &world, 3500, 0, 2200);
         assert!(ds.iter().any(|(t, d)| *t == 2105 && d.limit_note == "again" && d.limit == 3200));
 
         // A burst over heat that stays (the three-minute average 2 °C above the target) counts
         // since 12.6.0: speed comes back to 3.4 GHz only. 12.5.x gave it all back.
         let warm = |t: i64| bursts_at(t, &[300], 80.0);
-        let mut c = ThermalController { weak_cuts: true, ..Default::default() };
+        let mut c = ThermalController {
+            weak_cuts: true,
+            ..Default::default()
+        };
         let (cap, ds) = hold_run(&mut c, &warm, 3500, 0, 900);
         assert!(cap == 3400 && ds.iter().any(|(_, d)| d.paused == "hot" && d.limit_note == "burst" && d.comfort > 79.5));
-        let mut c = ThermalController { weak_cuts: true, v125: true, ..Default::default() };
+        let mut c = ThermalController {
+            weak_cuts: true,
+            v125: true,
+            ..Default::default()
+        };
         let (cap, ds) = hold_run(&mut c, &warm, 3500, 0, 900);
         assert!(cap == 3500 && ds.iter().all(|(_, d)| d.limit == 0 && d.limit_note.is_empty()) && ds.iter().any(|(_, d)| d.paused == "hot"));
         // Neither does the engine of 12.4.0 limit anything.
-        let mut c = ThermalController { weak_cuts: true, v124: true, ..Default::default() };
+        let mut c = ThermalController {
+            weak_cuts: true,
+            v124: true,
+            ..Default::default()
+        };
         let (cap, ds) = hold_run(&mut c, &world, 3500, 0, 900);
         assert!(cap == 3500 && ds.iter().all(|(_, d)| d.limit == 0));
         // Never more than 500 MHz below the profile's cap: a burst at 3.0 GHz, while the hold
         // gives speed back from 2.8, limits at 3.0 GHz, not 2.9.
-        let mut c = ThermalController { weak_cuts: true, ..Default::default() };
+        let mut c = ThermalController {
+            weak_cuts: true,
+            ..Default::default()
+        };
         let (_, ds) = hold_run(&mut c, &|t| bursts_at(t, &[130], 77.0), 2800, 0, 400);
         let b = ds.iter().find(|(_, d)| d.limit_note == "burst").unwrap();
         assert!(b.0 == 135 && b.1.cap < 3000 && b.1.limit == 3000, "{b:?}");
@@ -1387,7 +1626,11 @@ pub(crate) mod tests {
     fn cuts_on_fresh_throttling_only() {
         let world = |t: i64| (78.0, t == 300 || t == 305);
         let cuts = |v124: bool| {
-            let mut c = ThermalController { weak_cuts: true, v124, ..Default::default() };
+            let mut c = ThermalController {
+                weak_cuts: true,
+                v124,
+                ..Default::default()
+            };
             let (_, ds) = hold_run(&mut c, &world, 3500, 0, 420);
             ds.iter().filter(|(_, d)| matches!(d.reason, "hot" | "throttling")).map(|(t, d)| (*t, d.cap)).collect::<Vec<_>>()
         };
@@ -1406,9 +1649,17 @@ pub(crate) mod tests {
     #[test]
     fn every_burst_counts() {
         let notes = |at: &[i64], v: u32| {
-            let mut c = ThermalController { weak_cuts: true, v125: v == 125, v126: v == 126, ..Default::default() };
+            let mut c = ThermalController {
+                weak_cuts: true,
+                v125: v == 125,
+                v126: v == 126,
+                ..Default::default()
+            };
             let (_, ds) = hold_run(&mut c, &|t| bursts_at(t, at, 77.0), 3500, 0, 480);
-            ds.iter().filter(|(_, d)| matches!(d.reason, "hot" | "throttling")).map(|(t, d)| (*t, d.cap, d.limit_note, d.limit)).collect::<Vec<_>>()
+            ds.iter()
+                .filter(|(_, d)| matches!(d.reason, "hot" | "throttling"))
+                .map(|(t, d)| (*t, d.cap, d.limit_note, d.limit))
+                .collect::<Vec<_>>()
         };
         // A second burst 30 s after the first, the hold still paused: 3.2 GHz, the limit with it
         // (12.6.0). Since 12.7.0, with the limit in force, its throttled reading cuts 100 MHz and
@@ -1428,13 +1679,20 @@ pub(crate) mod tests {
     #[test]
     fn learned_cap() {
         let calm = |_: i64| (77.0, false);
-        let mut c = ThermalController { weak_cuts: true, ..Default::default() };
+        let mut c = ThermalController {
+            weak_cuts: true,
+            ..Default::default()
+        };
         c.learn(3200, T0);
         let (cap, ds) = hold_run(&mut c, &calm, 3500, 0, 11_100);
         let step = |t: i64| ds.iter().find(|(u, _)| *u == t).unwrap().1;
         let most = |from: i64, to: i64| ds.iter().filter(|(t, _)| (from..to).contains(t)).map(|(_, d)| d.cap).max().unwrap();
         // The first decision brings 3.5 GHz down to 3.2; raises stop there for an hour.
-        assert!(step(5).cap == 3500 && step(10).cap == 3200 && step(10).reason == "learned" && step(10).learned == 3200, "{:?}", step(10));
+        assert!(
+            step(5).cap == 3500 && step(10).cap == 3200 && step(10).reason == "learned" && step(10).learned == 3200,
+            "{:?}",
+            step(10)
+        );
         assert_eq!((most(10, 3600), step(3595).limit, (step(3595).limit_until - T0) / SECOND), (3200, 3200, 3600));
         // Then 3.3 GHz for an hour, 3.4 for another, and the profile's cap.
         assert_eq!((step(3600).limit_note, step(3600).limit, most(3600, 7200)), ("probe", 3300, 3300));
@@ -1442,49 +1700,103 @@ pub(crate) mod tests {
         assert_eq!((step(10_800).limit_note, step(10_800).limit, cap), ("raised", 0, 3500));
         // A burst at 3.3 GHz brings the limit back to 3.2, and the next try waits two hours
         // (12.7.1; one before), a third four, and four at most.
-        let mut c = ThermalController { weak_cuts: true, ..Default::default() };
+        let mut c = ThermalController {
+            weak_cuts: true,
+            ..Default::default()
+        };
         c.learn(3200, T0);
         let (_, ds) = hold_run(&mut c, &|t| bursts_at(t, &[4000, 11_500, 26_000], 77.0), 3500, 0, 40_500);
         let step = |t: i64| ds.iter().find(|(u, _)| *u == t).unwrap().1;
         let b = step(4005);
-        assert!(b.paused == "throttling" && b.cap == 3200 && b.limit_note == "lower" && b.limit == 3200 && (b.limit_until - T0) / SECOND == 4005 + 7200, "{b:?}");
+        assert!(
+            b.paused == "throttling" && b.cap == 3200 && b.limit_note == "lower" && b.limit == 3200 && (b.limit_until - T0) / SECOND == 4005 + 7200,
+            "{b:?}"
+        );
         let probes: Vec<i64> = ds.iter().filter(|(_, d)| d.limit_note == "probe").map(|(t, _)| *t).collect();
         assert_eq!(probes, [3600, 11_205, 25_905, 40_405]);
-        assert_eq!(c.probe(), Some(Probe { cap: 3300, tries: 4, failed: 3, held: false }));
+        assert_eq!(
+            c.probe(),
+            Some(Probe {
+                cap: 3300,
+                tries: 4,
+                failed: 3,
+                held: false
+            })
+        );
         assert_eq!([probe_wait(0), probe_wait(1), probe_wait(2), probe_wait(9)], [3600, 7200, 14_400, 14_400].map(|s| s * SECOND));
         // From earlier sessions: two probes that brought bursts make the first try wait four
         // hours; one that holds its hour starts the waits over.
-        let mut c = ThermalController { weak_cuts: true, probe_wait: probe_wait(2), ..Default::default() };
+        let mut c = ThermalController {
+            weak_cuts: true,
+            probe_wait: probe_wait(2),
+            ..Default::default()
+        };
         c.learn(3200, T0);
         let (_, ds) = hold_run(&mut c, &calm, 3500, 0, 18_100);
         let probes: Vec<i64> = ds.iter().filter(|(_, d)| d.limit_note == "probe").map(|(t, _)| *t).collect();
         assert_eq!(probes, [14_400, 18_000]);
-        assert_eq!(c.probe(), Some(Probe { cap: 3300, tries: 1, failed: 0, held: true }));
+        assert_eq!(
+            c.probe(),
+            Some(Probe {
+                cap: 3300,
+                tries: 1,
+                failed: 0,
+                held: true
+            })
+        );
         // 12.6.0 tried again after an hour.
-        let mut c = ThermalController { weak_cuts: true, v126: true, ..Default::default() };
+        let mut c = ThermalController {
+            weak_cuts: true,
+            v126: true,
+            ..Default::default()
+        };
         c.learn(3200, T0);
         let (_, ds) = hold_run(&mut c, &|t| bursts_at(t, &[4000], 77.0), 3500, 0, 7700);
         assert_eq!(ds.iter().filter(|(_, d)| d.limit_note == "probe").map(|(t, _)| *t).collect::<Vec<_>>(), [3600, 7605]);
         // A burst at 3.2 GHz takes the limit to 3.1 for 15 minutes, then back to 3.2 for an hour
         // (12.7.0; in 12.6.0 3.2 GHz was as low as it went).
-        let mut c = ThermalController { weak_cuts: true, ..Default::default() };
+        let mut c = ThermalController {
+            weak_cuts: true,
+            ..Default::default()
+        };
         c.learn(3200, T0);
         let (_, ds) = hold_run(&mut c, &|t| bursts_at(t, &[1000], 77.0), 3500, 0, 6200);
         let step = |t: i64| ds.iter().find(|(u, _)| *u == t).unwrap().1;
         let b = step(1005);
-        assert!(b.cap == 3100 && b.limit_note == "lower" && b.limit == 3100 && (b.limit_until - T0) / SECOND == 1005 + 900, "{b:?}");
+        assert!(
+            b.cap == 3100 && b.limit_note == "lower" && b.limit == 3100 && (b.limit_until - T0) / SECOND == 1005 + 900,
+            "{b:?}"
+        );
         assert_eq!((step(1905).limit_note, step(1905).limit, (step(1905).limit_until - T0) / SECOND), ("raised", 3200, 1905 + 3600));
         assert_eq!((step(5505).limit_note, step(5505).limit), ("probe", 3300));
         // The hour counts only play: 40 minutes of a paused game (the GPU at 8 W) in the middle
         // move the probe 40 minutes later, within the lag of the GPU's 20-second average.
-        let mut c = ThermalController { weak_cuts: true, ..Default::default() };
+        let mut c = ThermalController {
+            weak_cuts: true,
+            ..Default::default()
+        };
         c.learn(3200, T0);
-        let cfg = ControlConfig { target: 78.0, upper: 3500, floor: 2800 };
+        let cfg = ControlConfig {
+            target: 78.0,
+            upper: 3500,
+            floor: 2800,
+        };
         let (mut cap, mut probe) = (3500, 0);
         for t in (0..6200).step_by(5) {
             let now = T0 + t * SECOND;
             let gpu_watts = if (1200..3600).contains(&t) { 8.0 } else { 85.0 };
-            let d = c.step(now, &SensorSample { poll: now / 1000, temp: 70.0, watts: 15.0, gpu_watts, ..Default::default() }, cap, &cfg);
+            let d = c.step(
+                now,
+                &SensorSample {
+                    poll: now / 1000,
+                    temp: 70.0,
+                    watts: 15.0,
+                    gpu_watts,
+                    ..Default::default()
+                },
+                cap,
+                &cfg,
+            );
             if d.limit_note == "probe" {
                 probe = t;
             }
@@ -1505,15 +1817,33 @@ pub(crate) mod tests {
     #[test]
     fn pause_after_gpu_heat() {
         let run = |after: (f64, f64)| {
-            let cfg = ControlConfig { target: 78.0, upper: 3500, floor: 2800 };
-            let mut c = ThermalController { weak_cuts: true, ..Default::default() };
+            let cfg = ControlConfig {
+                target: 78.0,
+                upper: 3500,
+                floor: 2800,
+            };
+            let mut c = ThermalController {
+                weak_cuts: true,
+                ..Default::default()
+            };
             c.learn(3100, T0);
             let mut cap = 3500;
             let mut ds = Vec::new();
             for t in (0..900).step_by(5) {
                 let now = T0 + t * SECOND;
                 let (temp, watts, gpu_watts) = if t < 600 { (84.0, 20.0, 87.0) } else { (after.0, after.1, 9.0) };
-                let d = c.step(now, &SensorSample { poll: now / 1000, temp, watts, gpu_watts, ..Default::default() }, cap, &cfg);
+                let d = c.step(
+                    now,
+                    &SensorSample {
+                        poll: now / 1000,
+                        temp,
+                        watts,
+                        gpu_watts,
+                        ..Default::default()
+                    },
+                    cap,
+                    &cfg,
+                );
                 cap = d.cap;
                 ds.push((t, d));
             }
@@ -1671,14 +2001,29 @@ pub(crate) mod tests {
     fn simulate(seed: i64, minutes: usize, gpu: &dyn Fn(f64) -> f64, mut s: AutoProfileSession, mut p: SimPlant, fixed: bool, recovery: bool) -> SimResult {
         let mut rng = GoRand::new(seed);
         p.t = 60.0;
-        let mut ctl = ThermalController { recovery_off: !recovery, weak_cuts: p.weak_cuts, legacy: p.legacy, v124: p.v124, v125: p.v125, v126: p.v126, ..Default::default() };
+        let mut ctl = ThermalController {
+            recovery_off: !recovery,
+            weak_cuts: p.weak_cuts,
+            legacy: p.legacy,
+            v124: p.v124,
+            v125: p.v125,
+            v126: p.v126,
+            ..Default::default()
+        };
         ctl.learn(p.learned, T0);
         let mut limited = 0usize;
         let mut sample = SensorSample::default();
-        let mut r = SimResult { min_cap: s.target[0], ..Default::default() };
+        let mut r = SimResult {
+            min_cap: s.target[0],
+            ..Default::default()
+        };
         let mut temps = Vec::new();
         let (mut n, mut thr, mut cnt) = (0usize, 0usize, 0usize);
-        let cf = ControlConfig { target: s.target_temp as f64, upper: s.upper, floor: s.floor };
+        let cf = ControlConfig {
+            target: s.target_temp as f64,
+            upper: s.upper,
+            floor: s.floor,
+        };
         let (mut battle_n, mut battle_cap, mut battle_t) = (0usize, 0.0, 0.0);
         for i in 0..minutes * 60 {
             let t = i as f64;
@@ -1693,7 +2038,11 @@ pub(crate) mod tests {
                     p.burst_left = p.burst[1];
                     r.bursts += 1;
                 }
-                p.bump = if p.burst_left > 0.0 { (p.burst[2] - p.burst[3] * (3500.0 - s.target[0] as f64) / 100.0).max(0.0) } else { 0.0 };
+                p.bump = if p.burst_left > 0.0 {
+                    (p.burst[2] - p.burst[3] * (3500.0 - s.target[0] as f64) / 100.0).max(0.0)
+                } else {
+                    0.0
+                };
             }
             if in_battle && i >= 120 {
                 battle_n += 1;
@@ -1702,7 +2051,12 @@ pub(crate) mod tests {
             }
             if i % 2 == 0 {
                 let (temp, th) = p.read(&mut rng);
-                sample = SensorSample { poll: T0 / 1000 + i as i64, temp, throttle: th, ..Default::default() };
+                sample = SensorSample {
+                    poll: T0 / 1000 + i as i64,
+                    temp,
+                    throttle: th,
+                    ..Default::default()
+                };
                 if p.power {
                     // Package power scatters about 10% around its trend in the logs.
                     sample.watts = p.cpu_w * (1.0 + 0.1 * rng.norm_float64());
@@ -1715,8 +2069,22 @@ pub(crate) mod tests {
                     }
                     r.hot += (temp >= 94.0) as usize;
                     if p.power {
-                        let c = r.by_cap.entry(s.target[0]).or_insert(CapStat { cap: s.target[0], ..Default::default() });
-                        c.merge(&CapStat { n: 1, cpu_t_sum: temp, cpu_t_n: 1, cpu_w_sum: sample.watts, cpu_w_n: 1, gpu_w_sum: sample.gpu_watts, gpu_w_n: 1, cpu_t_max: temp, thr: th as usize, ..Default::default() });
+                        let c = r.by_cap.entry(s.target[0]).or_insert(CapStat {
+                            cap: s.target[0],
+                            ..Default::default()
+                        });
+                        c.merge(&CapStat {
+                            n: 1,
+                            cpu_t_sum: temp,
+                            cpu_t_n: 1,
+                            cpu_w_sum: sample.watts,
+                            cpu_w_n: 1,
+                            gpu_w_sum: sample.gpu_watts,
+                            gpu_w_n: 1,
+                            cpu_t_max: temp,
+                            thr: th as usize,
+                            ..Default::default()
+                        });
                     }
                 }
             }
@@ -1760,12 +2128,22 @@ pub(crate) mod tests {
     }
 
     pub fn session(cap: u32, floor: u32, target: i32, assist: i32) -> AutoProfileSession {
-        let c = AutoProfileConfig { cap, adaptive: true, target_temp: target, floor, epp_assist: assist, ..default_auto_profile() };
+        let c = AutoProfileConfig {
+            cap,
+            adaptive: true,
+            target_temp: target,
+            floor,
+            epp_assist: assist,
+            ..default_auto_profile()
+        };
         new_auto_session(&c, [0, 0, 2, 33, 33])
     }
 
     fn average(seeds: i64, run: impl Fn(i64) -> SimResult) -> SimResult {
-        let mut a = SimResult { min_cap: u32::MAX, ..Default::default() };
+        let mut a = SimResult {
+            min_cap: u32::MAX,
+            ..Default::default()
+        };
         let k = seeds as f64;
         for i in 0..seeds {
             let r = run(i + 1);
@@ -1826,13 +2204,23 @@ pub(crate) mod tests {
     fn simulation_holds_target() {
         let fixed = average(8, |seed| simulate(seed, 30, &gaming, session(3500, 3000, 80, 0), CALIBRATED, true, true));
         let r = average(8, |seed| simulate(seed, 30, &gaming, session(3800, 2800, 78, 0), CALIBRATED, false, true));
-        assert!(!(r.mean_t > 79.0 || r.mean_t < 74.0 || r.throttle > 0.10 || r.min_cap < 2800 || r.max_cap > 3800 || r.writes > 60), "{r:?}");
-        assert!(!(r.mean_t > fixed.mean_t - 4.0 || r.throttle > fixed.throttle / 3.0 || r.p95 > fixed.p95 - 4.0), "not clearly cooler than a fixed 3.5 GHz cap: {r:?} vs {fixed:?}");
+        assert!(
+            !(r.mean_t > 79.0 || r.mean_t < 74.0 || r.throttle > 0.10 || r.min_cap < 2800 || r.max_cap > 3800 || r.writes > 60),
+            "{r:?}"
+        );
+        assert!(
+            !(r.mean_t > fixed.mean_t - 4.0 || r.throttle > fixed.throttle / 3.0 || r.p95 > fixed.p95 - 4.0),
+            "not clearly cooler than a fixed 3.5 GHz cap: {r:?} vs {fixed:?}"
+        );
     }
 
     #[test]
     fn simulation_stops_at_floor() {
-        let weak = SimPlant { direct: 0.3, k_p: 0.2, ..Default::default() };
+        let weak = SimPlant {
+            direct: 0.3,
+            k_p: 0.2,
+            ..Default::default()
+        };
         for seed in 1..=4 {
             let r = simulate(seed, 20, &gaming, session(3800, 3000, 75, 0), weak, false, true);
             assert!(r.min_cap >= 3000 && r.at_floor >= 0.7, "seed {seed}: {r:?}");
@@ -1868,7 +2256,11 @@ pub(crate) mod tests {
         // At the floor, 80 °C, no throttling. Averages are ready from t = 10 s; the floor is
         // measured from t = 40 s (30 s to settle) for two minutes, so recovery starts at 160 s.
         let (cap, ds) = feed(&mut c, &cf, 2800, 0, &repeat(80.0, 33), &[]);
-        assert!(cap == 2800 && !ds[31].recovering && ds[32].recovering && ds[32].reason == "recovery-start" && (ds[32].best - 80.0).abs() <= 0.01, "start: cap {cap}, {:?}", ds[32]);
+        assert!(
+            cap == 2800 && !ds[31].recovering && ds[32].recovering && ds[32].reason == "recovery-start" && (ds[32].best - 80.0).abs() <= 0.01,
+            "start: cap {cap}, {:?}",
+            ds[32]
+        );
         // Then 100 MHz every two minutes while the calm average stays below best + 1 °C.
         let (cap, _) = feed(&mut c, &cf, cap, 165, &repeat(80.0, 48), &[]); // four more minutes
         assert_eq!(cap, 3000, "recovered to {cap}, want 3000");
@@ -1885,7 +2277,10 @@ pub(crate) mod tests {
         assert!(!feed(&mut thr, &cf, 2800, 0, &repeat(80.0, 60), &pattern).1[59].recovering, "recovered despite throttling");
         // A floor that reaches the target never starts recovery.
         let mut ok = ThermalController::default();
-        assert!(!feed(&mut ok, &cf, 2800, 0, &repeat(78.0, 60), &[]).1[59].recovering, "recovered although the floor reaches the target");
+        assert!(
+            !feed(&mut ok, &cf, 2800, 0, &repeat(78.0, 60), &[]).1[59].recovering,
+            "recovered although the floor reaches the target"
+        );
         // Recovery ends when the calm average says the target is within reach again.
         let mut cool = ThermalController::default();
         let (cap, _) = feed(&mut cool, &cf, 2800, 0, &repeat(80.0, 33), &[]);
@@ -1906,8 +2301,26 @@ pub(crate) mod tests {
             ("cuts cool", &gaming as &dyn Fn(f64) -> f64, rare(CALIBRATED), Some(false)),
             ("cuts cool, lighter load", &lighter, rare(CALIBRATED), Some(false)),
             ("cuts cool, throttling", &gaming, SimPlant { power: true, ..CALIBRATED }, Some(false)),
-            ("the GPU's heat", &lighter, rare(SimPlant { direct: 0.06, k_p: 0.03, ..CALIBRATED }), Some(true)),
-            ("a third of the fitted cooling", &lighter, rare(SimPlant { direct: 0.3, k_p: 0.15, ..CALIBRATED }), None),
+            (
+                "the GPU's heat",
+                &lighter,
+                rare(SimPlant {
+                    direct: 0.06,
+                    k_p: 0.03,
+                    ..CALIBRATED
+                }),
+                Some(true),
+            ),
+            (
+                "a third of the fitted cooling",
+                &lighter,
+                rare(SimPlant {
+                    direct: 0.3,
+                    k_p: 0.15,
+                    ..CALIBRATED
+                }),
+                None,
+            ),
         ] {
             let run = |p: SimPlant| average(8, |seed| simulate(seed, 60, gpu, session(3500, 2800, 78, 0), p, false, true));
             let before = run(SimPlant { legacy: true, ..p });
@@ -1935,13 +2348,35 @@ pub(crate) mod tests {
     #[test]
     fn simulation_comfort_and_safety() {
         let lighter = |t: f64| gaming(t) - 15.0;
-        let battles = |p: SimPlant| SimPlant { battle: [600.0, 300.0, 120.0], battle_w: 12.0, ..p };
+        let battles = |p: SimPlant| SimPlant {
+            battle: [600.0, 300.0, 120.0],
+            battle_w: 12.0,
+            ..p
+        };
         for (name, gpu, p) in [
             ("throttling common", &gaming as &dyn Fn(f64) -> f64, battles(CALIBRATED)),
             ("cuts cool", &gaming, battles(SimPlant { thr_center: 95.0, ..CALIBRATED })),
             ("cuts cool, lighter load", &lighter, battles(SimPlant { thr_center: 95.0, ..CALIBRATED })),
-            ("a third of that", &lighter, battles(SimPlant { direct: 0.3, k_p: 0.15, thr_center: 95.0, ..CALIBRATED })),
-            ("the GPU's heat", &lighter, battles(SimPlant { direct: 0.06, k_p: 0.03, thr_center: 95.0, ..CALIBRATED })),
+            (
+                "a third of that",
+                &lighter,
+                battles(SimPlant {
+                    direct: 0.3,
+                    k_p: 0.15,
+                    thr_center: 95.0,
+                    ..CALIBRATED
+                }),
+            ),
+            (
+                "the GPU's heat",
+                &lighter,
+                battles(SimPlant {
+                    direct: 0.06,
+                    k_p: 0.03,
+                    thr_center: 95.0,
+                    ..CALIBRATED
+                }),
+            ),
         ] {
             let run = |legacy: bool| average(8, |seed| simulate(seed, 60, gpu, session(3500, 2800, 78, 0), SimPlant { legacy, ..p }, false, true));
             let (old, new) = (run(true), run(false));
@@ -1952,7 +2387,10 @@ pub(crate) mod tests {
             }
             assert!(new.battle_cap > old.battle_cap + 25.0 && new.mean_cap > old.mean_cap + 25.0, "{name}: {old} -> {new}");
             assert!(new.writes * 4 < old.writes * 3, "{name}: {old} -> {new}");
-            assert!(new.mean_t <= 78.1 && new.mean_t < old.mean_t + 1.0 && new.throttle <= old.throttle + 0.006, "{name}: {old} -> {new}");
+            assert!(
+                new.mean_t <= 78.1 && new.mean_t < old.mean_t + 1.0 && new.throttle <= old.throttle + 0.006,
+                "{name}: {old} -> {new}"
+            );
         }
     }
 
@@ -1969,29 +2407,49 @@ pub(crate) mod tests {
     #[test]
     fn simulation_short_bursts() {
         let lighter = |t: f64| gaming(t) - 15.0;
-        let gpu_heat = SimPlant { direct: 0.06, k_p: 0.03, thr_center: 95.0, power: true, weak_cuts: true, ..CALIBRATED };
+        let gpu_heat = SimPlant {
+            direct: 0.06,
+            k_p: 0.03,
+            thr_center: 95.0,
+            power: true,
+            weak_cuts: true,
+            ..CALIBRATED
+        };
         for (name, burst) in [
             ("no bursts", [0.0; 4]),
             ("bursts that do not depend on the cap", [300.0, 10.0, 17.0, 0.0]),
             ("bursts 1 C lower per 100 MHz", [300.0, 10.0, 17.0, 1.0]),
             ("bursts 3 C lower per 100 MHz", [300.0, 10.0, 17.0, 3.0]),
         ] {
-            let run = |v124: bool, v126: bool| average(8, |seed| simulate(seed, 60, &lighter, session(3500, 2800, 78, 0), SimPlant { v124, v126, burst, ..gpu_heat }, false, true));
+            let run = |v124: bool, v126: bool| {
+                average(8, |seed| {
+                    simulate(seed, 60, &lighter, session(3500, 2800, 78, 0), SimPlant { v124, v126, burst, ..gpu_heat }, false, true)
+                })
+            };
             let (old, v126, new) = (run(true, false), run(false, true), run(false, false));
             eprintln!("{name}\n  12.4.0 {old}\n  12.6.0 {v126}\n  now    {new}");
             // Against 12.6.0: never more throttling, hot readings or heat, at most 70 % of the
             // changes, and never more than 40 MHz of mean cap.
-            assert!(new.throttle <= v126.throttle + 0.0005 && new.hot <= v126.hot && new.mean_t <= v126.mean_t + 0.05, "{name}: {v126} -> {new}");
+            assert!(
+                new.throttle <= v126.throttle + 0.0005 && new.hot <= v126.hot && new.mean_t <= v126.mean_t + 0.05,
+                "{name}: {v126} -> {new}"
+            );
             assert!(new.writes * 10 <= v126.writes * 7 && new.mean_cap > v126.mean_cap - 40.0, "{name}: {v126} -> {new}");
             // Against 12.4.0: never more than 200 MHz, and never more heat, throttling or changes.
             assert!(new.mean_cap > old.mean_cap - 200.0 && new.writes <= old.writes, "{name}: {old} -> {new}");
-            assert!(new.throttle <= old.throttle + 0.0005 && new.mean_t <= old.mean_t + 0.1 && new.hot <= old.hot + 2, "{name}: {old} -> {new}");
+            assert!(
+                new.throttle <= old.throttle + 0.0005 && new.mean_t <= old.mean_t + 0.1 && new.hot <= old.hot + 2,
+                "{name}: {old} -> {new}"
+            );
             // Where bursts shrink with the cap, clearly fewer hot readings and less throttling.
             if burst[3] >= 1.0 {
                 assert!(new.hot * 100 <= old.hot * 85 && new.throttle < old.throttle, "{name}: {old} -> {new}");
             }
             if burst[3] >= 3.0 {
-                assert!(new.hot * 10 <= old.hot * 7 && new.throttle <= old.throttle - 0.002 && new.writes * 10 <= old.writes * 7, "{name}: {old} -> {new}");
+                assert!(
+                    new.hot * 10 <= old.hot * 7 && new.throttle <= old.throttle - 0.002 && new.writes * 10 <= old.writes * 7,
+                    "{name}: {old} -> {new}"
+                );
             }
         }
     }
@@ -2010,9 +2468,29 @@ pub(crate) mod tests {
     fn simulation_safe_cap() {
         use crate::policy::session_report::Report;
         let lighter = |t: f64| gaming(t) - 15.0;
-        let gpu_heat = SimPlant { direct: 0.06, k_p: 0.03, thr_center: 95.0, power: true, weak_cuts: true, ..CALIBRATED };
-        let steep = SimPlant { thr_center: 97.0, thr_scale: 1.0, ..gpu_heat };
-        let reports = |r: &SimResult| r.sessions.iter().map(|s| Report { game: "g".into(), by_cap: s.clone(), ..Default::default() }).collect::<Vec<_>>();
+        let gpu_heat = SimPlant {
+            direct: 0.06,
+            k_p: 0.03,
+            thr_center: 95.0,
+            power: true,
+            weak_cuts: true,
+            ..CALIBRATED
+        };
+        let steep = SimPlant {
+            thr_center: 97.0,
+            thr_scale: 1.0,
+            ..gpu_heat
+        };
+        let reports = |r: &SimResult| {
+            r.sessions
+                .iter()
+                .map(|s| Report {
+                    game: "g".into(),
+                    by_cap: s.clone(),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+        };
         for (name, p, burst, want) in [
             ("fitted throttling, no bursts", gpu_heat, [0.0; 4], None),
             ("fitted throttling, bursts 3 C lower per 100 MHz", gpu_heat, [300.0, 10.0, 17.0, 3.0], None),
@@ -2031,7 +2509,10 @@ pub(crate) mod tests {
             let Some(cap) = start else { continue };
             let then = run(cap);
             eprintln!("  learned {then}");
-            assert!(then.mean_cap > first.mean_cap - 100.0 && then.mean_t <= first.mean_t && then.writes < first.writes, "{name}: {first} -> {then}");
+            assert!(
+                then.mean_cap > first.mean_cap - 100.0 && then.mean_t <= first.mean_t && then.writes < first.writes,
+                "{name}: {first} -> {then}"
+            );
             assert!(then.throttle <= first.throttle * 0.6 && then.hot * 100 <= first.hot * 55, "{name}: {first} -> {then}");
             // With those sessions added, it holds.
             let mut all = r.clone();
@@ -2051,7 +2532,16 @@ pub(crate) mod tests {
     /// throttles no more; where they shrink 1 °C or not at all, 0.07 and 0.17 points more.
     #[test]
     fn simulation_gpu_heat() {
-        let steep = SimPlant { direct: 0.06, k_p: 0.03, thr_center: 97.0, thr_scale: 1.0, power: true, weak_cuts: true, learned: 3200, ..CALIBRATED };
+        let steep = SimPlant {
+            direct: 0.06,
+            k_p: 0.03,
+            thr_center: 97.0,
+            thr_scale: 1.0,
+            power: true,
+            weak_cuts: true,
+            learned: 3200,
+            ..CALIBRATED
+        };
         for (name, gpu_w, burst) in [
             ("hot, bursts 3 C lower per 100 MHz", -8.0, [300.0, 10.0, 17.0, 3.0]),
             ("hot, bursts 1 C lower per 100 MHz", -8.0, [300.0, 10.0, 17.0, 1.0]),
@@ -2063,7 +2553,10 @@ pub(crate) mod tests {
             let run = |v126: bool| average(8, |seed| simulate(seed, 60, &gpu, session(3500, 2800, 78, 0), SimPlant { burst, v126, ..steep }, false, true));
             let (old, new) = (run(true), run(false));
             eprintln!("{name}\n  12.6.0 {old}\n  now    {new}");
-            assert!(new.mean_t <= old.mean_t + 0.1 && new.writes * 3 <= old.writes * 2 && new.mean_cap >= old.mean_cap, "{name}: {old} -> {new}");
+            assert!(
+                new.mean_t <= old.mean_t + 0.1 && new.writes * 3 <= old.writes * 2 && new.mean_cap >= old.mean_cap,
+                "{name}: {old} -> {new}"
+            );
             if gpu_w > -10.0 {
                 assert!(new.at_floor * 1.5 <= old.at_floor && new.mean_cap > old.mean_cap + 30.0, "{name}: {old} -> {new}");
             }
@@ -2080,16 +2573,21 @@ pub(crate) mod tests {
     /// rare. Recovery must give speed back for a bounded temperature cost.
     #[test]
     fn simulation_speed_recovery() {
-        let flat = SimPlant { direct: 0.3, k_p: 0.2, thr_center: 101.0, ..Default::default() };
+        let flat = SimPlant {
+            direct: 0.3,
+            k_p: 0.2,
+            thr_center: 101.0,
+            ..Default::default()
+        };
         let run = |p: SimPlant, on: bool| average(6, |seed| simulate(seed, 30, &gaming, session(3500, 2800, 78, 0), p, false, on));
         let (off, on) = (run(flat, false), run(flat, true));
-        assert!(!(off.mean_t < 79.5 || on.mean_cap < off.mean_cap + 50.0 || on.mean_t > off.mean_t + 1.0 || on.throttle > off.throttle + 0.01), "off {off:?} | on {on:?}");
+        assert!(
+            !(off.mean_t < 79.5 || on.mean_cap < off.mean_cap + 50.0 || on.mean_t > off.mean_t + 1.0 || on.throttle > off.throttle + 0.01),
+            "off {off:?} | on {on:?}"
+        );
         // Where throttling is common at those temperatures, recovery must not take hold.
         let hot = SimPlant { thr_center: 82.0, ..flat };
         let (off_hot, on_hot) = (run(hot, false), run(hot, true));
         assert!(on_hot.mean_cap <= off_hot.mean_cap + 60.0, "recovery took hold despite throttling: {on_hot:?} vs {off_hot:?}");
     }
-
-
-
 }

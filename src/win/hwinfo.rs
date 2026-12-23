@@ -8,6 +8,7 @@ use crate::policy::sample::SensorSample;
 use crate::policy::game_tools::Tool;
 use crate::policy::sensors::{read_sensors, Fault, SmError};
 use crate::policy::Ms;
+use crate::win::guard_process;
 use crate::win::sys::{errno, from_wide, last_error, wide, Handle};
 use std::path::Path;
 use std::time::Duration;
@@ -17,7 +18,7 @@ use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SW_SHOWMINNOACTIVE, WM_CLOSE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SW_HIDE, SW_SHOWMINNOACTIVE, WM_CLOSE};
 
 /// The lock state the read saw: "missing", "acquired", "abandoned" or "busy".
 pub type MutexState = &'static str;
@@ -237,42 +238,64 @@ fn parent_dir(path: &str) -> String {
     Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// A quiet start never asks the shell to elevate. The user can open the tool
+/// normally, in which case the game scanner will see it without taking ownership.
+pub(super) const START_MANUALLY: &str = "Start manually";
+
 /// Keep the exact process handle from creation. Never reopen by PID to take ownership.
 /// This guard is also used for the two GPU companions.
 #[derive(Default)]
 pub struct Owned {
     process: Option<Handle>,
     pid: u32,
+    // A tray or menu poll can discover an exit before the next game scan.
+    // Keep its evidence until that scan can decide whether to retry.
+    pub(super) exit: Option<(u32, i64, Option<u32>)>,
     /// When this program last started it.
     started: Option<std::time::Instant>,
 }
 
 impl Owned {
-    /// Request a minimized start. Some tools may choose to show their own welcome UI.
+    /// Start in the tray. A PID-scoped startup watch also handles later top-level windows.
     pub fn start(&mut self, tool: Tool, path: &str) -> Result<Option<String>, String> {
+        self.start_with(tool, path, false, false)
+    }
+
+    pub fn start_with(&mut self, tool: Tool, path: &str, retry: bool, quiet: bool) -> Result<Option<String>, String> {
         if self.running() {
             return Err("an owned instance is already running".into());
+        }
+        if retry && quiet {
+            return Err(START_MANUALLY.into());
         }
         if !tool.matches_path(path) || !file_exists(path) {
             return Err(format!("select a local installation of {}", tool.exe()));
         }
+        self.exit = None;
+        let show = if tool == Tool::Afterburner && !quiet { SW_SHOWMINNOACTIVE } else { SW_HIDE };
         unsafe {
             let mut si: STARTUPINFOW = std::mem::zeroed();
             si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
             si.dwFlags = STARTF_USESHOWWINDOW;
-            si.wShowWindow = SW_SHOWMINNOACTIVE as u16;
+            si.wShowWindow = show as u16;
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let mut cmd = wide(&format!("\"{path}\""));
             let dir = wide(&parent_dir(path));
-            if CreateProcessW(wide(path).as_ptr(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, 0, std::ptr::null(), dir.as_ptr(), &si, &mut pi) == 0 {
+            if retry || CreateProcessW(wide(path).as_ptr(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, 0, std::ptr::null(), dir.as_ptr(), &si, &mut pi) == 0 {
                 let e = last_error();
+                if quiet && (e != ERROR_ELEVATION_REQUIRED || !guard_process::elevates_silently()) {
+                    return Err(if e == ERROR_ELEVATION_REQUIRED { START_MANUALLY.into() } else { errno(e) });
+                }
                 // ERROR_ELEVATION_REQUIRED: Windows refuses a direct start for programs whose
                 // manifest or compatibility settings ask for elevation handling (seen on this
                 // laptop with HWiNFO, from an elevated caller). The Windows shell handles those.
-                if e != ERROR_ELEVATION_REQUIRED {
+                if !retry && e != ERROR_ELEVATION_REQUIRED {
                     return Err(errno(e));
                 }
-                let h = shell_start(path).map_err(|err| format!("{}; the Windows shell could not start it either: {err}", errno(e)))?;
+                let h = shell_start(path, show).map_err(|err| {
+                    if retry { format!("Windows shell retry failed: {err}") }
+                    else { format!("{}; the Windows shell could not start it either: {err}", errno(e)) }
+                })?;
                 let pid = GetProcessId(h.0);
                 if pid == 0 || !process_path(pid).eq_ignore_ascii_case(path) {
                     return Err("the shell returned an unverified process, leaving it alone".into());
@@ -298,26 +321,34 @@ impl Owned {
     /// Whether the copy this program started is still running.
     pub fn running(&mut self) -> bool {
         let Some(h) = &self.process else { return false };
-        if unsafe { WaitForSingleObject(h.0, 0) } == WAIT_TIMEOUT {
+        let state = unsafe { WaitForSingleObject(h.0, 0) };
+        if state == WAIT_TIMEOUT {
             return true;
         }
+        let mut code = 0;
+        let status = unsafe { (state == WAIT_OBJECT_0 && GetExitCodeProcess(h.0, &mut code) != 0).then_some(code) };
+        self.exit = Some((self.pid, self.started_secs().unwrap_or(i64::MAX), status));
         self.process = None;
         self.pid = 0;
         false
+    }
+
+    /// The original process must still be alive for every window operation.
+    pub fn live_pid(&mut self) -> Option<u32> {
+        (self.running() && self.pid != 0).then_some(self.pid)
     }
 
     /// Ordinary WM_CLOSE, including hidden tray windows. The retained process handle
     /// and nonzero PID, never a filename or a window title, authorize the request.
     pub fn request_close(&mut self) {
         if !self.running() || self.pid == 0 { return; }
-        unsafe extern "system" fn close_window(h: HWND, pid: LPARAM) -> BOOL {
-            let mut p = 0u32;
-            if GetWindowThreadProcessId(h, &mut p) != 0 && p == pid as u32 {
-                PostMessageW(h, WM_CLOSE, 0, 0);
+        // The companions run elevated and Windows drops messages from this unelevated UI.
+        // shortcut: only where Windows elevates without asking, add a consent path if that changes.
+        if post_close(self.pid) && guard_process::needs_tool_helper() {
+            if let Err(e) = guard_process::tool_request("close", self.pid) {
+                crate::logf!("Game tools: the elevated close request failed: {e}");
             }
-            1
         }
-        unsafe { EnumWindows(Some(close_window), self.pid as LPARAM) };
     }
 
     /// An explicit opt-in fallback. Fail closed on enumeration errors, no window,
@@ -360,9 +391,41 @@ impl Owned {
     }
 }
 
-/// Starts a program through the Windows shell, minimized and without taking focus, and returns
+/// Posts WM_CLOSE to every top-level window of a process. True if Windows denied any.
+fn post_close(pid: u32) -> bool {
+    struct Request { pid: u32, denied: bool }
+    unsafe extern "system" fn close_window(h: HWND, arg: LPARAM) -> BOOL {
+        let request = &mut *(arg as *mut Request);
+        let mut p = 0u32;
+        if GetWindowThreadProcessId(h, &mut p) != 0 && p == request.pid && PostMessageW(h, WM_CLOSE, 0, 0) == 0 {
+            request.denied |= last_error() == ERROR_ACCESS_DENIED;
+        }
+        1
+    }
+    let mut request = Request { pid, denied: false };
+    unsafe { EnumWindows(Some(close_window), (&mut request as *mut Request) as LPARAM) };
+    request.denied
+}
+
+/// The elevated side of a tool request. Accepts only a process of a known companion.
+pub(super) fn tool_worker(action: &str, pid: &str) {
+    let Ok(pid) = pid.parse::<u32>() else { return };
+    let Some(tool) = Tool::from_process(crate::policy::hwinfo_launch::win_base(&process_path(pid))) else { return };
+    let process = Handle::new(unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
+    let mut owned = Owned { process, pid, ..Default::default() };
+    match action {
+        "close" => owned.request_close(),
+        "hide" => super::tray_start::hide_startup(owned, tool),
+        "show" => {
+            super::tray_start::reveal(&mut owned, tool);
+        }
+        _ => {}
+    }
+}
+
+/// Starts a program through the Windows shell with the requested show state and returns
 /// its process handle.
-fn shell_start(path: &str) -> Result<Handle, String> {
+fn shell_start(path: &str, show: i32) -> Result<Handle, String> {
     unsafe {
         let file = wide(path);
         let dir = wide(&parent_dir(path));
@@ -371,7 +434,7 @@ fn shell_start(path: &str) -> Result<Handle, String> {
         info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
         info.lpFile = file.as_ptr();
         info.lpDirectory = dir.as_ptr();
-        info.nShow = SW_SHOWMINNOACTIVE;
+        info.nShow = show;
         if ShellExecuteExW(&mut info) == 0 {
             return Err(errno(last_error()));
         }

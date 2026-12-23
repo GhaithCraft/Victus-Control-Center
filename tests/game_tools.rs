@@ -173,7 +173,9 @@ fn enabled_with_cpu_off_and_with_a_fixed_profile() {
     let en = cfg.game_tools();
     assert!(s.reconcile(0, scan(&["dwm.exe", "editor.exe"]), en, NONE, NONE).is_empty());
     assert_eq!(s.reconcile(5000, scan(&["ACOdyssey.exe"]), en, NONE, NONE), START.map(Launch));
-    assert!(s.reconcile(10_000, scan(&["RDR2.exe", "ACOdyssey.exe"]), en, ALL, ALL).is_empty());
+    assert!(s
+        .reconcile(10_000, scan(&["RDR2.exe", "ACOdyssey.exe"]), en, ALL, ALL)
+        .is_empty());
     assert!(s.reconcile(15_000, scan(&["rdr2.exe", "RDR2.exe"]), en, ALL, ALL).is_empty());
     assert!(s.reconcile(20_000, scan(&["rdr2.exe"]), en, ALL, ALL).is_empty());
     assert!(s.reconcile(25_000, scan(&["MSIAfterburner.exe"]), en, ALL, ALL).is_empty());
@@ -206,4 +208,134 @@ fn tool_controls_have_distinct_click_targets() {
             .any(|(q, a)| *a != action && q.x < r.x + r.w && q.x + q.w > r.x && q.y < r.y + r.h && q.y + q.h > r.y);
         assert!(!other, "{action:?} overlaps another control");
     }
+}
+
+#[test]
+fn afterburner_early_exit_allows_one_retry_during_the_same_game() {
+    use victus::policy::game_tools::MsiStart;
+    let mut session = Session::default();
+    let options = [false, false, true];
+    assert_eq!(session.reconcile(0, Some(20), options, NONE, NONE), vec![Launch(Afterburner)]);
+    let mut startup = MsiStart::Watching { second: false };
+    startup.lost(800, true);
+    assert!(!startup.poll(1000, true, false, None));
+    assert!(startup.poll(5100, true, false, None));
+    session.retry(Afterburner);
+    assert_eq!(
+        session.reconcile(5100, Some(20), options, NONE, NONE),
+        vec![Launch(Afterburner)]
+    );
+    startup.lost(6000, true);
+    for t in [6500, 11000, 20000, 650000] {
+        assert!(!startup.poll(t, true, false, None));
+        assert!(session.reconcile(t, Some(20), options, NONE, NONE).is_empty());
+    }
+    assert_eq!(startup, MsiStart::Failed);
+}
+
+#[test]
+fn afterburner_handoff_game_exit_and_late_manual_close_cancel_retries() {
+    use victus::policy::game_tools::MsiStart;
+    for (eligible, other, time) in [(true, true, 1500), (false, false, 1400), (true, false, 90000)] {
+        let mut startup = MsiStart::Watching { second: false };
+        startup.lost(700, true);
+        assert!(!startup.poll(time, eligible, other, None));
+        assert!(!startup.poll(time + 4500, true, false, None));
+    }
+    let mut active = MsiStart::Watching { second: false };
+    assert!(!active.poll(12000, true, true, Some(12)));
+    assert_eq!(active, MsiStart::Running);
+    active.lost(28000, false);
+    assert!(!active.poll(33000, true, false, None));
+}
+
+#[test]
+fn last_used_frame_limits_and_disabled_omen_switches_survive_upgrade() {
+    let s = Settings::load(Some(
+        r#"{"GameTuning":{"farcry5.exe":{"Fps":100},"rdr2.exe":{"Fps":120}},"OMENWithGames":false,"AfterburnerWithGames":true}"#,
+    ));
+    let again = Settings::load(Some(&s.to_json()));
+    assert!(!again.omen_games && !again.omen_tap && again.afterburner_games);
+    assert_eq!(again.prefs("farcry5.exe").fps, 100);
+    assert_eq!(again.prefs("rdr2.exe").fps, 120);
+}
+
+/// 13.3.1: a switch never looks on while its tool stays closed, and a switched-off tool that
+/// Victus did not start says why it is still open, in both languages.
+#[test]
+fn sensors_switches_explain_their_real_state() {
+    use victus::arabic::{contains_arabic, tr};
+    use victus::draw::{palette::WARM, Cmd};
+    let text_of = |frame: &ui::Frame, wanted: &str| {
+        frame.cmds.iter().find_map(|c| match c {
+            Cmd::Text { text, color, .. } if text == wanted => Some(*color),
+            _ => None,
+        })
+    };
+    let policy = "Off for rdr2.exe: Companion policy is Eco · as needed.";
+    let v = View {
+        afterburner_games: true,
+        rtss_games: false,
+        tool_status: ["Managed", "Already open", "Ready"].map(str::to_string),
+        tool_off: [String::new(), String::new(), policy.to_string()],
+        ..Default::default()
+    };
+    let page = Ui { page: Some(Page::Sensors), ..Default::default() };
+    let en = ui::build(&v, &page);
+    assert_eq!(text_of(&en, policy), Some(WARM));
+    assert_eq!(text_of(&en, "Off. Still open because Victus did not start it; close it yourself."), Some(WARM));
+    assert!(text_of(&en, "Starts in the tray with your games. Keeps your GPU settings.").is_none());
+    let ar = ui::build(&v, &Ui { arabic: true, ..page });
+    let translated = tr(policy);
+    assert!(contains_arabic(&translated) && translated.contains("rdr2.exe") && translated.contains(&tr("Eco · as needed")), "{translated}");
+    assert_eq!(text_of(&ar, &translated), Some(WARM));
+    // Without a policy or a leftover process, the switch keeps its usual help.
+    let plain = View { afterburner_games: true, ..Default::default() };
+    let en = ui::build(&plain, &page);
+    assert!(text_of(&en, "Starts in the tray with your games. Keeps your GPU settings.").is_some());
+    assert!(text_of(&en, "Manual start. Victus leaves this tool to you.").is_some());
+}
+
+#[test]
+fn tuning_page_says_when_rtss_waits_for_missing_fps() {
+    use victus::policy::tuning::Key;
+    let mut prefs = victus::policy::tuning::Preferences::default();
+    prefs.set(Key::Tools, 1);
+    prefs.set(Key::Limit, 1);
+    prefs.set(Key::Capture, 1);
+    let game = || vec![("rdr2.exe".to_string(), String::new())];
+    let v = View { rtss_games: true, tuning: prefs, games: game(), selected_game: Some(0), ..Default::default() };
+    let frame = ui::build(&v, &Ui { page: Some(Page::Tuning), ..Default::default() });
+    let wanted = "RTSS starts for this game only when sensor polls show no FPS (Measure only with Sensor polls only).";
+    assert!(frame.cmds.iter().any(|c| matches!(c, victus::draw::Cmd::Para { text, .. } if text == wanted)));
+    // The default policy keeps the usual waiting note.
+    let v = View { rtss_games: true, games: game(), selected_game: Some(0), ..Default::default() };
+    let frame = ui::build(&v, &Ui { page: Some(Page::Tuning), ..Default::default() });
+    let waiting = "Waiting for this game. Existing RTSS settings return when the session ends.";
+    assert!(frame.cmds.iter().any(|c| matches!(c, victus::draw::Cmd::Para { text, .. } if text == waiting)));
+    let frame = ui::build(&v, &Ui { page: Some(Page::Tuning), ..Default::default() });
+    assert!(!frame.cmds.iter().any(|c| matches!(c, victus::draw::Cmd::Para { text, .. } if text == wanted)));
+}
+
+#[test]
+fn new_messages_are_translated() {
+    use victus::arabic::{contains_arabic, tr};
+    for s in [
+        "Could not save this switch, so it is unchanged. Access is denied.",
+        "Not saved yet. Press Save global or Save for selected game.",
+        "Not saved yet. Press Save. The running game keeps its current profile until it closes.",
+        "Global saved. Applies after the running game closes.",
+        "Global saved. Applies next game session.",
+        "Saved for rdr2.exe. Applies after the running game closes.",
+        "Auto CPU off. Nothing else starts with games.",
+        "Auto CPU off. These have their own switches and still start with games: RTSS, OMEN.",
+        "Auto paused for this game: another program (OMEN or Windows) changed the CPU power settings. Turn Auto off and on to apply again; the next game starts normally.",
+        "rdr2.exe: another program changed the CPU power settings. Turn Auto off and on to apply again.",
+        "OMEN is busy. Change mouse clicks after the current operation finishes.",
+        "OMEN is busy. Try again after the current operation finishes.",
+    ] {
+        assert!(contains_arabic(&tr(s)), "{s} -> {}", tr(s));
+        assert!(!tr(s).contains("Press") && !tr(s).contains("another program"), "{s} -> {}", tr(s));
+    }
+    assert!(tr("Saved for rdr2.exe. Applies after the running game closes.").contains("rdr2.exe"));
 }

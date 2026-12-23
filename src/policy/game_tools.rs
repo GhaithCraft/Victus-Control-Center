@@ -184,3 +184,52 @@ impl Closing {
         }
     }
 }
+
+/// Verify the original Afterburner process while the game is still live.
+/// A single fresh snapshot after the backoff may authorize a shell retry.
+/// Do not adopt a hand-off process or relaunch after a stable run.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum MsiStart {
+    #[default]
+    Idle,
+    Watching {
+        second: bool,
+    },
+    RetryAfter(Ms),
+    Running,
+    Failed,
+}
+
+impl MsiStart {
+    pub fn lost(&mut self, now: Ms, early: bool) {
+        *self = match *self {
+            Self::Watching { second: false } if early => Self::RetryAfter(now + 2500),
+            Self::Watching { .. } if early => Self::Failed,
+            _ => Self::Idle,
+        };
+    }
+
+    /// Called only on a complete game and companion process snapshot.
+    pub fn poll(&mut self, now: Ms, eligible: bool, name_seen: bool, owned_age: Option<i64>) -> bool {
+        if !eligible || (name_seen && owned_age.is_none()) {
+            *self = Self::Idle;
+            return false;
+        }
+        if let Some(age) = owned_age {
+            if age >= 10 && matches!(self, Self::Watching { .. }) {
+                *self = Self::Running;
+            }
+            return false;
+        }
+        if let Self::RetryAfter(due) = *self {
+            if now >= due && now - due <= 15000 {
+                *self = Self::Watching { second: true };
+                return true;
+            }
+            if now > due {
+                *self = Self::Failed;
+            }
+        }
+        false
+    }
+}

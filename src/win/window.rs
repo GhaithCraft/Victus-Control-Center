@@ -10,8 +10,9 @@
 use crate::draw::palette;
 use crate::forms::{self, Field};
 use crate::logf;
+use crate::policy::display_guard::{explains_wake, input_source, Ident, InputSource};
+use crate::policy::game_tools::{Tool, START as COMPANIONS};
 use crate::policy::hwinfo_launch::HwinfoEvent;
-use crate::policy::game_tools::Tool;
 use crate::ui::{self, Act, Btn, Drop, Frame, List, LiveView, Page, Scroller, Tog, Tone, View};
 use crate::win::app::*;
 use crate::win::gdip::Gdip;
@@ -24,26 +25,54 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Power::{RegisterSuspendResumeNotification, UnregisterPowerSettingNotification, UnregisterSuspendResumeNotification, POWERBROADCAST_SETTING};
+use windows_sys::Win32::System::Power::{
+    RegisterSuspendResumeNotification, UnregisterPowerSettingNotification, UnregisterSuspendResumeNotification, POWERBROADCAST_SETTING,
+};
 use windows_sys::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Controls::Dialogs::{CommDlgExtendedError, GetOpenFileNameW, OPENFILENAMEW};
 use windows_sys::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETCUEBANNER, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-use windows_sys::Win32::UI::Input::{GetRawInputData, GetRawInputDeviceInfoW, HRAWINPUT, RAWINPUTHEADER, RIDI_DEVICENAME, RID_HEADER, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
-use crate::policy::display_guard::{explains_wake, input_source, Ident, InputSource};
-use windows_sys::Win32::UI::Shell::{ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, GetRawInputDeviceInfoW, HRAWINPUT, RAWINPUTHEADER, RIDI_DEVICENAME, RID_HEADER, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
+};
+use windows_sys::Win32::UI::Shell::{
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const CLASS: &str = "VictusPointerGuardV11Window";
+use crate::win::language;
+
 pub const WINDOW_TITLE: &str = "Victus Pointer Guard | Control Center";
 const TRAY_MESSAGE: u32 = 0x8001;
+const FOCUS_MESSAGE: u32 = WM_APP + 0x71;
+/// Out-of-context WinEvents arrive on the registering thread. Record the PID
+/// before a second switch can occur, and defer all state and RTSS work.
+unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, event: u32, w: HWND, _: i32, _: i32, _: u32, _: u32) {
+    if event != EVENT_SYSTEM_FOREGROUND {
+        return;
+    }
+    let hwnd = HWND_MAIN.with(Cell::get);
+    if hwnd.is_null() {
+        return;
+    }
+    let mut pid = 0;
+    if !w.is_null() {
+        GetWindowThreadProcessId(w, &mut pid);
+    }
+    PENDING.with(|q| q.borrow_mut().push_back(Event::Foreground((pid != 0).then_some(pid))));
+    PostMessageW(hwnd, FOCUS_MESSAGE, 0, 0);
+}
 const NIN_BALLOONUSERCLICK: u32 = 0x0405; // WM_USER + 5
 const EDIT_ID: usize = 300;
 const MENU_OPEN: usize = 1;
 const MENU_OFF: usize = 2;
 const MENU_WAKE: usize = 3;
 const MENU_EXIT: usize = 4;
+const MENU_TOOL: usize = 20;
 
 /// What the window tells the program.
 #[derive(Debug)]
@@ -71,6 +100,8 @@ pub enum Event {
     /// A notification was clicked (12.8.0).
     BalloonClick,
     TrayCommand(usize),
+    Foreground(Option<u32>),
+    ToolWindow(usize, usize, bool),
     Shown,
     Answer(Then, bool),
     GamePicked(Result<Option<String>, String>),
@@ -139,7 +170,8 @@ pub(crate) fn full_screen_other(hwnd: HWND) -> Option<windows_sys::Win32::Graphi
         }
         let mut class = [0u16; 32];
         let n = GetClassNameW(fg, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
-        if matches!(String::from_utf16_lossy(&class[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        if matches!(String::from_utf16_lossy(&class[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+        {
             return None;
         }
         let m = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
@@ -197,7 +229,9 @@ fn drain() {
                 return;
             }
         }
-        let effects = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|app| std::mem::take(&mut app.effects)))).unwrap_or_default();
+        let effects = APP
+            .with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|app| std::mem::take(&mut app.effects))))
+            .unwrap_or_default();
         if effects.is_empty() {
             break;
         }
@@ -209,6 +243,24 @@ fn drain() {
 }
 
 fn handle(app: &mut App, ev: Event) {
+    if app.center.readonly {
+        match ev {
+            Event::Close | Event::QueryEnd => app.effects.push(Effect::Destroy),
+            Event::Timer(crate::win::center::TIMER) => app.meter_tick(),
+            Event::Act(a) => act(app, a),
+            Event::Down(a) => app.ui.pressed = a,
+            Event::Hover(a) => app.ui.hover = a,
+            Event::Up(a) => {
+                let prev = app.ui.pressed.take();
+                if let Some(a) = a.filter(|a| Some(*a) == prev) {
+                    act(app, a);
+                }
+            }
+            Event::Power(_) => app.center.invalidate(),
+            _ => {}
+        }
+        return;
+    }
     match ev {
         Event::Act(a) => act(app, a),
         Event::Hover(a) => app.ui.hover = a,
@@ -229,7 +281,13 @@ fn handle(app: &mut App, ev: Event) {
             *slot = ((*slot as i64).min(max) + delta as i64).clamp(0, max) as usize;
         }
         Event::Escape => app.ui.open = None,
+        Event::Foreground(pid) => app.foreground_changed(pid),
+        Event::ToolWindow(hook, window, shown) => app.tool_window_event(hook, window, shown),
         Event::Timer(id) => match id {
+            crate::win::omen::TIMER => app.omen_tick(),
+            crate::win::center::TIMER => app.meter_tick(),
+            TIMER_FRAMES => app.frames_tick(),
+            TIMER_TOOL_START => app.tool_start_tick(),
             TIMER_AUTO_CPU => app.auto_cpu_tick(),
             TIMER_TOOL_CLOSE => app.tool_close_tick(),
             TIMER_POLL => app.poll(),
@@ -247,6 +305,7 @@ fn handle(app: &mut App, ev: Event) {
         Event::DeviceChange(notice) => app.on_device_change(notice),
         Event::RawDevice(arrival, h) => app.raw_device_change(arrival, h),
         Event::QueryEnd => {
+            app.omen_exit(false);
             app.close_tools_on_exit(false);
             if let Err(e) = app.finish_auto_session() {
                 logf!("Shutdown CPU recovery pending: {e}");
@@ -285,6 +344,7 @@ fn handle(app: &mut App, ev: Event) {
             MENU_OFF => app.begin(false),
             MENU_WAKE => app.manual_restore(),
             MENU_EXIT => exit(app),
+            id if (MENU_TOOL..MENU_TOOL + COMPANIONS.len()).contains(&id) => app.show_tool(COMPANIONS[id - MENU_TOOL]),
             _ => {}
         },
         Event::Answer(then, yes) => app.answered(then, yes),
@@ -299,27 +359,109 @@ fn exit(app: &mut App) {
         app.alert(format!("Cannot restore CPU profile: {e}"));
         return;
     }
+    app.omen_exit(true);
     app.close_tools_on_exit(true);
     let active = app.active;
     app.stop("exit", active);
     app.effects.push(Effect::Destroy);
 }
 
+fn set_game_cue(edit: HWND) {
+    let cue = wide(&language::display("Or enter name, e.g. game.exe"));
+    if !edit.is_null() {
+        unsafe {
+            SendMessageW(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
+        }
+    }
+}
+
+// Local shortcuts only. No additional global hotkeys or keyboard hooks.
+unsafe fn navigation_key(msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN || GetKeyState(VK_CONTROL as i32) >= 0 || GetKeyState(VK_MENU as i32) < 0 {
+        return false;
+    }
+    let key = msg.wParam as u16;
+    let action = APP.with(|slot| {
+        let app = slot.try_borrow().ok()?;
+        let a = app.as_ref()?;
+        if msg.hwnd != a.hwnd && msg.hwnd != a.edit {
+            return None;
+        }
+        if key == VK_TAB {
+            Some(ui::next_tab(a.ui.page(), a.center.tab, GetKeyState(VK_SHIFT as i32) < 0, a.center.readonly))
+        } else if !a.center.readonly && (VK_1..=VK_5).contains(&key) {
+            ui::section_shortcut((key - VK_1 + 1) as usize)
+        } else {
+            None
+        }
+    });
+    if let Some(a) = action {
+        if msg.lParam & (1 << 30) == 0 {
+            dispatch(Event::Act(a));
+        }
+        true
+    } else {
+        false
+    }
+}
+
 fn act(app: &mut App, a: Act) {
+    if app.center.readonly {
+        match a {
+            Act::Btn(Btn::Center(a)) => app.center_action(a),
+            Act::Btn(Btn::Exit) => app.effects.push(Effect::Destroy),
+            Act::Btn(Btn::Language) => app.ui.arabic = !app.ui.arabic,
+            _ => {}
+        }
+        return;
+    }
     match a {
         Act::Nav(p) => {
+            let previous = app.ui.page();
+            app.ui.hover = None;
             app.ui.page = Some(p);
             app.ui.open = None;
             match p {
+                Page::Games | Page::Tuning | Page::Review | Page::Health if app.selected_game.is_none() => {
+                    let names = app.sorted_games();
+                    app.selected_game = app
+                        .auto_session
+                        .as_ref()
+                        .and_then(|session| names.iter().position(|n| n == &session.game))
+                        .or_else(|| app.reports.iter().rev().find_map(|r| names.iter().position(|n| n == &r.game)))
+                        .or_else(|| (!names.is_empty()).then_some(0));
+                }
+                Page::Profile if previous != Page::Profile => app.edit_selection(),
                 Page::Events => app.load_events(),
                 Page::Cpu if !app.active => app.refresh_thermal(),
                 Page::System => app.check_setup_if_stale(),
                 _ => {}
             }
+            if p == Page::Games {
+                app.reveal_selection();
+            }
         }
         Act::Btn(b) => match b {
+            Btn::Language => {
+                let result = language::toggle();
+                app.ui.arabic = language::arabic();
+                app.ui.hover = None;
+                app.ui.open = None;
+                set_game_cue(app.edit);
+                let title = wide(&language::display(WINDOW_TITLE));
+                unsafe {
+                    SetWindowTextW(app.hwnd, title.as_ptr());
+                }
+                if app.tray_added {
+                    tray(app.hwnd, NIM_MODIFY);
+                }
+                if result.is_err() {
+                    app.alert("The language changed for this session only. Unable to save the preference.");
+                }
+            }
             Btn::Exit => exit(app),
             Btn::RefreshDevices => app.refresh(),
+            Btn::AuthorizeGuard => app.authorize_standby(),
             Btn::Test => app.begin(true),
             Btn::DisplayOff => app.begin(false),
             Btn::Wake => app.manual_restore(),
@@ -327,11 +469,17 @@ fn act(app: &mut App, a: Act) {
             Btn::RemoveGame => app.remove_game(),
             Btn::ResetGames => app.reset_games(),
             Btn::AddGame => app.add_game_name(),
-            Btn::EditGame | Btn::SaveGlobal | Btn::LoadGlobal | Btn::LoadGame | Btn::SaveGame | Btn::ClearGame => app.auto_profile_command(b),
+            Btn::FarCryPreset => app.toggle_fc5(),
+            Btn::Center(a) => app.center_action(a),
+            Btn::EditGame | Btn::SaveGlobal | Btn::LoadGlobal | Btn::LoadGame | Btn::SaveGame | Btn::ClearGame => {
+                app.profile_action(b)
+            }
             Btn::Preset(k) => app.thermal_command(Some(k as usize)),
             Btn::ThermalRefresh => app.thermal_command(None),
             Btn::ChooseHwinfo => app.effects.push(Effect::PickHwinfo),
             Btn::TestHwinfo => app.hwinfo_test_command(),
+            Btn::CheckOmen => app.omen_action(false),
+            Btn::TestOmen => app.omen_action(true),
             Btn::RescanTools => app.rescan_tools(),
             Btn::CheckSensors => app.hwinfo_check_command(),
             Btn::CheckSetup => app.check_setup(),
@@ -344,25 +492,34 @@ fn act(app: &mut App, a: Act) {
             }
         },
         Act::Toggle(t) => match t {
-            Tog::KeepAwake => {
-                app.saved.keep_awake = !app.saved.keep_awake;
-                app.sleep_options_changed();
-            }
-            Tog::WakeShortcut => {
-                // Applies from the next guard.
-                app.saved.wake_shortcut_only = !app.saved.wake_shortcut_only;
-                let _ = app.save_settings();
-            }
+            Tog::KeepAwake => app.toggle_saved(|s| &mut s.keep_awake, true),
+            // Applies from the next guard.
+            Tog::WakeShortcut => app.toggle_saved(|s| &mut s.wake_shortcut_only, false),
             Tog::AutoSleep => {
-                app.saved.auto_sleep = !app.saved.auto_sleep;
-                app.sleep_options_changed();
+                app.toggle_saved(|s| &mut s.auto_sleep, true);
+                app.authorize_standby();
             }
+            Tog::Omen => app.toggle_omen(),
+            Tog::OmenTap => app.toggle_omen_tap(),
             Tog::AutoCpu => app.toggle_auto_cpu(),
             Tog::Afterburner => app.toggle_companion(Tool::Afterburner),
             Tog::Rtss => app.toggle_companion(Tool::Rtss),
             Tog::EndHidden => app.toggle_hidden_close(),
-            Tog::Notifications => app.form.notifications = !app.form.notifications,
-            Tog::Adaptive => app.form.adaptive = !app.form.adaptive,
+            Tog::QuietStart => {
+                if app.omen_busy() {
+                    app.sensor_status("OMEN is busy. Change Quiet start when it finishes.");
+                } else {
+                    app.toggle_saved(|s| &mut s.quiet_start, false);
+                }
+            }
+            Tog::Notifications => {
+                app.form.notifications = !app.form.notifications;
+                app.auto_preview();
+            }
+            Tog::Adaptive => {
+                app.form.adaptive = !app.form.adaptive;
+                app.auto_preview();
+            }
         },
         Act::Open(d) => {
             if app.ui.open == Some(d) {
@@ -373,6 +530,10 @@ fn act(app: &mut App, a: Act) {
                     Drop::Field(Field::HwinfoStart) => app.saved.hwinfo_start.max(0) as usize,
                     Drop::Field(f) => app.form.get(f),
                     Drop::Game => app.selected_game.unwrap_or(0),
+                    Drop::Tuning(k) => app
+                        .selected_game
+                        .and_then(|id| app.sorted_games().get(id).map(|name| app.saved.prefs(name).index(k)))
+                        .unwrap_or(0),
                 };
                 app.ui.drop_scroll = current.saturating_sub(3);
             }
@@ -385,7 +546,13 @@ fn act(app: &mut App, a: Act) {
                     app.form.set(f, i);
                     app.auto_preview();
                 }
-                Drop::Game => app.selected_game = Some(i),
+                Drop::Game => {
+                    app.selected_game = Some(i);
+                    if app.ui.page() == Page::Profile {
+                        app.edit_selection();
+                    }
+                }
+                Drop::Tuning(k) => app.tuning_pick(k, i),
             }
         }
         Act::Row(List::Games, i) => app.selected_game = Some(i),
@@ -414,11 +581,18 @@ fn view_of(a: &App) -> View {
         ("Ready", Tone::Good)
     };
     let selected = a.selected_game.and_then(|i| names.get(i));
+    let summary = |config: &crate::policy::auto_profile::AutoProfileConfig| {
+        let mut effective = *config;
+        if a.saved.center.managed() {
+            effective.restore_previous = true;
+        }
+        forms::profile_summary(&effective)
+    };
     let selected_note = match selected {
         None => "Select a game in the list to see which profile it uses.".to_string(),
         Some(n) => match a.saved.game_profiles.get(n) {
-            Some(c) => format!("Has its own profile: {}", forms::profile_summary(c)),
-            None => format!("Uses the global profile: {}", forms::profile_summary(&a.saved.auto_profile)),
+            Some(c) => format!("Has its own profile: {}", summary(c)),
+            None => format!("Uses the global profile: {}", summary(&a.saved.auto_profile)),
         },
     };
     let selected_report = selected
@@ -444,7 +618,7 @@ fn view_of(a: &App) -> View {
     let (cap, cap_note) = a.cap_text();
     let (own, own_note) = own_use_text(a);
     let game = a.auto_session.as_ref().map(|s| s.game.as_str()).unwrap_or_else(|| a.tools.game());
-    let fallback = l.tool_fps.as_ref().filter(|(name, _)| name == game).map(|(_,fps)| *fps);
+    let fallback = l.tool_fps.as_ref().filter(|(name, _)| name == game).map(|(_, fps)| *fps);
     let live = LiveView {
         now: l.now,
         points: l.points.iter().copied().collect(),
@@ -472,12 +646,25 @@ fn view_of(a: &App) -> View {
         keep_awake: a.saved.keep_awake,
         wake_shortcut: a.saved.wake_shortcut_only,
         auto_sleep: a.saved.auto_sleep,
+        standby_ready: a.standby.is_some(),
+        control_mode: a.saved.center.mode,
+        profile_game: a.profile_game.clone(),
+        profile_dirty: a.form != a.profile_base,
         hotkeys_ok: a.hot_ok,
         auto_cpu: a.saved.auto_cpu,
+        omen_games: a.saved.omen_games,
+        omen_tap: a.saved.omen_tap,
+        omen_game: a.omen.game.clone(),
+        omen_note: a.omen.note.clone(),
+        omen_last: a.omen.last.clone(),
+        omen_busy: a.omen.busy,
+        omen_warning: a.omen.warning,
+        omen_sync: a.omen.sync_button(),
         auto_message: a.auto_message.clone(),
         sensor_status: a.sensor_status.clone(),
         session,
         games: forms::game_captions(&names, &a.saved.game_profiles),
+        game_icons: a.game_icons.clone(),
         game_count: forms::game_count(names.len()),
         selected_game: a.selected_game.filter(|&i| i < names.len()),
         selected_note,
@@ -490,12 +677,18 @@ fn view_of(a: &App) -> View {
         thermal_text: a.thermal_text.clone(),
         preset: a.preset,
         processor: format!("Processor: {}", a.types.describe()),
-        hwinfo_path: if a.tools.path(Tool::Hwinfo).is_empty() { a.saved.hwinfo_path.clone() } else { a.tools.path(Tool::Hwinfo).to_string() },
+        hwinfo_path: if a.tools.path(Tool::Hwinfo).is_empty() {
+            a.saved.hwinfo_path.clone()
+        } else {
+            a.tools.path(Tool::Hwinfo).to_string()
+        },
         tool_status: crate::policy::game_tools::START.map(|t| a.tools.status(t).into()),
         tool_note: if a.uses_game_tools() { a.tools.note() } else { "Game tools off".into() },
+        tool_off: tool_off(a),
         afterburner_games: a.saved.afterburner_games,
         rtss_games: a.saved.rtss_games,
         end_hidden_tools: a.saved.end_hidden_tools,
+        quiet_start: a.saved.quiet_start,
         hwinfo_note: hwinfo_note(a),
         hwinfo_start: a.saved.hwinfo_start.max(0) as usize,
         check_note: if a.check_note.is_empty() { "Not checked since the program started.".into() } else { a.check_note.clone() },
@@ -507,9 +700,41 @@ fn view_of(a: &App) -> View {
         own_use: own,
         own_note,
         health: health_of(a, &names),
+        fc5_backup: a.saved.fc5_backup.is_some(),
+        center: a.center_panel(),
+        tuning: selected.map(|n| a.saved.prefs(n)).unwrap_or_default(),
+        tune_status: if selected == Some(&a.tune.status_game) || a.tune.status.starts_with("RTSS restore pending") {
+            a.tune.status.clone()
+        } else {
+            String::new()
+        },
+        review: if a.ui.page() == Page::Review {
+            crate::policy::tuning::review(&a.reports, selected.map(|s| s.as_str()).unwrap_or(""), crate::win::sys::utc_offset_min())
+        } else {
+            Default::default()
+        },
         live,
         events: a.events.clone(),
     }
+}
+
+/// A tool switched on in Sensors that the running game's Companion policy keeps closed: say
+/// so beside its switch, instead of showing a switch that is on while nothing starts.
+fn tool_off(a: &App) -> [String; 3] {
+    let game = a.tools.game().to_string();
+    let global = a.saved.game_tools();
+    if game.is_empty() {
+        return Default::default();
+    }
+    let planned = a.planned_tools(&game);
+    let policy = a.active_preferences(&game).label(crate::policy::tuning::Key::Tools);
+    crate::policy::game_tools::START.map(|t| {
+        if global[t.i()] && !planned[t.i()] {
+            format!("Off for {game}: Companion policy is {policy}.")
+        } else {
+            String::new()
+        }
+    })
 }
 
 /// The Health page for the selected game, else the game of the last session; worked out only
@@ -518,7 +743,8 @@ fn health_of(a: &App, names: &[String]) -> crate::policy::health::Health {
     if a.ui.page() != Page::Health {
         return Default::default();
     }
-    let game = a.selected_game.and_then(|i| names.get(i).cloned()).or_else(|| a.reports.last().map(|r| r.game.clone())).unwrap_or_default();
+    let game =
+        a.selected_game.and_then(|i| names.get(i).cloned()).or_else(|| a.reports.last().map(|r| r.game.clone())).unwrap_or_default();
     crate::policy::health::health(&a.reports, &game, crate::win::sys::utc_offset_min())
 }
 
@@ -534,7 +760,16 @@ fn own_use_text(a: &App) -> (String, String) {
         .reports
         .iter()
         .rev()
-        .find_map(|r| r.own_cpu.map(|c| format!("During the last game session ({}, {}): {} of the CPU. ", r.game, crate::policy::session_report::duration(r.seconds), crate::policy::setup_check::cpu_share(c))))
+        .find_map(|r| {
+            r.own_cpu.map(|c| {
+                format!(
+                    "During the last game session ({}, {}): {} of the CPU. ",
+                    r.game,
+                    crate::policy::session_report::duration(r.seconds),
+                    crate::policy::setup_check::cpu_share(c)
+                )
+            })
+        })
         .unwrap_or_default();
     (
         crate::policy::setup_check::own_use(cpu, run, cpus, private),
@@ -589,7 +824,7 @@ fn tray(hwnd: HWND, op: u32) -> bool {
         d.uCallbackMessage = TRAY_MESSAGE;
         let icon = TRAY_ICON.with(|i| i.get());
         d.hIcon = if icon.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { icon };
-        copy_wide(&mut d.szTip, "Victus Control Center | Ctrl+Alt+F9 toggle / F12 restore");
+        copy_wide(&mut d.szTip, &language::display("Victus Control Center | Ctrl+Alt+F9 toggle / F12 restore"));
         Shell_NotifyIconW(op, &d) != 0
     }
 }
@@ -615,6 +850,10 @@ fn show_balloon(app: &mut App, kind: &str, title: &str, body: &str) {
 }
 
 fn notify(app: &mut App, kind: &str, title: &str, body: &str, flags: u32) {
+    if app.saved.quiet_start && kind != "Protection notification" {
+        // The caller records profile, setup, health and library events locally.
+        return;
+    }
     app.games_balloon = kind == "Game notification";
     tray_ready(app);
     if !app.tray_added {
@@ -628,8 +867,8 @@ fn notify(app: &mut App, kind: &str, title: &str, body: &str, flags: u32) {
         d.uID = 1;
         d.uFlags = NIF_INFO;
         d.dwInfoFlags = flags;
-        copy_wide(&mut d.szInfo, body);
-        copy_wide(&mut d.szInfoTitle, title);
+        copy_wide(&mut d.szInfo, &language::display(body));
+        copy_wide(&mut d.szInfoTitle, &language::display(title));
         if Shell_NotifyIconW(NIM_MODIFY, &d) == 0 {
             logf!("{kind}: Shell_NotifyIconW rejected message");
         }
@@ -688,7 +927,7 @@ fn hide_window(app: &mut App) {
     if app.tray_added {
         unsafe { ShowWindow(app.hwnd, SW_HIDE) };
     } else {
-        unsafe { ShowWindow(app.hwnd, SW_MINIMIZE) };
+        unsafe { ShowWindow(app.hwnd, SW_SHOWMINNOACTIVE) };
         app.tray_fallback = true;
     }
 }
@@ -716,7 +955,11 @@ fn tray_ready(app: &mut App) {
     app.kill_timer(TIMER_TRAY);
     let waited = app.tray_fallback && unsafe { IsIconic(app.hwnd) } != 0;
     if app.tray_tries > 0 {
-        logf!("Notification area icon added after {} tries{}", app.tray_tries, if waited { "; the closed window moved there from the taskbar" } else { "" });
+        logf!(
+            "Notification area icon added after {} tries{}",
+            app.tray_tries,
+            if waited { "; the closed window moved there from the taskbar" } else { "" }
+        );
     }
     if waited {
         unsafe { ShowWindow(app.hwnd, SW_HIDE) };
@@ -728,8 +971,8 @@ fn tray_ready(app: &mut App) {
 
 fn message_box(text: &str, title: &str, flags: u32) -> i32 {
     let hwnd = HWND_MAIN.with(|h| h.get());
-    let (t, c) = (wide(text), wide(title));
-    unsafe { MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), flags) }
+    let (t, c) = (wide(&language::display(text)), wide(&language::display(title)));
+    unsafe { MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), language::flags(flags)) }
 }
 
 fn pick_file(title: &str, filter: &[(&str, &str)], initial_dir: Option<String>) -> Result<Option<String>, String> {
@@ -737,11 +980,11 @@ fn pick_file(title: &str, filter: &[(&str, &str)], initial_dir: Option<String>) 
     let mut buf = vec![0u16; 32768];
     let mut f: Vec<u16> = Vec::new();
     for (name, pattern) in filter {
-        f.extend(name.encode_utf16().chain(Some(0)));
+        f.extend(language::display(name).encode_utf16().chain(Some(0)));
         f.extend(pattern.encode_utf16().chain(Some(0)));
     }
     f.push(0);
-    let title = wide(title);
+    let title = wide(&language::display(title));
     let dir = initial_dir.map(|d| wide(&d));
     unsafe {
         let mut o: OPENFILENAMEW = zeroed();
@@ -788,11 +1031,14 @@ fn run_effect(e: Effect) {
                 a.try_borrow().ok().and_then(|g| {
                     g.as_ref().and_then(|app| {
                         let p = std::path::Path::new(&app.saved.hwinfo_path);
-                        p.parent().filter(|d| !app.saved.hwinfo_path.is_empty() && d.is_dir()).map(|d| d.to_string_lossy().into_owned())
+                        p.parent()
+                            .filter(|d| !app.saved.hwinfo_path.is_empty() && d.is_dir())
+                            .map(|d| d.to_string_lossy().into_owned())
                     })
                 })
             });
-            let r = pick_file("Select HWiNFO64.exe", &[("HWiNFO (HWiNFO64.exe)", "HWiNFO*.exe"), ("All programs (*.exe)", "*.exe")], dir);
+            let r =
+                pick_file("Select HWiNFO64.exe", &[("HWiNFO (HWiNFO64.exe)", "HWiNFO*.exe"), ("All programs (*.exe)", "*.exe")], dir);
             dispatch(Event::HwinfoPicked(r));
         }
         Effect::Open(path, fallback) => {
@@ -816,17 +1062,36 @@ fn tray_menu(hwnd: HWND) {
             return;
         }
         for (id, label) in [(MENU_OPEN, "Open Control Center"), (MENU_OFF, "Turn display off"), (MENU_WAKE, "Wake / restore")] {
-            let l = wide(label);
+            let l = wide(&language::display(label));
             AppendMenuW(m, MF_STRING, id, l.as_ptr());
         }
+        let managed =
+            APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|app| app.tools.menu_tools()))).unwrap_or_default();
+        if managed.contains(&true) {
+            AppendMenuW(m, MF_SEPARATOR, 0, null());
+            for t in COMPANIONS {
+                if managed[t.i()] {
+                    let title = wide(&language::display(&format!("Show {}", t.name())));
+                    AppendMenuW(m, MF_STRING, MENU_TOOL + t.i(), title.as_ptr());
+                }
+            }
+        }
         AppendMenuW(m, MF_SEPARATOR, 0, null());
-        let l = wide("Exit completely");
+        let l = wide(&language::display("Exit completely"));
         AppendMenuW(m, MF_STRING, MENU_EXIT, l.as_ptr());
         SetMenuDefaultItem(m, MENU_OPEN as u32, 0);
         let mut pt: POINT = zeroed();
         GetCursorPos(&mut pt);
         SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, null());
+        let cmd = TrackPopupMenu(
+            m,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY | if language::arabic() { TPM_LAYOUTRTL } else { 0 },
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            null(),
+        );
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(m);
         if cmd > 0 {
@@ -1016,7 +1281,15 @@ unsafe fn place_edit(g: &mut Gfx, edit: HWND, r: Option<crate::draw::Rect>) {
     g.edit_rect = want;
     match want {
         Some(r) => {
-            SetWindowPos(edit, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SetWindowPos(
+                edit,
+                null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
         }
         None => {
             ShowWindow(edit, SW_HIDE);
@@ -1108,6 +1381,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return 0;
     }
     match msg {
+        FOCUS_MESSAGE => {
+            drain();
+            0
+        }
         TRAY_MESSAGE => {
             match lp as u32 {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => dispatch(Event::TrayOpen),
@@ -1131,9 +1408,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => {
             let (x, y) = to_logical(lp);
             let a = hit(x, y);
-            let track = GFX.with(|g| g.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|g| !std::mem::replace(&mut g.tracking, true)))).unwrap_or(false);
+            let track = GFX
+                .with(|g| g.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|g| !std::mem::replace(&mut g.tracking, true))))
+                .unwrap_or(false);
             if track {
-                let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                let mut t = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
                 TrackMouseEvent(&mut t);
             }
             let current = APP.with(|a| a.try_borrow().ok().and_then(|g| g.as_ref().map(|app| app.ui.hover)));
@@ -1176,7 +1460,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let mut pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
             ScreenToClient(hwnd, &mut pt);
             let (x, y) = to_logical(((pt.y as u32 & 0xFFFF) << 16 | (pt.x as u32 & 0xFFFF)) as LPARAM);
-            let s = GFX.with(|g| g.try_borrow().ok().and_then(|g| g.as_ref().and_then(|g| g.frame.as_ref().and_then(|f| f.scroller(x, y)))));
+            let s = GFX
+                .with(|g| g.try_borrow().ok().and_then(|g| g.as_ref().and_then(|g| g.frame.as_ref().and_then(|f| f.scroller(x, y)))));
             if let Some(s) = s {
                 let notches = ((wp >> 16) & 0xFFFF) as i16 as i32 / 120;
                 if notches != 0 {
@@ -1188,7 +1473,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_INPUT => {
             let mut header: RAWINPUTHEADER = zeroed();
             let mut size = size_of::<RAWINPUTHEADER>() as u32;
-            let n = GetRawInputData(lp as HRAWINPUT, RID_HEADER, (&mut header as *mut RAWINPUTHEADER).cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32);
+            let n = GetRawInputData(
+                lp as HRAWINPUT,
+                RID_HEADER,
+                (&mut header as *mut RAWINPUTHEADER).cast(),
+                &mut size,
+                size_of::<RAWINPUTHEADER>() as u32,
+            );
             if n == size_of::<RAWINPUTHEADER>() as u32 {
                 raw_input(header.dwType, header.hDevice);
             }
@@ -1382,8 +1673,21 @@ pub fn run(mut app: App, auto_start: bool) {
             MessageBoxW(null_mut(), t.as_ptr(), c.as_ptr(), MB_ICONWARNING);
             return;
         }
-        let title = wide(WINDOW_TITLE);
-        let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), STYLE, CW_USEDEFAULT, CW_USEDEFAULT, 1160, 720, null_mut(), null_mut(), instance, null());
+        let title = wide(&language::display(WINDOW_TITLE));
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            STYLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1160,
+            720,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
         if hwnd.is_null() {
             let (t, c) = (wide("Window creation failed"), wide(TITLE));
             MessageBoxW(null_mut(), t.as_ptr(), c.as_ptr(), MB_ICONWARNING);
@@ -1397,16 +1701,70 @@ pub fn run(mut app: App, auto_start: bool) {
         let edit_class = wide("EDIT");
         let empty = wide("");
         // ES_AUTOHSCROLL, no border: the scene draws the box.
-        let edit = CreateWindowExW(0, edit_class.as_ptr(), empty.as_ptr(), WS_CHILD | WS_TABSTOP | 0x80, 0, 0, 10, 10, hwnd, EDIT_ID as HMENU, instance, null());
+        let edit = CreateWindowExW(
+            0,
+            edit_class.as_ptr(),
+            empty.as_ptr(),
+            WS_CHILD | WS_TABSTOP | 0x80,
+            0,
+            0,
+            10,
+            10,
+            hwnd,
+            EDIT_ID as HMENU,
+            instance,
+            null(),
+        );
         if !edit.is_null() {
             SendMessageW(edit, EM_LIMITTEXT, 259, 0);
-            let cue = wide("Or enter name, e.g. game.exe");
-            SendMessageW(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
+            set_game_cue(edit);
         }
-        GFX.with(|g| *g.borrow_mut() = Some(Gfx { gdip, frame: None, transform: (1.0, 0.0, 0.0), painted: None, edit_font: null_mut(), edit_font_px: 0, edit_rect: None, tracking: false }));
+        GFX.with(|g| {
+            *g.borrow_mut() = Some(Gfx {
+                gdip,
+                frame: None,
+                transform: (1.0, 0.0, 0.0),
+                painted: None,
+                edit_font: null_mut(),
+                edit_font_px: 0,
+                edit_rect: None,
+                tracking: false,
+            })
+        });
         app.hwnd = hwnd;
         app.edit = edit;
 
+        if app.center.readonly {
+            app.load_games();
+            app.ui.page = Some(Page::Center);
+            app.open_meter();
+            APP.with(|a| *a.borrow_mut() = Some(app));
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+            UpdateWindow(hwnd);
+            let mut msg: MSG = zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                if navigation_key(&msg) {
+                    continue;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            APP.with(|a| a.borrow_mut().take());
+            return;
+        }
+        // Include our own process so opening Victus counts as leaving the game.
+        let focus_hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(on_foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        if focus_hook.is_null() {
+            logf!("Foreground notification unavailable. Game focus will be checked by the workload timer.");
+        }
         // As Go's main, in the same order.
         app.refresh_thermal();
         app.load_games();
@@ -1458,13 +1816,21 @@ pub fn run(mut app: App, auto_start: bool) {
             UpdateWindow(hwnd);
         }
         dispatch_with(|app| {
-            app.hwinfo_act(HwinfoEvent::AppStart);
+            if app.saved.center.mode != crate::policy::center::Mode::Safe {
+                app.hwinfo_act(HwinfoEvent::AppStart);
+            }
+            app.configure_standby();
             app.locate_tools();
+            app.restore_limit();
+            app.open_meter();
             app.auto_cpu_tick();
         });
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if navigation_key(&msg) {
+                continue;
+            }
             if msg.hwnd == edit && msg.message == WM_KEYDOWN && msg.wParam as u16 == VK_RETURN {
                 dispatch(Event::Act(Act::Btn(Btn::AddGame)));
                 continue;
@@ -1476,9 +1842,16 @@ pub fn run(mut app: App, auto_start: bool) {
             DispatchMessageW(&msg);
         }
 
+        if !focus_hook.is_null() {
+            UnhookWinEvent(focus_hook);
+        }
+        HWND_MAIN.with(|h| h.set(null_mut()));
         // Shutdown, as Go's main after its message loop.
         let app = APP.with(|a| a.borrow_mut().take());
-        if let Some(app) = app {
+        if let Some(mut app) = app {
+            if app.tune.pending {
+                app.restore_limit();
+            }
             if app.active {
                 let _ = std::fs::write(app.session_dir.join("release"), "release");
             }
@@ -1521,5 +1894,65 @@ fn dispatch_with(f: impl FnOnce(&mut App)) {
     });
     if ran {
         drain();
+    }
+}
+
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+    use crate::settings::Settings;
+
+    fn fixture() -> App {
+        let mut saved = Settings { game_names: "a.exe,b.exe".into(), ..Default::default() };
+        let mut custom = saved.auto_profile;
+        custom.cap = 3400;
+        saved.game_profiles.insert("b.exe".into(), custom);
+        let mut app = App::new(saved, Default::default());
+        app.load_games();
+        app
+    }
+
+    #[test]
+    fn switching_profiles_preserves_drafts_without_writing_settings() {
+        let mut a = fixture();
+        let before = a.saved.to_json();
+        act(&mut a, Act::Nav(Page::Games));
+        assert_eq!(a.selected_game, Some(0));
+        act(&mut a, Act::Btn(Btn::EditGame));
+        assert_eq!(a.profile_game.as_deref(), Some("a.exe"));
+        act(&mut a, Act::Toggle(Tog::Notifications));
+        let draft = a.form;
+        assert_ne!(draft, a.profile_base);
+        act(&mut a, Act::Pick(Drop::Game, 1));
+        assert_eq!(a.profile_game.as_deref(), Some("b.exe"));
+        assert_eq!(a.form.read().unwrap().cap, 3400);
+        assert_eq!(a.form, a.profile_base);
+        act(&mut a, Act::Nav(Page::Games));
+        act(&mut a, Act::Row(List::Games, 0));
+        act(&mut a, Act::Nav(Page::Profile));
+        assert_eq!(a.form, draft);
+        act(&mut a, Act::Btn(Btn::LoadGame));
+        assert!(matches!(a.effects.pop(), Some(Effect::Ask(_, _, _, Then::Profile(Btn::LoadGame, _, _)))));
+        act(&mut a, Act::Btn(Btn::SaveGlobal));
+        assert!(matches!(a.effects.pop(), Some(Effect::Ask(_, _, _, Then::Profile(Btn::SaveGlobal, _, _)))));
+        act(&mut a, Act::Btn(Btn::LoadGlobal));
+        assert_eq!(a.profile_game, None);
+        act(&mut a, Act::Btn(Btn::SaveGame));
+        assert!(matches!(a.effects.pop(), Some(Effect::Ask(_, _, _, Then::Profile(Btn::SaveGame, _, _)))));
+        assert_eq!(before, a.saved.to_json());
+    }
+
+    #[test]
+    fn monitor_tabs_work_from_outside_the_monitor_and_cancel_popups() {
+        use crate::policy::center::Action;
+        let mut a = fixture();
+        for (i, tab) in [Action::Overview, Action::Device, Action::Analysis, Action::Diagnostics].into_iter().enumerate() {
+            a.ui.page = Some(Page::Profile);
+            a.ui.open = Some(Drop::Game);
+            act(&mut a, Act::Btn(Btn::Center(tab)));
+            assert_eq!(a.ui.page(), Page::Center);
+            assert_eq!(a.center.tab, i as u8);
+            assert_eq!(a.ui.open, None);
+        }
     }
 }

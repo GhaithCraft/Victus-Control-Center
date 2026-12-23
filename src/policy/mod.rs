@@ -10,6 +10,11 @@ pub mod display_guard;
 pub mod display_timeout;
 pub mod game_finder;
 pub mod game_tools;
+pub mod omen;
+pub mod omen_tiles;
+pub mod omen_fans;
+pub mod omen_fan_pixels;
+pub mod tray_start;
 pub mod input_lock;
 #[cfg(test)]
 pub(crate) mod gorand;
@@ -17,6 +22,11 @@ pub mod guard_health;
 pub mod hwinfo_check;
 pub mod hwinfo_launch;
 pub mod performance;
+pub mod tuning;
+pub mod governor;
+pub mod activity;
+pub mod limiter;
+pub mod frame_stream;
 pub mod power;
 pub mod protected;
 pub mod rtss;
@@ -84,3 +94,5 @@ mod time_tests {
         assert_eq!(format_datetime(1_800_000_000_000, -330), "2027-01-15 02:30:00 -0530");
     }
 }
+
+pub mod center;

@@ -2,27 +2,31 @@
 //! clickable areas. Platform-neutral: tested and previewed on any system; Windows only draws
 //! the commands, places one text box (the game name) and maps the mouse back.
 //!
-//! Every control of the Go program (11.11.3) is here, grouped by page:
-//! Overview, Sleep guard (panel 01), Games (02), Game profile (04 + 05), CPU power (03),
-//! Sensors (HWiNFO, checks, calibration), System (the setup check, 12.1.0), Health (what games
-//! cost the laptop, 12.2.0) and Events (events.log).
+//! The five sections and their tabs share a single route table in ui/navigation.rs.
 
 use crate::draw::palette::*;
-use crate::draw::{icon, rect, Align, Cmd, Color, Rect, GAUGE_MAX, GAUGE_MIN, GAUGE_START, GAUGE_SWEEP, ICON};
+use crate::draw::{cut, icon, rect, Align, Cmd, Color, Rect, GAUGE_MAX, GAUGE_MIN, GAUGE_START, GAUGE_SWEEP, ICON};
 use crate::forms::{Field, ProfileForm, PRESETS};
 use crate::policy::cpu_topology::CoreTypes;
 use crate::policy::health::{Health, Mark};
 use crate::policy::setup_check::{row, Baseline, Fact, Status};
 
+mod center;
+mod library;
+mod navigation;
+pub use library::VISIBLE_GAMES;
+mod artwork;
+use navigation::{header, sidebar};
+pub use navigation::{next_tab, section_shortcut};
 pub const WIDTH: f32 = 1160.0;
 pub const HEIGHT: f32 = 720.0;
 
-const SIDE: Color = Color::hex(0x0C1117);
-const CONTROL: Color = Color::hex(0x19222D);
-const CONTROL_HOVER: Color = Color::hex(0x223040);
-const LINE: Color = Color::hex(0x263243);
-const BODY: Color = Color::hex(0xB8C2CE);
-const INK: Color = Color::hex(0x061018);
+const SIDE: Color = Color::hex(0x0A0D18);
+const CONTROL: Color = Color::hex(0x1A2138);
+const CONTROL_HOVER: Color = Color::hex(0x263154);
+const LINE: Color = Color::hex(0x2B3558);
+const BODY: Color = Color::hex(0xC4CEE4);
+const INK: Color = Color::hex(0x061222);
 
 /// Left edge and width of the page area.
 const X0: f32 = 236.0;
@@ -31,9 +35,13 @@ const CW: f32 = 904.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Page {
     Overview,
+    Center,
     Guard,
     Games,
     Profile,
+    Tuning,
+    Omen,
+    Review,
     Health,
     Cpu,
     Sensors,
@@ -41,15 +49,33 @@ pub enum Page {
     Events,
 }
 
-pub const PAGES: [Page; 9] = [Page::Overview, Page::Guard, Page::Games, Page::Profile, Page::Health, Page::Cpu, Page::Sensors, Page::System, Page::Events];
+pub const PAGES: [Page; 13] = [
+    Page::Overview,
+    Page::Center,
+    Page::Guard,
+    Page::Games,
+    Page::Profile,
+    Page::Tuning,
+    Page::Omen,
+    Page::Review,
+    Page::Health,
+    Page::Cpu,
+    Page::Sensors,
+    Page::System,
+    Page::Events,
+];
 
 impl Page {
     pub fn title(self) -> &'static str {
         match self {
             Page::Overview => "Overview",
+            Page::Center => "Activity",
             Page::Guard => "Sleep guard",
-            Page::Games => "Games",
+            Page::Games => "Library",
             Page::Profile => "Game profile",
+            Page::Tuning => "Game tuning",
+            Page::Omen => "OMEN Gaming Hub",
+            Page::Review => "Session review",
             Page::Health => "Health",
             Page::Cpu => "CPU power",
             Page::Sensors => "Sensors",
@@ -57,26 +83,16 @@ impl Page {
             Page::Events => "Events",
         }
     }
-    fn subtitle(self) -> &'static str {
-        match self {
-            Page::Overview => "Protection, CPU power and live readings at a glance",
-            Page::Guard => "USB mice are switched off while the display is off or Windows sleeps",
-            Page::Games => "Your games, and the automatic CPU profile while one runs",
-            Page::Profile => "What Auto applies while a listed game runs",
-            Page::Health => "What your games cost the laptop: comfort, the GPU, cooling over time, the battery",
-            Page::Cpu => "Manual CPU profiles in the Windows Balanced plan",
-            Page::Sensors => "Manage tools for listed games and check your temperature readings",
-            Page::System => "Checks your Windows and GPU setup against the one you saved; changes nothing",
-            Page::Events => "What the program did (events.log), newest last",
-        }
-    }
 }
 
 /// Buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Btn {
+    Center(crate::policy::center::Action),
+    Language,
     Exit,
     RefreshDevices,
+    AuthorizeGuard,
     Test,
     DisplayOff,
     Wake,
@@ -90,10 +106,13 @@ pub enum Btn {
     LoadGame,
     SaveGame,
     ClearGame,
+    FarCryPreset,
     Preset(u8),
     ThermalRefresh,
     ChooseHwinfo,
     TestHwinfo,
+    CheckOmen,
+    TestOmen,
     RescanTools,
     CheckSensors,
     CheckSetup,
@@ -109,9 +128,12 @@ pub enum Tog {
     WakeShortcut,
     AutoSleep,
     AutoCpu,
+    Omen,
+    OmenTap,
     Afterburner,
     Rtss,
     EndHidden,
+    QuietStart,
     Notifications,
     Adaptive,
 }
@@ -119,6 +141,7 @@ pub enum Tog {
 /// Drop-down lists: the settings fields and the game selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Drop {
+    Tuning(crate::policy::tuning::Key),
     Field(Field),
     Game,
 }
@@ -224,6 +247,7 @@ pub fn setup_rows(facts: &[Fact], b: &Baseline) -> Vec<SetupRow> {
 /// Everything the window shows, prepared by the program.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct View {
+    pub center: crate::policy::center::Panel,
     pub version: String,
     // Sleep guard
     pub guard_word: String,
@@ -234,15 +258,29 @@ pub struct View {
     pub keep_awake: bool,
     pub wake_shortcut: bool,
     pub auto_sleep: bool,
+    pub standby_ready: bool,
+    pub control_mode: crate::policy::center::Mode,
+    pub profile_game: Option<String>,
+    pub profile_dirty: bool,
     pub hotkeys_ok: bool,
     // Games and Auto
     pub auto_cpu: bool,
+    pub omen_games: bool,
+    pub omen_tap: bool,
+    pub omen_note: String,
+    pub omen_last: String,
+    pub omen_warning: bool,
+    pub omen_sync: bool,
+    pub omen_busy: bool,
+    pub omen_game: String,
     pub auto_message: String,
     pub sensor_status: String,
     /// "rdr2.exe · 3.4 GHz" while a game session runs.
     pub session: String,
     /// (name, its own cap or "") sorted.
     pub games: Vec<(String, String)>,
+    /// Game name to the executable whose icon it shows.
+    pub game_icons: std::collections::BTreeMap<String, String>,
     pub game_count: String,
     pub selected_game: Option<usize>,
     /// What the selected game uses ("Its own profile: ..." / "The global profile").
@@ -266,9 +304,12 @@ pub struct View {
     pub hwinfo_start: usize,
     pub tool_status: [String; 3],
     pub tool_note: String,
+    /// Why a tool switched on in Sensors stays off for the game running now (its Companion policy).
+    pub tool_off: [String; 3],
     pub afterburner_games: bool,
     pub rtss_games: bool,
     pub end_hidden_tools: bool,
+    pub quiet_start: bool,
     pub check_note: String,
     pub calibration: String,
     // System (12.1.0)
@@ -285,6 +326,10 @@ pub struct View {
     pub own_note: String,
     // Health (12.2.0)
     pub health: Health,
+    pub tuning: crate::policy::tuning::Preferences,
+    pub tune_status: String,
+    pub fc5_backup: bool,
+    pub review: crate::policy::tuning::Review,
     // Overview and events
     pub live: LiveView,
     pub events: Vec<String>,
@@ -293,6 +338,7 @@ pub struct View {
 /// The window's interaction state.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Ui {
+    pub arabic: bool,
     pub page: Option<Page>,
     pub open: Option<Drop>,
     /// First visible option of the open list.
@@ -344,6 +390,7 @@ pub fn contains(r: &Rect, x: f32, y: f32) -> bool {
 /// The options a drop-down list offers.
 pub fn drop_options(v: &View, d: Drop) -> Vec<String> {
     match d {
+        Drop::Tuning(k) => k.items(),
         Drop::Field(f) => f.options(),
         Drop::Game => v.games.iter().map(|g| g.0.clone()).collect(),
     }
@@ -355,6 +402,7 @@ fn drop_value(v: &View, d: Drop) -> (String, bool) {
         Drop::Field(Field::HwinfoStart) => Some(v.hwinfo_start),
         Drop::Field(f) => Some(v.form.get(f)),
         Drop::Game => v.selected_game,
+        Drop::Tuning(k) => Some(v.tuning.index(k)),
     };
     match i.and_then(|i| opts.get(i)) {
         Some(s) => (s.clone(), true),
@@ -396,6 +444,23 @@ impl P<'_> {
     fn para(&mut self, r: Rect, s: impl Into<String>, size: f32, color: Color) {
         self.c.push(Cmd::Para { r, text: s.into(), size, bold: false, color });
     }
+    /// Filled HUD panel with an optional outline.
+    fn plate(&mut self, r: Rect, k: f32, color: Color, edge: Option<Color>) {
+        self.c.push(Cmd::Polygon { points: cut(r, k), color });
+        if let Some(color) = edge {
+            let mut points = cut(rect(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0), k);
+            points.push(points[0]);
+            self.c.push(Cmd::Polyline { points, width: 1.0, color });
+        }
+    }
+    /// Neon light around a panel: two soft outlines, brightest at the edge.
+    fn glow(&mut self, r: Rect, k: f32, color: Color) {
+        for (width, alpha) in [(6.0, 22), (3.0, 48)] {
+            let mut points = cut(r, k);
+            points.push(points[0]);
+            self.c.push(Cmd::Polyline { points, width, color: color.alpha(alpha) });
+        }
+    }
     fn hit(&mut self, r: Rect, a: Act) {
         self.hits.push((r, a));
     }
@@ -407,23 +472,58 @@ impl P<'_> {
     }
 
     fn card(&mut self, r: Rect, title: &str) {
-        self.fill(r, 14.0, CARD);
+        self.plate(r, 14.0, CARD, Some(LINE));
+        // Lit edges on the two cut corners.
+        let (right, bottom) = (r.x + r.w, r.y + r.h);
+        self.c.push(Cmd::Polyline {
+            points: vec![(right - 44.0, r.y + 0.5), (right - 14.0, r.y + 0.5), (right - 0.5, r.y + 14.0), (right - 0.5, r.y + 30.0)],
+            width: 2.0,
+            color: ACCENT.alpha(190),
+        });
+        self.c.push(Cmd::Polyline {
+            points: vec![(r.x + 0.5, bottom - 30.0), (r.x + 0.5, bottom - 14.0), (r.x + 14.0, bottom - 0.5), (r.x + 44.0, bottom - 0.5)],
+            width: 2.0,
+            color: NEON.alpha(170),
+        });
         if !title.is_empty() {
-            self.text(rect(r.x + 20.0, r.y + 14.0, r.w - 40.0, 18.0), title, 10.5, true, MUTED, Align::Left);
+            self.fill(rect(r.x + 10.0, r.y + 16.0, 3.0, 14.0), 0.0, NEON);
+            self.text(rect(r.x + 20.0, r.y + 14.0, r.w - 40.0, 18.0), title, 11.5, true, BODY, Align::Left);
         }
     }
 
     fn button(&mut self, r: Rect, label: &str, kind: Kind, a: Act) {
         let (hover, down) = (self.hovered(a), self.pressed(a));
         let (fill, text, edge) = match kind {
-            Kind::Accent => (if down { ACCENT.alpha(200) } else if hover { Color::hex(0x5CD3FA) } else { ACCENT }, INK, None),
-            Kind::Danger => (if hover { HOT.alpha(40) } else { CONTROL }, if hover { TEXT } else { HOT }, Some(HOT.alpha(150))),
-            Kind::Normal => (if down { CONTROL } else if hover { CONTROL_HOVER } else { CONTROL }, TEXT, Some(LINE)),
+            Kind::Accent => (
+                if down {
+                    ACCENT.alpha(200)
+                } else if hover {
+                    Color::hex(0x99E8FF)
+                } else {
+                    ACCENT
+                },
+                INK,
+                None,
+            ),
+            Kind::Danger => {
+                (if hover { HOT.alpha(34) } else { SIDE }, if hover { HOT } else { BODY }, Some(if hover { HOT } else { LINE }))
+            }
+            Kind::Normal => (
+                if down {
+                    CONTROL
+                } else if hover {
+                    CONTROL_HOVER
+                } else {
+                    CONTROL
+                },
+                TEXT,
+                Some(if hover { ACCENT } else { LINE }),
+            ),
         };
-        self.fill(r, 9.0, fill);
-        if let Some(e) = edge {
-            self.stroke(r, 9.0, e);
+        if kind == Kind::Accent || hover {
+            self.glow(r, 9.0, if kind == Kind::Danger { HOT } else { ACCENT });
         }
+        self.plate(r, 9.0, fill, edge);
         self.text(rect(r.x + 8.0, r.y, r.w - 16.0, r.h), label, 12.5, kind != Kind::Normal, text, Align::Center);
         self.hit(r, a);
     }
@@ -435,9 +535,12 @@ impl P<'_> {
         }
         let (w, h) = (40.0, 22.0);
         let sw = rect(r.x, r.y + (r.h - h) / 2.0, w, h);
-        self.fill(sw, h / 2.0, if on { ACCENT } else { TRACK });
-        let kx = if on { sw.x + w - h / 2.0 } else { sw.x + h / 2.0 };
-        self.c.push(Cmd::Circle { center: (kx, sw.y + h / 2.0), radius: 8.0, color: if on { INK } else { MUTED } });
+        if on {
+            self.glow(sw, 6.0, ACCENT);
+        }
+        self.plate(sw, 6.0, if on { ACCENT.alpha(60) } else { BG }, Some(if on { ACCENT } else { TRACK }));
+        let kx = if on { sw.x + w - 21.0 } else { sw.x + 4.0 };
+        self.plate(rect(kx, sw.y + 4.0, 17.0, h - 8.0), 4.0, if on { ACCENT } else { MUTED }, None);
         self.text(rect(r.x + w + 14.0, r.y, r.w - w - 14.0, r.h), label, 13.0, false, TEXT, Align::Left);
         self.hit(r, a);
     }
@@ -448,12 +551,25 @@ impl P<'_> {
         if !label.is_empty() {
             self.text(rect(r.x, r.y - 22.0, r.w, 18.0), label, 11.0, false, MUTED, Align::Left);
         }
+        if d == Drop::Game && !value.1 && value.0 == "No games listed" {
+            self.fill(r, 9., BG);
+            self.text(rect(r.x + 14., r.y, r.w - 28., r.h), value.0, 12.5, false, MUTED, Align::Left);
+            return;
+        }
         let open = self.ui.open == Some(d);
-        self.fill(r, 9.0, if self.hovered(a) || open { CONTROL_HOVER } else { CONTROL });
-        self.stroke(r, 9.0, if open { ACCENT } else { LINE });
+        self.plate(
+            r,
+            9.0,
+            if self.hovered(a) || open { CONTROL_HOVER } else { CONTROL },
+            Some(if open { ACCENT } else { LINE }),
+        );
         self.text(rect(r.x + 14.0, r.y, r.w - 44.0, r.h), value.0, 12.5, false, if value.1 { TEXT } else { MUTED }, Align::Left);
         let (cx, cy) = (r.x + r.w - 20.0, r.y + r.h / 2.0);
-        let pts = if open { vec![(cx - 5.0, cy + 3.0), (cx + 5.0, cy + 3.0), (cx, cy - 3.0)] } else { vec![(cx - 5.0, cy - 3.0), (cx + 5.0, cy - 3.0), (cx, cy + 3.0)] };
+        let pts = if open {
+            vec![(cx - 5.0, cy + 3.0), (cx + 5.0, cy + 3.0), (cx, cy - 3.0)]
+        } else {
+            vec![(cx - 5.0, cy - 3.0), (cx + 5.0, cy - 3.0), (cx, cy + 3.0)]
+        };
         self.c.push(Cmd::Polygon { points: pts, color: MUTED });
         self.hit(r, a);
         self.anchors.push((d, r));
@@ -461,8 +577,7 @@ impl P<'_> {
 
     /// A list with one selectable row; `tags` are drawn at the right of each row.
     fn list(&mut self, r: Rect, rows: &[(String, String)], sel: Option<usize>, id: List, empty: &str, small: bool) {
-        self.fill(r, 10.0, BG);
-        self.stroke(r, 10.0, LINE);
+        self.plate(r, 10.0, BG, Some(LINE));
         let row_h = if small { 22.0 } else { ROW };
         let visible = ((r.h - 8.0) / row_h).floor().max(1.0) as usize;
         let first = self.ui.scroll[id as usize].min(rows.len().saturating_sub(visible));
@@ -517,8 +632,7 @@ impl P<'_> {
         let y = if below + h <= HEIGHT - 8.0 { below } else { (anchor.y - 4.0 - h).max(8.0) };
         let r = rect(anchor.x, y, anchor.w.max(180.0), h);
         self.fill(rect(r.x + 2.0, r.y + 4.0, r.w, r.h), 10.0, Color(0, 0, 0, 110));
-        self.fill(r, 10.0, CONTROL);
-        self.stroke(r, 10.0, ACCENT.alpha(160));
+        self.plate(r, 10.0, CONTROL, Some(ACCENT));
         self.hit(r, Act::Inert);
         self.scrollers.push(Scroller { r, list: None, rows: opts.len(), visible });
         let first = self.ui.drop_scroll.min(opts.len() - visible);
@@ -526,9 +640,15 @@ impl P<'_> {
             Drop::Field(Field::HwinfoStart) => Some(v.hwinfo_start),
             Drop::Field(f) => Some(v.form.get(f)),
             Drop::Game => v.selected_game,
+            Drop::Tuning(k) => Some(v.tuning.index(k)),
         };
         for (k, label) in opts.iter().enumerate().skip(first).take(visible) {
-            let rr = rect(r.x + 4.0, r.y + 4.0 + (k - first) as f32 * DROP_ROW, r.w - 8.0 - if opts.len() > visible { 8.0 } else { 0.0 }, DROP_ROW);
+            let rr = rect(
+                r.x + 4.0,
+                r.y + 4.0 + (k - first) as f32 * DROP_ROW,
+                r.w - 8.0 - if opts.len() > visible { 8.0 } else { 0.0 },
+                DROP_ROW,
+            );
             let a = Act::Pick(d, k);
             if self.hovered(a) {
                 self.fill(rr, 7.0, CONTROL_HOVER);
@@ -537,7 +657,14 @@ impl P<'_> {
             if chosen {
                 self.c.push(Cmd::Circle { center: (rr.x + 12.0, rr.y + DROP_ROW / 2.0), radius: 3.0, color: ACCENT });
             }
-            self.text(rect(rr.x + 24.0, rr.y, rr.w - 30.0, DROP_ROW), label.clone(), 12.5, chosen, if chosen { ACCENT } else { TEXT }, Align::Left);
+            self.text(
+                rect(rr.x + 24.0, rr.y, rr.w - 30.0, DROP_ROW),
+                label.clone(),
+                12.5,
+                chosen,
+                if chosen { ACCENT } else { TEXT },
+                Align::Left,
+            );
             self.hit(rr, a);
         }
         if opts.len() > visible {
@@ -559,7 +686,9 @@ fn place(cmds: Vec<Cmd>, x: f32, y: f32, px: f32, size: f32) -> Vec<Cmd> {
         .map(|c| match c {
             Cmd::Fill { r, radius, color } => Cmd::Fill { r: rr(r), radius: radius * s, color },
             Cmd::Line { from, to, width, color, dashed } => Cmd::Line { from: pt(from), to: pt(to), width: width * s, color, dashed },
-            Cmd::Arc { center, radius, start, sweep, width, color } => Cmd::Arc { center: pt(center), radius: radius * s, start, sweep, width: width * s, color },
+            Cmd::Arc { center, radius, start, sweep, width, color } => {
+                Cmd::Arc { center: pt(center), radius: radius * s, start, sweep, width: width * s, color }
+            }
             Cmd::Circle { center, radius, color } => Cmd::Circle { center: pt(center), radius: radius * s, color },
             other => other,
         })
@@ -568,9 +697,19 @@ fn place(cmds: Vec<Cmd>, x: f32, y: f32, px: f32, size: f32) -> Vec<Cmd> {
 
 /// A small line drawing for each page in the navigation.
 fn glyph(c: &mut Vec<Cmd>, page: Page, x: f32, y: f32, color: Color) {
-    let line = |c: &mut Vec<Cmd>, a: (f32, f32), b: (f32, f32)| c.push(Cmd::Line { from: (x + a.0, y + a.1), to: (x + b.0, y + b.1), width: 1.8, color, dashed: false });
-    let stroke = |c: &mut Vec<Cmd>, r: Rect, radius: f32| c.push(Cmd::Stroke { r: rect(x + r.x, y + r.y, r.w, r.h), radius, width: 1.8, color });
+    let line = |c: &mut Vec<Cmd>, a: (f32, f32), b: (f32, f32)| {
+        c.push(Cmd::Line { from: (x + a.0, y + a.1), to: (x + b.0, y + b.1), width: 1.8, color, dashed: false })
+    };
+    let stroke = |c: &mut Vec<Cmd>, r: Rect, radius: f32| {
+        c.push(Cmd::Stroke { r: rect(x + r.x, y + r.y, r.w, r.h), radius, width: 1.8, color })
+    };
     match page {
+        Page::Center => {
+            let pts = [(0., 10.), (4., 10.), (7., 2.), (12., 17.), (15., 9.), (19., 9.)];
+            for pair in pts.windows(2) {
+                line(c, pair[0], pair[1]);
+            }
+        }
         Page::Overview => {
             for (dx, dy) in [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (10.0, 10.0)] {
                 stroke(c, rect(dx + 1.0, dy + 1.0, 7.0, 7.0), 2.0);
@@ -590,6 +729,29 @@ fn glyph(c: &mut Vec<Cmd>, page: Page, x: f32, y: f32, color: Color) {
             for (k, kx) in [(0.0, 6.0), (6.0, 13.0), (12.0, 8.0)] {
                 line(c, (0.0, 3.0 + k), (20.0, 3.0 + k));
                 c.push(Cmd::Circle { center: (x + kx, y + 3.0 + k), radius: 2.6, color });
+            }
+        }
+        Page::Tuning => {
+            let pts = [(1., 16.), (7., 9.), (11., 13.), (19., 3.)];
+            for pair in pts.windows(2) {
+                line(c, pair[0], pair[1]);
+            }
+            line(c, (13., 3.), (19., 3.));
+            line(c, (19., 3.), (19., 9.));
+        }
+        Page::Omen => {
+            for pts in [[(1., 8.), (6., 3.), (11., 8.)], [(9., 12.), (14., 17.), (19., 12.)]] {
+                line(c, pts[0], pts[1]);
+                line(c, pts[1], pts[2]);
+            }
+            line(c, (6., 3.), (6., 16.));
+            line(c, (14., 4.), (14., 17.));
+        }
+        Page::Review => {
+            stroke(c, rect(1., 1., 18., 18.), 3.);
+            for (i, h) in [6., 11., 8.].into_iter().enumerate() {
+                let dx = 5. + i as f32 * 5.;
+                line(c, (dx, 15.), (dx, 15. - h));
             }
         }
         Page::Cpu => {
@@ -628,75 +790,34 @@ fn glyph(c: &mut Vec<Cmd>, page: Page, x: f32, y: f32, color: Color) {
     }
 }
 
-fn sidebar(p: &mut P, v: &View) {
-    p.fill(rect(0.0, 0.0, 216.0, HEIGHT), 0.0, SIDE);
-    p.c.extend(place(icon(), 20.0, 20.0, 38.0, ICON));
-    p.text(rect(68.0, 19.0, 140.0, 22.0), "VICTUS", 18.0, true, TEXT, Align::Left);
-    p.text(rect(69.0, 41.0, 140.0, 14.0), "CONTROL CENTER", 9.5, false, MUTED, Align::Left);
-    let page = p.ui.page();
-    for (k, &pg) in PAGES.iter().enumerate() {
-        let r = rect(12.0, 92.0 + k as f32 * 46.0, 192.0, 40.0);
-        let a = Act::Nav(pg);
-        let on = pg == page;
-        if on {
-            p.fill(r, 10.0, ACCENT.alpha(30));
-            p.fill(rect(r.x, r.y + 9.0, 3.0, r.h - 18.0), 1.5, ACCENT);
-        } else if p.hovered(a) {
-            p.fill(r, 10.0, CARD);
-        }
-        let color = if on { ACCENT } else { MUTED };
-        glyph(&mut p.c, pg, r.x + 18.0, r.y + 10.0, color);
-        p.text(rect(r.x + 50.0, r.y, r.w - 60.0, r.h), pg.title(), 13.5, on, if on { TEXT } else { BODY }, Align::Left);
-        if pg == Page::System && v.setup_drift {
-            p.c.push(Cmd::Circle { center: (r.x + r.w - 20.0, r.y + r.h / 2.0), radius: 4.0, color: WARM });
-        }
-        p.hit(r, a);
-    }
-    // The guard's state, always visible.
-    let r = rect(12.0, 528.0, 192.0, 104.0);
-    p.fill(r, 12.0, CARD);
-    p.text(rect(r.x + 16.0, r.y + 12.0, 160.0, 14.0), "SLEEP GUARD", 9.5, true, MUTED, Align::Left);
-    let tc = tone_color(v.guard_tone);
-    p.c.push(Cmd::Circle { center: (r.x + 21.0, r.y + 44.0), radius: 5.0, color: tc });
-    p.text(rect(r.x + 34.0, r.y + 32.0, 150.0, 24.0), v.guard_word.clone(), 15.0, true, TEXT, Align::Left);
-    let (hk, hc) = if v.hotkeys_ok { ("Ctrl+Alt+F9 toggle", MUTED) } else { ("Hotkeys unavailable", WARM) };
-    p.text(rect(r.x + 16.0, r.y + 62.0, 170.0, 16.0), hk, 10.5, false, hc, Align::Left);
-    p.text(rect(r.x + 16.0, r.y + 80.0, 170.0, 16.0), if v.hotkeys_ok { "Ctrl+Alt+F12 restore" } else { "" }, 10.5, false, MUTED, Align::Left);
-    p.button(rect(16.0, 646.0, 184.0, 36.0), "Exit completely", Kind::Danger, Act::Btn(Btn::Exit));
-    p.text(rect(16.0, 690.0, 184.0, 20.0), format!("v{}", v.version), 10.0, false, MUTED, Align::Center);
-}
-
-fn chip(p: &mut P, right: f32, label: &str, color: Color) -> f32 {
-    let w = label.chars().count() as f32 * 6.9 + 40.0;
-    let r = rect(right - w, 26.0, w, 30.0);
-    p.fill(r, 15.0, CARD);
-    p.c.push(Cmd::Circle { center: (r.x + 17.0, r.y + 15.0), radius: 4.5, color });
-    p.text(rect(r.x + 29.0, r.y, w - 36.0, r.h), label, 11.5, false, TEXT, Align::Left);
-    r.x - 10.0
-}
-
-fn header(p: &mut P, v: &View) {
-    let page = p.ui.page();
-    p.text(rect(X0, 18.0, 520.0, 30.0), page.title(), 22.0, true, TEXT, Align::Left);
-    p.text(rect(X0 + 1.0, 50.0, 560.0, 18.0), page.subtitle(), 11.5, false, MUTED, Align::Left);
-    let mut right = X0 + CW;
-    if v.session.is_empty() {
-        right = chip(p, right, "No game session", MUTED);
-    } else {
-        right = chip(p, right, &format!("Gaming · {}", v.session), CAP);
-    }
-    chip(p, right, if v.auto_cpu { "Auto on" } else { "Auto off" }, if v.auto_cpu { COOL } else { MUTED });
-}
-
 pub fn build(v: &View, ui: &Ui) -> Frame {
-    let mut p = P { c: vec![Cmd::Fill { r: rect(0.0, 0.0, WIDTH, HEIGHT), radius: 0.0, color: BG }], hits: Vec::new(), scrollers: Vec::new(), anchors: Vec::new(), input: None, ui };
+    let mut p = P {
+        c: vec![Cmd::Fill { r: rect(0.0, 0.0, WIDTH, HEIGHT), radius: 0.0, color: BG }],
+        hits: Vec::new(),
+        scrollers: Vec::new(),
+        anchors: Vec::new(),
+        input: None,
+        ui,
+    };
+    for i in 0..24 {
+        let x = 236.0 + i as f32 * 40.0;
+        p.c.push(Cmd::Line { from: (x, 0.0), to: (x, HEIGHT), width: 1.0, color: LINE.alpha(38), dashed: false });
+    }
+    for i in 0..18 {
+        let y = i as f32 * 40.0 + 20.0;
+        p.c.push(Cmd::Line { from: (216.0, y), to: (WIDTH, y), width: 1.0, color: LINE.alpha(38), dashed: false });
+    }
     sidebar(&mut p, v);
     header(&mut p, v);
     match ui.page() {
-        Page::Overview => overview(&mut p, v),
+        Page::Overview => library::overview(&mut p, v),
+        Page::Center => center::draw(&mut p, v),
         Page::Guard => guard(&mut p, v),
-        Page::Games => games(&mut p, v),
+        Page::Games => library::games(&mut p, v),
         Page::Profile => profile(&mut p, v),
+        Page::Tuning => tuning(&mut p, v),
+        Page::Omen => omen_page(&mut p, v),
+        Page::Review => review_page(&mut p, v),
         Page::Health => health(&mut p, v),
         Page::Cpu => cpu(&mut p, v),
         Page::Sensors => sensors(&mut p, v),
@@ -704,37 +825,21 @@ pub fn build(v: &View, ui: &Ui) -> Frame {
         Page::Events => events(&mut p, v),
     }
     p.overlay(v);
+    if ui.arabic {
+        use crate::arabic::{localize, mirror};
+        let logs = if ui.page() == Page::Events { v.events.as_slice() } else { &[] };
+        localize(&mut p.c, WIDTH, logs);
+        for (r, _) in &mut p.hits {
+            mirror(r, WIDTH)
+        }
+        for scroll in &mut p.scrollers {
+            mirror(&mut scroll.r, WIDTH)
+        }
+        if let Some(r) = &mut p.input {
+            mirror(r, WIDTH)
+        }
+    }
     Frame { cmds: p.c, hits: p.hits, input: p.input, scrollers: p.scrollers }
-}
-
-fn overview(p: &mut P, v: &View) {
-    let (w, h, y) = (290.0, 196.0, 84.0);
-    // Sleep guard.
-    let x = X0;
-    p.card(rect(x, y, w, h), "SLEEP GUARD");
-    p.text(rect(x + 20.0, y + 38.0, w - 40.0, 30.0), v.guard_word.clone(), 21.0, true, tone_color(v.guard_tone), Align::Left);
-    p.para(rect(x + 20.0, y + 74.0, w - 40.0, 58.0), v.guard_state.clone(), 11.5, BODY);
-    p.button(rect(x + 20.0, y + 142.0, 118.0, 36.0), "Display off", Kind::Normal, Act::Btn(Btn::DisplayOff));
-    p.button(rect(x + 148.0, y + 142.0, 122.0, 36.0), "Wake / restore", Kind::Accent, Act::Btn(Btn::Wake));
-    // Auto CPU.
-    let x = X0 + w + 17.0;
-    p.card(rect(x, y, w, h), "AUTO CPU");
-    p.toggle(rect(x + 20.0, y + 40.0, w - 40.0, 30.0), "Auto game profiles", v.auto_cpu, Act::Toggle(Tog::AutoCpu));
-    p.para(rect(x + 20.0, y + 80.0, w - 40.0, 54.0), v.auto_message.clone(), 11.5, BODY);
-    let (s, sc) = if v.session.is_empty() { (if v.auto_cpu { "No game session" } else { "No CPU profile session" }.to_string(), MUTED) } else { (format!("Gaming · {}", v.session), CAP) };
-    p.text(rect(x + 20.0, y + 146.0, w - 40.0, 28.0), s, 12.5, true, sc, Align::Left);
-    // CPU power.
-    let x = X0 + 2.0 * (w + 17.0);
-    p.card(rect(x, y, w, h), "CPU POWER");
-    let name = match (v.cpu_title.is_empty(), v.preset) {
-        (false, _) => v.cpu_title.clone(),
-        (true, Some(i)) => PRESETS[i].0.to_string(),
-        (true, None) => "Custom values".to_string(),
-    };
-    p.text(rect(x + 20.0, y + 38.0, w - 40.0, 30.0), name, 18.0, true, TEXT, Align::Left);
-    p.para(rect(x + 20.0, y + 74.0, w - 40.0, 58.0), v.thermal_text.clone(), 11.5, BODY);
-    p.button(rect(x + 20.0, y + 142.0, 150.0, 36.0), "CPU profiles", Kind::Normal, Act::Nav(Page::Cpu));
-    live(p, v);
 }
 
 fn zone(temp: f64, target: f64) -> Color {
@@ -764,23 +869,51 @@ fn live(p: &mut P, v: &View) {
     let l = &v.live;
     let card = rect(X0, 296.0, CW, 404.0);
     p.card(card, "LIVE READINGS");
+    if l.source.is_empty() {
+        p.button(rect(card.x + CW - 158., card.y + 8., 135., 30.), "Sensors", Kind::Normal, Act::Nav(Page::Sensors));
+    }
     let (dot, label) = if l.source.is_empty() { (WARM, l.note.as_str()) } else { (COOL, l.source.as_str()) };
     p.c.push(Cmd::Circle { center: (card.x + 160.0, card.y + 23.0), radius: 4.0, color: dot });
-    p.text(rect(card.x + 172.0, card.y + 14.0, CW - 192.0, 18.0), label, 11.0, false, BODY, Align::Left);
+    p.text(
+        rect(card.x + 172.0, card.y + 13.0, if l.source.is_empty() { CW - 341. } else { CW - 192. }, 20.0),
+        label,
+        11.0,
+        false,
+        BODY,
+        Align::Left,
+    );
 
     // Gauge: the 20-second average the engine regulates.
     let target = l.target.map(|t| t as f64).unwrap_or(85.0);
     let center = (card.x + 150.0, card.y + 150.0);
     let radius = 88.0;
-    p.c.push(Cmd::Arc { center, radius, start: GAUGE_START, sweep: GAUGE_SWEEP, width: 13.0, color: TRACK });
+    p.c.push(Cmd::Circle { center, radius: 76.0, color: BG });
+    p.c.push(Cmd::Arc { center, radius: 76.0, start: GAUGE_START, sweep: GAUGE_SWEEP, width: 1.5, color: LINE });
+    let lit = l.avg.map_or(-1.0, gauge_fraction);
+    for i in 0..=40 {
+        let f = i as f32 / 40.0;
+        let a = (GAUGE_START + GAUGE_SWEEP * f).to_radians();
+        let at = |r: f32| (center.0 + r * a.cos(), center.1 + r * a.sin());
+        let color = if f <= lit { zone(GAUGE_MIN + (GAUGE_MAX - GAUGE_MIN) * f as f64, target) } else { TRACK };
+        let outer = if i % 10 == 0 { 101.0 } else { 97.0 };
+        if f <= lit {
+            p.c.push(Cmd::Line { from: at(84.0), to: at(outer), width: 8.0, color: color.alpha(38), dashed: false });
+        }
+        p.c.push(Cmd::Line { from: at(84.0), to: at(outer), width: 3.6, color, dashed: false });
+    }
     match l.avg {
         Some(a) => {
-            let color = zone(a, target);
-            p.c.push(Cmd::Arc { center, radius, start: GAUGE_START, sweep: (GAUGE_SWEEP * gauge_fraction(a)).max(1.0), width: 13.0, color });
-            p.text(rect(center.0 - 100.0, center.1 - 34.0, 200.0, 48.0), format!("{a:.0} °C"), 40.0, true, TEXT, Align::Center);
+            p.text(rect(center.0 - 100.0, center.1 - 34.0, 200.0, 48.0), format!("{a:.0} °C"), 38.0, true, zone(a, target), Align::Center);
             p.text(rect(center.0 - 110.0, center.1 + 16.0, 220.0, 16.0), "CPU · 20-second average", 11.0, false, MUTED, Align::Center);
             if let Some(t) = l.temp {
-                p.text(rect(center.0 - 110.0, center.1 + 34.0, 220.0, 16.0), format!("now {t:.0} °C"), 11.0, false, MUTED, Align::Center);
+                p.text(
+                    rect(center.0 - 110.0, center.1 + 34.0, 220.0, 16.0),
+                    format!("now {t:.0} °C"),
+                    11.0,
+                    false,
+                    MUTED,
+                    Align::Center,
+                );
             }
         }
         None => {
@@ -791,7 +924,7 @@ fn live(p: &mut P, v: &View) {
     if let Some(t) = l.target {
         let a = (GAUGE_START + GAUGE_SWEEP * gauge_fraction(t as f64)).to_radians();
         let at = |r: f32| (center.0 + r * a.cos(), center.1 + r * a.sin());
-        p.c.push(Cmd::Line { from: at(radius - 14.0), to: at(radius + 14.0), width: 3.0, color: TEXT, dashed: false });
+        p.c.push(Cmd::Line { from: at(radius - 14.0), to: at(radius + 18.0), width: 3.0, color: TEXT, dashed: false });
         p.text(rect(card.x + 20.0, card.y + 232.0, 260.0, 16.0), format!("target {t} °C"), 11.0, false, MUTED, Align::Center);
     }
 
@@ -814,9 +947,15 @@ fn live(p: &mut P, v: &View) {
         let (tw, th) = (283.0, 84.0);
         let x = card.x + 306.0 + (k % 2) as f32 * (tw + 14.0);
         let y = card.y + 44.0 + (k / 2) as f32 * (th + 14.0);
-        p.fill(rect(x, y, tw, th), 12.0, BG);
-        p.text(rect(x + 16.0, y + 10.0, tw - 32.0, 14.0), label, 9.5, true, MUTED, Align::Left);
-        p.text(rect(x + 16.0, y + 26.0, tw - 32.0, 30.0), value, 21.0, true, vc, Align::Left);
+        let tint = [ACCENT, CAP, COOL, NEON][k];
+        p.plate(rect(x, y, tw, th), 12.0, BG, Some(tint.alpha(70)));
+        p.fill(rect(x, y, 3.0, th - 12.0), 0.0, tint);
+        for i in 0..3 {
+            let dx = x + tw - 44.0 + i as f32 * 8.0;
+            p.c.push(Cmd::Line { from: (dx, y + 18.0), to: (dx + 5.0, y + 11.0), width: 2.0, color: tint.alpha(255 - i * 75), dashed: false });
+        }
+        p.text(rect(x + 16.0, y + 6.0, tw - 32.0, 19.0), label, 11.0, true, BODY, Align::Left);
+        p.text(rect(x + 16.0, y + 25.0, tw - 32.0, 31.0), value, 21.0, true, if vc == TEXT { tint } else { vc }, Align::Left);
         p.text(rect(x + 16.0, y + 58.0, tw - 32.0, 16.0), detail, 10.5, false, MUTED, Align::Left);
     }
 
@@ -830,8 +969,8 @@ fn live(p: &mut P, v: &View) {
         p.c.push(Cmd::Line { from: (plot.x, y), to: (plot.x + plot.w, y), width: 1.0, color: GRID, dashed: false });
         p.text(rect(card.x + 16.0, y - 8.0, 32.0, 16.0), format!("{g:.0}"), 10.0, false, MUTED, Align::Right);
     }
-    p.text(rect(plot.x, plot.y + plot.h + 6.0, 80.0, 14.0), "−5 min", 10.0, false, MUTED, Align::Left);
-    p.text(rect(plot.x + plot.w - 80.0, plot.y + plot.h + 6.0, 80.0, 14.0), "now", 10.0, false, MUTED, Align::Right);
+    p.text(rect(plot.x, plot.y + plot.h + 4.0, 80.0, 20.0), "−5 min", 10.0, false, MUTED, Align::Left);
+    p.text(rect(plot.x + plot.w - 80.0, plot.y + plot.h + 4.0, 80.0, 20.0), "now", 10.0, false, MUTED, Align::Right);
     if let Some(t) = l.target {
         let y = cy(t as f64);
         p.c.push(Cmd::Line { from: (plot.x, y), to: (plot.x + plot.w, y), width: 1.5, color: WARM.alpha(200), dashed: true });
@@ -844,6 +983,7 @@ fn live(p: &mut P, v: &View) {
             area.extend(seg.iter().copied());
             area.push((seg[seg.len() - 1].0, plot.y + plot.h));
             p.c.push(Cmd::Polygon { points: area, color: ACCENT.alpha(40) });
+            p.c.push(Cmd::Polyline { points: seg.clone(), width: 7.0, color: ACCENT.alpha(45) });
             p.c.push(Cmd::Polyline { points: std::mem::take(seg), width: 2.0, color: ACCENT });
         }
         seg.clear();
@@ -871,71 +1011,90 @@ fn live(p: &mut P, v: &View) {
 fn guard(p: &mut P, v: &View) {
     let c = rect(X0, 84.0, 444.0, 316.0);
     p.card(c, "USB MOUSE INTERFACES");
-    p.text(rect(c.x + 20.0, c.y + 36.0, c.w - 40.0, 18.0), "Detected automatically · no selection needed", 11.0, false, MUTED, Align::Left);
+    p.text(
+        rect(c.x + 20.0, c.y + 36.0, c.w - 40.0, 18.0),
+        "Detected automatically · no selection needed",
+        11.0,
+        false,
+        MUTED,
+        Align::Left,
+    );
     let rows: Vec<(String, String)> = v.devices.iter().map(|d| (d.clone(), String::new())).collect();
     p.list(rect(c.x + 20.0, c.y + 62.0, c.w - 40.0, 170.0), &rows, None, List::Devices, "No external USB mouse detected", false);
     p.button(rect(c.x + 20.0, c.y + 252.0, 160.0, 38.0), "Refresh devices", Kind::Normal, Act::Btn(Btn::RefreshDevices));
-    let (t, tc) = if v.hotkeys_ok { ("Ctrl+Alt+F9 toggle · Ctrl+Alt+F12 restore", MUTED) } else { ("Ctrl+Alt+F9 / F12 in use by another program; tried again before each guard.", WARM) };
+    let (t, tc) = if v.hotkeys_ok {
+        ("Ctrl+Alt+F9 toggle · Ctrl+Alt+F12 restore", MUTED)
+    } else {
+        ("Ctrl+Alt+F9 / F12 in use by another program; tried again before each guard.", WARM)
+    };
     p.para(rect(c.x + 194.0, c.y + 250.0, c.w - 214.0, 42.0), t, 11.0, tc);
 
     let c = rect(X0 + 460.0, 84.0, 444.0, 316.0);
     p.card(c, "PROTECTION");
-    p.toggle(rect(c.x + 20.0, c.y + 44.0, c.w - 40.0, 32.0), "Keep PC awake while display is off", v.keep_awake, Act::Toggle(Tog::KeepAwake));
-    p.para(rect(c.x + 74.0, c.y + 78.0, c.w - 94.0, 34.0), "Windows does not sleep while the guard has the screen off; your work goes on.", 11.5, MUTED);
-    p.toggle(rect(c.x + 20.0, c.y + 120.0, c.w - 40.0, 32.0), "Wake only with Ctrl+Alt+F9 or F12", v.wake_shortcut, Act::Toggle(Tog::WakeShortcut));
-    p.para(rect(c.x + 74.0, c.y + 154.0, c.w - 94.0, 34.0), "Keys and the touchpad do nothing while the screen is off. If Windows lights it for a moment, it stays black.", 11.5, MUTED);
-    p.toggle(rect(c.x + 20.0, c.y + 196.0, c.w - 40.0, 32.0), "Protect Windows Sleep automatically", v.auto_sleep, Act::Toggle(Tog::AutoSleep));
-    p.para(rect(c.x + 74.0, c.y + 230.0, c.w - 94.0, 48.0), "Experimental. When Windows goes to sleep, external USB mice are switched off so they cannot wake it, and restored after.", 11.5, MUTED);
+    p.toggle(
+        rect(c.x + 20.0, c.y + 44.0, c.w - 40.0, 32.0),
+        "Keep PC awake while display is off",
+        v.keep_awake,
+        Act::Toggle(Tog::KeepAwake),
+    );
+    p.para(
+        rect(c.x + 74.0, c.y + 78.0, c.w - 94.0, 34.0),
+        "Windows does not sleep while the guard has the screen off; your work goes on.",
+        11.5,
+        MUTED,
+    );
+    p.toggle(
+        rect(c.x + 20.0, c.y + 120.0, c.w - 40.0, 32.0),
+        "Wake only with Ctrl+Alt+F9 or F12",
+        v.wake_shortcut,
+        Act::Toggle(Tog::WakeShortcut),
+    );
+    p.para(
+        rect(c.x + 74.0, c.y + 154.0, c.w - 94.0, 34.0),
+        "Keys and the touchpad do nothing while the screen is off. If Windows lights it for a moment, it stays black.",
+        11.5,
+        MUTED,
+    );
+    p.toggle(
+        rect(c.x + 20.0, c.y + 196.0, c.w - 40.0, 32.0),
+        "Protect Windows Sleep automatically",
+        v.auto_sleep,
+        Act::Toggle(Tog::AutoSleep),
+    );
+    p.para(
+        rect(c.x + 74.0, c.y + 230.0, c.w - 94.0, 48.0),
+        "Experimental. When Windows goes to sleep, external USB mice are switched off so they cannot wake it, and restored after.",
+        11.5,
+        MUTED,
+    );
 
+    if v.auto_sleep {
+        if !v.standby_ready && v.control_mode != crate::policy::center::Mode::Safe {
+            p.text(rect(c.x + 20., c.y + 276., 197., 30.), "Sleep guard not ready", 11.5, true, WARM, Align::Left);
+            p.button(rect(c.x + 222., c.y + 274., 202., 32.), "Authorize this session", Kind::Normal, Act::Btn(Btn::AuthorizeGuard));
+        } else {
+            let (label, tint) =
+                if v.standby_ready { ("Sleep helper ready", COOL) } else { ("Automatic protection paused in Safe mode", WARM) };
+            p.text(rect(c.x + 74., c.y + 279., c.w - 86., 24.), label, 11.5, true, tint, Align::Left);
+        }
+    }
     let c = rect(X0, 416.0, CW, 132.0);
     p.card(c, "ACTIONS");
     p.button(rect(c.x + 20.0, c.y + 42.0, 200.0, 44.0), "Test 20 sec", Kind::Normal, Act::Btn(Btn::Test));
     p.button(rect(c.x + 232.0, c.y + 42.0, 220.0, 44.0), "Turn display off", Kind::Normal, Act::Btn(Btn::DisplayOff));
     p.button(rect(c.x + 464.0, c.y + 42.0, 200.0, 44.0), "Wake / restore", Kind::Accent, Act::Btn(Btn::Wake));
-    p.text(rect(c.x + 20.0, c.y + 96.0, c.w - 40.0, 22.0), "Use Windows Sleep as usual; wake using the power button.", 11.5, false, MUTED, Align::Left);
+    p.text(
+        rect(c.x + 20.0, c.y + 96.0, c.w - 40.0, 22.0),
+        "Use Windows Sleep as usual; wake using the power button.",
+        11.5,
+        false,
+        MUTED,
+        Align::Left,
+    );
 
     let c = rect(X0, 564.0, CW, 136.0);
     p.card(c, "STATUS");
     p.para(rect(c.x + 20.0, c.y + 40.0, c.w - 40.0, 84.0), v.guard_state.clone(), 13.5, TEXT);
-}
-
-fn games(p: &mut P, v: &View) {
-    let c = rect(X0, 84.0, 540.0, 616.0);
-    p.card(c, "GAME LIBRARY");
-    p.toggle(rect(c.x + 20.0, c.y + 42.0, c.w - 40.0, 32.0), "Auto: apply your selected game profile", v.auto_cpu, Act::Toggle(Tog::AutoCpu));
-    p.text(rect(c.x + 20.0, c.y + 82.0, c.w - 40.0, 18.0), v.game_count.clone(), 11.0, false, MUTED, Align::Left);
-    p.list(rect(c.x + 20.0, c.y + 106.0, c.w - 40.0, 316.0), &v.games, v.selected_game, List::Games, "No games listed", false);
-    p.button(rect(c.x + 20.0, c.y + 436.0, 150.0, 38.0), "+ Browse EXE", Kind::Accent, Act::Btn(Btn::BrowseGame));
-    p.button(rect(c.x + 180.0, c.y + 436.0, 170.0, 38.0), "Remove selected", Kind::Normal, Act::Btn(Btn::RemoveGame));
-    p.button(rect(c.x + 360.0, c.y + 436.0, 160.0, 38.0), "Reset list", Kind::Normal, Act::Btn(Btn::ResetGames));
-    let input = rect(c.x + 20.0, c.y + 486.0, 360.0, 38.0);
-    p.fill(input, 9.0, BG);
-    p.stroke(input, 9.0, LINE);
-    p.input = Some(input);
-    p.button(rect(c.x + 390.0, c.y + 486.0, 130.0, 38.0), "Add name", Kind::Normal, Act::Btn(Btn::AddGame));
-    p.para(rect(c.x + 20.0, c.y + 538.0, c.w - 40.0, 64.0), v.auto_message.clone(), 12.0, BODY);
-
-    let c = rect(X0 + 556.0, 84.0, 348.0, 300.0);
-    p.card(c, "SELECTED GAME");
-    let (name, nc) = match v.selected_game.and_then(|i| v.games.get(i)) {
-        Some(g) => (g.0.clone(), TEXT),
-        None => ("None selected".to_string(), MUTED),
-    };
-    p.text(rect(c.x + 20.0, c.y + 40.0, c.w - 40.0, 28.0), name, 16.0, true, nc, Align::Left);
-    p.para(rect(c.x + 20.0, c.y + 76.0, c.w - 40.0, 58.0), v.selected_note.clone(), 12.0, BODY);
-    let [head, temps, perf] = &v.selected_report;
-    if !head.is_empty() {
-        p.text(rect(c.x + 20.0, c.y + 140.0, c.w - 40.0, 18.0), head.clone(), 11.5, true, TEXT, Align::Left);
-        p.text(rect(c.x + 20.0, c.y + 160.0, c.w - 40.0, 18.0), temps.clone(), 11.5, false, BODY, Align::Left);
-        p.para(rect(c.x + 20.0, c.y + 180.0, c.w - 40.0, 48.0), perf.clone(), 11.5, BODY);
-    }
-    p.button(rect(c.x + 20.0, c.y + 238.0, 200.0, 40.0), "Edit its profile", Kind::Normal, Act::Btn(Btn::EditGame));
-
-    let c = rect(X0 + 556.0, 400.0, 348.0, 300.0);
-    p.card(c, "ADAPTIVE ENGINE");
-    let (s, sc) = if v.session.is_empty() { (if v.auto_cpu { "No game session" } else { "No CPU profile session" }.to_string(), MUTED) } else { (format!("Gaming · {}", v.session), CAP) };
-    p.text(rect(c.x + 20.0, c.y + 40.0, c.w - 40.0, 24.0), s, 13.0, true, sc, Align::Left);
-    p.para(rect(c.x + 20.0, c.y + 72.0, c.w - 40.0, 210.0), v.sensor_status.clone(), 12.0, BODY);
 }
 
 fn field(p: &mut P, v: &View, f: Field, x: f32, y: f32, w: f32) {
@@ -945,7 +1104,15 @@ fn field(p: &mut P, v: &View, f: Field, x: f32, y: f32, w: f32) {
 
 fn profile(p: &mut P, v: &View) {
     let c = rect(X0, 84.0, CW, 112.0);
-    p.card(c, "EDITING");
+    let editing = match &v.profile_game {
+        Some(name) => format!("Editing profile  ·  {name}"),
+        None => "Global profile".to_owned(),
+    };
+    p.card(c, "");
+    p.text(rect(c.x + 20., c.y + 10., 376., 21.), editing, 12.5, true, ACCENT, Align::Left);
+    if v.profile_dirty {
+        p.text(rect(c.x + 410., c.y + 10., 150., 21.), "Unsaved changes", 12., true, WARM, Align::Right);
+    }
     p.text(rect(c.x + 20.0, c.y + 38.0, 540.0, 24.0), v.profile_status.clone(), 13.5, true, TEXT, Align::Left);
     p.para(rect(c.x + 20.0, c.y + 66.0, 540.0, 40.0), v.preview.clone(), 11.5, MUTED);
     p.dropdown(rect(c.x + 580.0, c.y + 52.0, c.w - 600.0, 38.0), "Selected game", drop_value(v, Drop::Game), Drop::Game);
@@ -958,7 +1125,20 @@ fn profile(p: &mut P, v: &View) {
     field(p, v, Field::Epp, x1, c.y + 136.0, w);
     field(p, v, Field::Restore, x2, c.y + 136.0, w);
     field(p, v, Field::Delay, x1, c.y + 210.0, w);
-    p.toggle(rect(c.x + 20.0, c.y + 276.0, c.w - 40.0, 32.0), "Windows notifications", v.form.notifications, Act::Toggle(Tog::Notifications));
+    if v.control_mode == crate::policy::center::Mode::Managed {
+        p.para(
+            rect(x2, c.y + 202., w, 64.),
+            "Smart control restores the previous settings regardless of the saved choice.",
+            11.5,
+            WARM,
+        );
+    }
+    p.toggle(
+        rect(c.x + 20.0, c.y + 276.0, c.w - 40.0, 32.0),
+        if v.quiet_start { "Notifications paused by Quiet start" } else { "Windows notifications" },
+        v.form.notifications,
+        Act::Toggle(Tog::Notifications),
+    );
 
     let c = rect(X0 + 460.0, 212.0, 444.0, 340.0);
     p.card(c, "ADAPTIVE THERMAL ENGINE");
@@ -969,15 +1149,41 @@ fn profile(p: &mut P, v: &View) {
     field(p, v, Field::Assist, x1, c.y + 184.0, w);
     field(p, v, Field::Class1Cap, x2, c.y + 184.0, w);
     field(p, v, Field::Class1Epp, x1, c.y + 258.0, w);
-    p.para(rect(x2, c.y + 244.0, w, 70.0), "Holds the target on a 3-minute average; cuts at once 5 °C above it or on throttling. Where the GPU makes the heat, only throttling cuts, from the safest cap learned in play.", 10.5, MUTED);
+    p.para(
+        rect(x2, c.y + 244.0, w, 70.0),
+        "Tracks a 3-minute average. Heat spikes and throttling can lower the cap. Set FPS goals in Game tuning.",
+        10.5,
+        MUTED,
+    );
 
     let c = rect(X0, 568.0, CW, 132.0);
     p.card(c, "SAVE");
-    p.button(rect(c.x + 20.0, c.y + 40.0, 200.0, 36.0), "Save global profile", Kind::Accent, Act::Btn(Btn::SaveGlobal));
+    p.button(
+        rect(c.x + 20.0, c.y + 40.0, 200.0, 36.0),
+        "Save global profile",
+        if v.profile_game.is_none() { Kind::Accent } else { Kind::Normal },
+        Act::Btn(Btn::SaveGlobal),
+    );
     p.button(rect(c.x + 230.0, c.y + 40.0, 150.0, 36.0), "Load global", Kind::Normal, Act::Btn(Btn::LoadGlobal));
-    p.text(rect(c.x + 396.0, c.y + 40.0, c.w - 416.0, 36.0), "Global: used by every game without its own profile", 11.0, false, MUTED, Align::Left);
+    p.text(
+        rect(c.x + 396.0, c.y + 40.0, c.w - 416.0, 36.0),
+        "Global: used by every game without its own profile",
+        11.0,
+        false,
+        MUTED,
+        Align::Left,
+    );
+    if v.selected_game.is_none() {
+        p.button(rect(c.x + 20., c.y + 84., 200., 36.), "Manage games", Kind::Normal, Act::Nav(Page::Games));
+        return;
+    }
     p.button(rect(c.x + 20.0, c.y + 84.0, 200.0, 36.0), "Load selected game", Kind::Normal, Act::Btn(Btn::LoadGame));
-    p.button(rect(c.x + 230.0, c.y + 84.0, 220.0, 36.0), "Save for selected game", Kind::Normal, Act::Btn(Btn::SaveGame));
+    p.button(
+        rect(c.x + 230.0, c.y + 84.0, 220.0, 36.0),
+        "Save for selected game",
+        if v.profile_game.is_some() { Kind::Accent } else { Kind::Normal },
+        Act::Btn(Btn::SaveGame),
+    );
     p.button(rect(c.x + 460.0, c.y + 84.0, 200.0, 36.0), "Clear game override", Kind::Normal, Act::Btn(Btn::ClearGame));
 }
 
@@ -992,8 +1198,17 @@ fn cpu(p: &mut P, v: &View) {
         let a = Act::Btn(Btn::Preset(k as u8));
         let sel = v.preset == Some(k);
         let hover = p.hovered(a);
-        p.fill(r, 12.0, if sel { ACCENT.alpha(40) } else if hover { CONTROL_HOVER } else { CONTROL });
-        p.stroke(r, 12.0, if sel { ACCENT } else { LINE });
+        if sel || hover {
+            p.glow(r, 12.0, ACCENT);
+        }
+        let fill = if sel {
+            Color::hex(0x0C2A3C)
+        } else if hover {
+            CONTROL_HOVER
+        } else {
+            CONTROL
+        };
+        p.plate(r, 12.0, fill, Some(if sel { ACCENT } else { LINE }));
         p.text(rect(r.x + 14.0, r.y + 14.0, r.w - 28.0, 22.0), names[k], 14.0, true, TEXT, Align::Left);
         p.text(rect(r.x + 14.0, r.y + 40.0, r.w - 28.0, 18.0), subs[k], 11.0, false, if sel { ACCENT } else { MUTED }, Align::Left);
         p.hit(r, a);
@@ -1006,19 +1221,46 @@ fn cpu(p: &mut P, v: &View) {
         11.5,
         MUTED,
     );
-    let c = rect(X0, 368.0, CW, 116.0);
+    let c = rect(X0, 368.0, CW, 105.0);
     p.card(c, "PROCESSOR");
-    p.para(rect(c.x + 20.0, c.y + 40.0, c.w - 40.0, 64.0), v.processor.clone(), 12.5, BODY);
+    p.para(rect(c.x + 20.0, c.y + 40.0, c.w - 40.0, 54.0), v.processor.clone(), 12.5, BODY);
+    // A manual preset disables Auto. Surface the other two scopes next to it.
+    let active = v.control_mode != crate::policy::center::Mode::Safe && v.auto_cpu;
+    for (i, (title, value, note, link, act)) in [
+        (
+            "AUTOMATIC PROFILES",
+            if active { "Auto on" } else { "Auto off" },
+            "Game profiles take effect when a listed game starts. A manual preset switches them off.",
+            "Manage games",
+            Act::Nav(Page::Games),
+        ),
+        (
+            "CONTROL MODE",
+            v.control_mode.label(),
+            "Check the control mode before changing workload priority or background frame limits.",
+            "Activity",
+            Act::Btn(Btn::Center(crate::policy::center::Action::Overview)),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let panel = rect(X0 + 460. * i as f32, 489., 444., 211.);
+        p.card(panel, title);
+        p.text(rect(panel.x + 20., 529., 404., 32.), value, 19., true, if i == 0 { ACCENT } else { CAP }, Align::Left);
+        p.para(rect(panel.x + 20., 571., 404., 55.), note, 13., BODY);
+        p.button(rect(panel.x + 20., 642., 200., 38.), link, Kind::Normal, act);
+    }
 }
 
 fn tool_tag(p: &mut P, x: f32, y: f32, label: &str) {
     let color = match label {
         "Managed" => COOL,
         "Ready" | "Already open" => ACCENT,
-        "Not found" | "Start failed" | "Stopped" | "Still open" => WARM,
+        "Not found" | "Start failed" | "Start manually" | "Retry pending" | "Stopped" | "Still open" => WARM,
         _ => MUTED,
     };
-    p.fill(rect(x, y, 100.0, 24.0), 12.0, color.alpha(26));
+    p.plate(rect(x, y, 100.0, 24.0), 7.0, color.alpha(26), Some(color.alpha(120)));
     p.text(rect(x + 3.0, y, 94.0, 24.0), label, 11.0, true, color, Align::Center);
 }
 
@@ -1039,27 +1281,59 @@ fn sensors(p: &mut P, v: &View) {
     p.dropdown(rect(x + 636.0, c.y + 61.0, 228.0, 36.0), "Start HWiNFO", drop_value(v, d), d);
     p.fill(rect(x, c.y + 113.0, 864.0, 1.0), 0.0, LINE);
     for (offset, title, enabled, act, tool, help) in [
-        (0.0, "MSI Afterburner", v.afterburner_games, Tog::Afterburner, Tool::Afterburner, "Starts with games. Your GPU profile stays under your control."),
-        (446.0, "RivaTuner (RTSS)", v.rtss_games, Tog::Rtss, Tool::Rtss, "Starts with games to supply FPS when available."),
+        (
+            0.0,
+            "MSI Afterburner",
+            v.afterburner_games,
+            Tog::Afterburner,
+            Tool::Afterburner,
+            "Starts in the tray with your games. Keeps your GPU settings.",
+        ),
+        (446.0, "RivaTuner (RTSS)", v.rtss_games, Tog::Rtss, Tool::Rtss, "FPS, frame times and limits in Game tuning."),
     ] {
         let left = x + offset;
         p.toggle(rect(left, c.y + 126.0, 284.0, 30.0), title, enabled, Act::Toggle(act));
         tool_tag(p, left + 318.0, c.y + 129.0, &v.tool_status[tool.i()]);
-        let text = if enabled { help } else { "Manual start. Victus leaves this tool to you." };
-        p.text(rect(left, c.y + 159.0, 418.0, 20.0), text, 11.5, false, BODY, Align::Left);
+        let off = v.tool_off[tool.i()].as_str();
+        let (text, color) = if !enabled && v.tool_status[tool.i()] == "Already open" {
+            ("Off. Still open because Victus did not start it; close it yourself.", WARM)
+        } else if !enabled {
+            ("Manual start. Victus leaves this tool to you.", BODY)
+        } else if !off.is_empty() {
+            (off, WARM)
+        } else {
+            (help, BODY)
+        };
+        p.text(rect(left, c.y + 159.0, 418.0, 20.0), text, 11.5, false, color, Align::Left);
     }
     p.fill(rect(x, c.y + 194.0, 864.0, 1.0), 0.0, LINE);
-    p.text(rect(x, c.y + 207.0, 864.0, 22.0),
-        "After the last game, Victus waits for the profile delay and closes only the tools it started. Apps you opened stay open.",
-        12.0, false, TEXT, Align::Left);
+    p.toggle(rect(x, c.y + 201., 330., 32.), "Quiet start", v.quiet_start, Act::Toggle(Tog::QuietStart));
+    p.para(
+        rect(x + 350., c.y + 199., 514., 40.),
+        if v.quiet_start {
+            "Background tools, no routine alerts. Use the Victus tray menu to show a tool. Approve sleep protection in Sleep guard."
+        } else {
+            "Automatic launches may show windows or permission prompts. Right-click the Victus tray icon to show a tool."
+        },
+        11.5,
+        BODY,
+    );
     p.toggle(rect(x, c.y + 242.0, 330.0, 32.0), "Force-close hidden MSI and RTSS", v.end_hidden_tools, Act::Toggle(Tog::EndHidden));
-    p.para(rect(x + 350.0, c.y + 241.0, 514.0, 45.0),
-        "If a managed tool stays in the tray for 4 seconds after a close request, this can end it. Unsaved changes may be lost. HWiNFO is never forced to quit.", 11.5, MUTED);
+    p.para(
+        rect(x + 350.0, c.y + 241.0, 514.0, 45.0),
+        "If a managed tool stays in the tray for 4 seconds after a close request, this can end it. Unsaved changes may be lost. HWiNFO is never forced to quit.",
+        11.5,
+        MUTED,
+    );
 
     let c = rect(X0, 402.0, 444.0, 162.0);
     p.card(c, "CHECK SENSORS");
-    p.para(rect(c.x + 20.0, c.y + 38.0, c.w - 40.0, 54.0),
-        "Check HWiNFO, Windows sensors and CPU settings. The read-only report is saved as sensor-check.txt.", 11.5, BODY);
+    p.para(
+        rect(c.x + 20.0, c.y + 38.0, c.w - 40.0, 54.0),
+        "Check HWiNFO, Windows sensors and CPU settings. The read-only report is saved as sensor-check.txt.",
+        11.5,
+        BODY,
+    );
     p.button(rect(c.x + 20.0, c.y + 103.0, 162.0, 38.0), "Check sensors", Kind::Accent, Act::Btn(Btn::CheckSensors));
     p.para(rect(c.x + 200.0, c.y + 95.0, c.w - 220.0, 57.0), v.check_note.clone(), 11.0, MUTED);
 
@@ -1086,13 +1360,281 @@ fn health_card(p: &mut P, c: Rect, title: &str, card: &crate::policy::health::Ca
     p.card(c, title);
     p.text(rect(c.x + 20.0, c.y + 36.0, c.w - 40.0, 22.0), card.head.clone(), 13.5, true, mark_color(card.mark), Align::Left);
     let mut y = y;
-    let row_height = match card.rows.len() { 0..=6 => 19.0, 7 => 17.0, _ => 16.0 };
+    let row_height = match card.rows.len() {
+        0..=6 => 19.0,
+        7 => 17.0,
+        _ => 16.0,
+    };
     for (label, value) in card.rows.iter().take(8) {
         p.text(rect(c.x + 20.0, y, 108.0, row_height), label.clone(), 11.0, false, MUTED, Align::Left);
         p.text(rect(c.x + 130.0, y, c.w - 150.0, row_height), value.clone(), 11.5, false, TEXT, Align::Left);
         y += row_height;
     }
     y
+}
+
+fn tuning_title(p: &mut P, v: &View, label: &str) {
+    let c = rect(X0, 84., CW, 58.);
+    p.card(c, "");
+    p.text(rect(X0 + 20., 84., 539., 58.), label, 13., true, TEXT, Align::Left);
+    p.dropdown(rect(X0 + 576., 95., 308., 36.), "", drop_value(v, Drop::Game), Drop::Game);
+}
+fn tuning(p: &mut P, v: &View) {
+    use crate::policy::tuning::Key::*;
+    tuning_title(
+        p,
+        v,
+        if v.selected_game.is_some() {
+            "Per game   ·   Saved automatically for the next session"
+        } else {
+            "Add a game in My games > Library to start."
+        },
+    );
+    if v.selected_game.is_none() {
+        p.button(rect(X0, 164., 213., 40.), "Manage games", Kind::Accent, Act::Nav(Page::Games));
+        return;
+    }
+    let fc5 = v.selected_game.and_then(|i| v.games.get(i)).is_some_and(|g| g.0 == crate::settings::FC5);
+    let pref = v.tuning;
+    for (i, (title, keys)) in
+        [("FRAME RATE AND CPU", [Goal, Limit, Generation, Learn]), ("GRAPHICS FOR COMPARISONS", [Resolution, Quality, Scaling, Power])]
+            .into_iter()
+            .enumerate()
+    {
+        let x = X0 + i as f32 * 460.;
+        let c = rect(x, 156., 444., 254.);
+        p.card(c, title);
+        for (j, k) in keys.into_iter().enumerate() {
+            let d = Drop::Tuning(k);
+            p.dropdown(rect(x + 20. + (j % 2) as f32 * 209., 220. + (j / 2) as f32 * 72., 195., 36.), k.title(), drop_value(v, d), d)
+        }
+        let note = if i == 0 {
+            if pref.multiple() > 1 {
+                format!(
+                    "{} FPS base limit assumes ×{} generation. Verify the counting mode in your game.",
+                    pref.target(),
+                    pref.multiple()
+                )
+            } else if pref.monitor_only {
+                "Track your goal without writing an RTSS limit.".into()
+            } else {
+                "Keeps stricter RTSS limits. Use base FPS only if RTSS counts frames before generation.".into()
+            }
+        } else {
+            if fc5 && v.fc5_backup {
+                "OMEN switching is skipped for Far Cry 5. Start in Balanced. Graphics labels are for comparisons only.".into()
+            } else {
+                "For comparison only. To switch power automatically, open Performance > OMEN Gaming Hub.".into()
+            }
+        };
+        p.para(rect(x + 20., 344., 404., 56.), note, 12., BODY);
+    }
+    let c = rect(X0, 424., CW, 137.);
+    p.card(c, "GAME TOOLS");
+    for (j, k) in [Tools, Capture].into_iter().enumerate() {
+        let d = Drop::Tuning(k);
+        p.dropdown(rect(X0 + 20. + j as f32 * 209., 490., 195., 36.), k.title(), drop_value(v, d), d)
+    }
+    let msg = match pref.tools {
+        0 => "Start the tools enabled in Sensors. Tools already open stay under your control.",
+        1 => "Use HWiNFO. Add RTSS for limiting, raw frames or missing FPS. Leave Afterburner closed.",
+        2 => "Also start RTSS for its overlay. Keep your current overlay settings.",
+        _ => "Keep Afterburner for GPU profiles. RTSS starts on demand. Afterburner may also launch it.",
+    };
+    p.para(rect(X0 + 462., 466., 416., 68.), msg, 12.5, BODY);
+    p.text(rect(X0 + 462., 527., 416., 22.), "Sensors switches have priority in every mode.", 11., false, MUTED, Align::Left);
+    let c = rect(X0, 575., CW, 125.);
+    p.card(c, "RTSS STATUS");
+    let policy_rtss = v.tuning.flags([true; 3], false)[crate::policy::game_tools::Tool::Rtss.i()];
+    let note = if !v.rtss_games {
+        "RTSS is off in Sensors. FPS control is inactive."
+    } else if !policy_rtss && v.tune_status.is_empty() {
+        "RTSS starts for this game only when sensor polls show no FPS (Measure only with Sensor polls only)."
+    } else if v.tune_status.is_empty() {
+        "Waiting for this game. Existing RTSS settings return when the session ends."
+    } else {
+        v.tune_status.as_str()
+    };
+    let hint = if !v.auto_cpu {
+        "Auto CPU is off. The CPU strategy needs Auto and an adaptive profile."
+    } else {
+        use crate::policy::governor::Mode;
+        match pref.mode() {
+            Mode::Efficiency => "Efficiency tests smaller caps when play is smooth. CPU only.",
+            Mode::Balanced => "Balanced allows one exploratory reduction per session. CPU only.",
+            Mode::Performance => "Performance skips savings tests. Thermal limits still apply.",
+            Mode::HeatOnly => "Heat only follows the thermal controller without FPS tests.",
+        }
+    };
+    p.para(rect(X0 + 20., 613., 611., 40.), note, 12., if v.rtss_games { BODY } else { WARM });
+    p.para(rect(X0 + 20., 655., 611., 38.), hint, 11.5, MUTED);
+    if fc5 {
+        let label = if v.fc5_backup { "Undo Far Cry 5 preset" } else { "Apply 90 FPS · 2.8–3.1 GHz" };
+        p.button(rect(X0 + 645., 589., 239., 39.), label, Kind::Accent, Act::Btn(Btn::FarCryPreset));
+        p.button(rect(X0 + 645., 643., 239., 39.), "Session review", Kind::Normal, Act::Nav(Page::Review));
+    } else {
+        p.button(rect(X0 + 698., 619., 186., 40.), "Session review", Kind::Accent, Act::Nav(Page::Review));
+    }
+}
+fn omen_page(p: &mut P, v: &View) {
+    let a = rect(X0, 84., CW, 122.);
+    p.card(a, "AUTOMATION   /   ALL LISTED GAMES");
+    p.toggle(rect(X0 + 20., 122., 280., 36.), "Switch OMEN with games", v.omen_games, Act::Toggle(Tog::Omen));
+    p.toggle(rect(X0 + 323., 122., 330., 36.), "Allow mouse clicks in OMEN", v.omen_tap, Act::Toggle(Tog::OmenTap));
+    p.text(
+        rect(X0 + 20., 164., 665., 24.),
+        if v.quiet_start {
+            "Quiet start uses an open OMEN window without mouse clicks. Manual tests can show OMEN."
+        } else {
+            "When enabled, Victus can bring OMEN forward and move the pointer to click its controls."
+        },
+        12.,
+        false,
+        BODY,
+        Align::Left,
+    );
+    p.button(rect(X0 + 700., 128., 184., 38.), "Manage games", Kind::Normal, Act::Nav(Page::Games));
+    for (i, (head, label, note)) in [
+        (
+            "WHILE PLAYING ON AC",
+            "Performance",
+            "Start the first listed game to use Manual and your saved Dynamic fan curve. Points stay unchanged.",
+        ),
+        ("AFTER PLAYING", "Balanced", "Restore Auto fans when the last game closes, you unplug or you turn switching off."),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = X0 + i as f32 * 460.;
+        p.card(rect(x, 220., 444., 150.), head);
+        let color = if !v.omen_games {
+            MUTED
+        } else if i == 0 {
+            WARM
+        } else {
+            COOL
+        };
+        p.fill(rect(x + 20., 270., 4., 24.), 2., color);
+        p.text(rect(x + 36., 261., 390., 42.), label, 21., true, TEXT, Align::Left);
+        p.para(rect(x + 20., 308., 402., 48.), note, 12.5, BODY);
+    }
+    p.card(rect(X0, 384., CW, 138.), "OMEN STATUS");
+    let label = if v.omen_busy {
+        "Working…"
+    } else if v.omen_warning {
+        "Needs attention"
+    } else if !v.omen_last.is_empty() {
+        &v.omen_last
+    } else {
+        "No reading yet"
+    };
+    let color = if v.omen_warning {
+        WARM
+    } else if v.omen_busy {
+        ACCENT
+    } else if !v.omen_last.is_empty() {
+        COOL
+    } else {
+        BODY
+    };
+    p.text(rect(X0 + 20., 421., 245., 36.), label, 18., true, color, Align::Left);
+    p.text(
+        rect(X0 + 20., 460., 245., 22.),
+        if v.omen_warning && !v.omen_last.is_empty() {
+            format!("Last confirmed · {}", v.omen_last)
+        } else if v.omen_warning {
+            "See details or open Events".into()
+        } else {
+            "Last confirmed in Gaming Hub".into()
+        },
+        11.5,
+        false,
+        MUTED,
+        Align::Left,
+    );
+    let msg = if !v.omen_note.is_empty() {
+        &v.omen_note[..]
+    } else if v.omen_games {
+        "Waiting for a listed game on AC power."
+    } else {
+        "Switching is off. Use Check mode to read the selected tile."
+    };
+    p.para(rect(X0 + 271., 420., 596., 55.), msg, 13., TEXT);
+    let status = if v.omen_games && !v.omen_game.is_empty() {
+        format!("Game   ·   {}", v.omen_game)
+    } else if v.omen_games {
+        "No listed game running".into()
+    } else {
+        "Automatic switching off".into()
+    };
+    p.text(rect(X0 + 271., 479., 590., 23.), status, 11.5, false, MUTED, Align::Left);
+    p.card(rect(X0, 536., CW, 164.), "CONNECTION TEST");
+    p.para(rect(X0+20.,577.,840.,48.),"Plug in and close all games. Start in Balanced and leave the mouse and keyboard idle during the test. Victus verifies Performance with the curve, then Balanced with Auto fans.",12.5,BODY);
+    if !v.omen_busy {
+        p.button(rect(X0 + 20., 639., 185., 39.), "Test both modes", Kind::Accent, Act::Btn(Btn::TestOmen));
+        p.button(
+            rect(X0 + 217., 639., 167., 39.),
+            if v.omen_sync { "Sync now" } else { "Check mode" },
+            Kind::Normal,
+            Act::Btn(Btn::CheckOmen),
+        );
+    } else {
+        p.text(rect(X0 + 20., 639., 380., 39.), "Waiting for Gaming Hub…", 13., false, ACCENT, Align::Left);
+    }
+    p.text(rect(X0 + 405., 639., 310., 39.), "Testing works with OMEN switching off.", 11.5, false, MUTED, Align::Left);
+    p.button(rect(X0 + 730., 639., 154., 39.), "View events", Kind::Normal, Act::Nav(Page::Events));
+}
+
+fn review_page(p: &mut P, v: &View) {
+    let r = &v.review;
+    tuning_title(p, v, &r.headline);
+    if r.workload.is_empty() {
+        p.card(rect(X0, 156., CW, 230.), "SESSION REVIEW");
+        p.text(rect(X0 + 20., 206., 850., 32.), "No session report yet", 19., true, TEXT, Align::Left);
+        p.para(rect(X0+20.,250.,850.,55.),"Use an automatic CPU profile for at least one minute. A report needs at least ten samples. Check the sensor source if readings are missing.",13.,BODY);
+        p.button(rect(X0 + 20., 326., 183., 38.), "Manage games", Kind::Accent, Act::Nav(Page::Games));
+        p.button(rect(X0 + 215., 326., 165., 38.), "Sensors", Kind::Normal, Act::Nav(Page::Sensors));
+        p.button(rect(X0 + 392., 326., 204., 38.), "Open data folder", Kind::Normal, Act::Btn(Btn::OpenFolder));
+        return;
+    }
+    let c = rect(X0, 156., CW, 150.);
+    p.card(c, "PERFORMANCE");
+    p.text(rect(c.x + 20., c.y + 36., 860., 26.), &r.workload, 16., true, TEXT, Align::Left);
+    p.text(rect(c.x + 20., c.y + 65., 860., 22.), &r.temps, 13., false, BODY, Align::Left);
+    p.text(rect(c.x + 20., c.y + 91., 860., 20.), &r.limit, 12., false, ACCENT, Align::Left);
+    p.text(rect(c.x + 20., c.y + 115., 860., 20.), &r.context, 11.5, false, MUTED, Align::Left);
+    let c = rect(X0, 320., CW, 188.);
+    p.card(c, "FRAME TIMES AND MEMORY");
+    p.text(rect(c.x + 20., c.y + 34., 860., 25.), &r.frames, 15., true, TEXT, Align::Left);
+    for (i, s) in [&r.hitches, &r.nearby, &r.memory, &r.trials].into_iter().enumerate() {
+        let prefix = match i {
+            2 if !s.is_empty() => "VRAM    ",
+            3 if !s.is_empty() => "CPU throttled / sampled    ",
+            _ => "",
+        };
+        p.text(
+            rect(c.x + 20., c.y + 63. + i as f32 * 27., 860., 24.),
+            format!("{prefix}{s}"),
+            12.5,
+            false,
+            if i == 1 { MUTED } else { BODY },
+            Align::Left,
+        );
+    }
+    let c = rect(X0, 522., CW, 178.);
+    p.card(c, "COMPARISON AND NEXT STEP");
+    p.text(rect(c.x + 20., c.y + 36., 860., 24.), &r.vs, 13., true, ACCENT, Align::Left);
+    p.para(rect(c.x + 20., c.y + 71., 642., 67.), &r.advice, 13.5, TEXT);
+    p.text(
+        rect(c.x + 20., c.y + 143., 624., 20.),
+        "The latest files in the data folder may belong to another game.",
+        11.5,
+        false,
+        MUTED,
+        Align::Left,
+    );
+    p.button(rect(c.x + 682., c.y + 72., 202., 36.), "Game tuning", Kind::Accent, Act::Nav(Page::Tuning));
+    p.button(rect(c.x + 682., c.y + 118., 202., 36.), "Open data folder", Kind::Normal, Act::Btn(Btn::OpenFolder));
 }
 
 fn health(p: &mut P, v: &View) {
@@ -1102,8 +1644,18 @@ fn health(p: &mut P, v: &View) {
     let name = if h.game.is_empty() { "No game chosen".to_string() } else { h.game.clone() };
     p.text(rect(bar.x + 20.0, bar.y, 300.0, bar.h), name, 15.0, true, TEXT, Align::Left);
     p.text(rect(bar.x + 330.0, bar.y, 290.0, bar.h), h.scope.clone(), 11.5, false, MUTED, Align::Left);
-    let value = if v.selected_game.is_some() { drop_value(v, Drop::Game) } else if h.game.is_empty() { ("Choose a game".into(), false) } else { (h.game.clone(), true) };
-    p.dropdown(rect(bar.x + bar.w - 280.0, bar.y + 8.0, 260.0, 36.0), "", value, Drop::Game);
+    let value = if v.selected_game.is_some() {
+        drop_value(v, Drop::Game)
+    } else if h.game.is_empty() {
+        ("Choose a game".into(), false)
+    } else {
+        (h.game.clone(), true)
+    };
+    if v.games.is_empty() {
+        p.button(rect(bar.x + bar.w - 280.0, bar.y + 8.0, 260.0, 36.0), "Manage games", Kind::Normal, Act::Nav(Page::Games));
+    } else {
+        p.dropdown(rect(bar.x + bar.w - 280.0, bar.y + 8.0, 260.0, 36.0), "", value, Drop::Game);
+    }
 
     let (w, hh) = (444.0, 268.0);
     let (top, low) = (148.0, 148.0 + hh + 16.0);
@@ -1168,10 +1720,17 @@ fn system(p: &mut P, v: &View) {
             p.fill(rect(c.x + 12.0, y, c.w - 24.0, 24.0), 6.0, BG.alpha(110));
         }
         p.text(rect(c.x + 20.0, y, 272.0, 24.0), r.label.clone(), 12.0, false, BODY, Align::Left);
-        p.text(rect(vx, y, sx - vx - 12.0, 24.0), r.value.clone(), 12.0, r.tone == Tone::Warn, if r.dim { MUTED } else { TEXT }, Align::Left);
+        p.text(
+            rect(vx, y, sx - vx - 12.0, 24.0),
+            r.value.clone(),
+            12.0,
+            r.tone == Tone::Warn,
+            if r.dim { MUTED } else { TEXT },
+            Align::Left,
+        );
         let color = tone_color(r.tone);
         let pill = rect(sx, y + 3.0, 108.0, 18.0);
-        p.fill(pill, 9.0, color.alpha(34));
+        p.plate(pill, 6.0, color.alpha(34), None);
         p.text(pill, r.status.clone(), 10.5, false, color, Align::Center);
     }
     let y = c.y + 420.0;
@@ -1243,14 +1802,35 @@ pub mod tests {
                 last: crate::policy::health::Card {
                     head: "08/12 21:40 · 1 h 12 min · comfortable".into(),
                     mark: Mark::Good,
-                    rows: vec![("CPU".into(), "72 °C (P95 76, max 78) · 41 W".into()), ("GPU held by".into(), "its power limit 62 %, heat 0 %".into())],
+                    rows: vec![
+                        ("CPU".into(), "72 °C (P95 76, max 78) · 41 W".into()),
+                        ("GPU held by".into(), "its power limit 62 %, heat 0 %".into()),
+                    ],
                     note: "No sign of strain: no heat slowdown, and the power limit is normal under full load.".into(),
                 },
-                cost: crate::policy::health::Card { head: "Down to 3.1 GHz, no frames lost".into(), mark: Mark::Good, note: "A cap of 3.1 GHz for this game would likely keep the frames with less heat.".into(), ..Default::default() },
-                cost_table: vec![["3.4 GHz", "92", "44 W", "78 °C", "96 %"].map(String::from), ["3.1 GHz", "91", "36 W", "73 °C", "94 %"].map(String::from)],
-                cooling: crate::policy::health::Card { head: "Steady since 08/12".into(), mark: Mark::Good, rows: vec![("CPU".into(), "0.75 → 0.76 °C per W (+1 %)".into())], note: "The cooling does as well as at first.".into() },
+                cost: crate::policy::health::Card {
+                    head: "Down to 3.1 GHz, no frames lost".into(),
+                    mark: Mark::Good,
+                    note: "A cap of 3.1 GHz for this game would likely keep the frames with less heat.".into(),
+                    ..Default::default()
+                },
+                cost_table: vec![
+                    ["3.4 GHz", "92", "44 W", "78 °C", "96 %"].map(String::from),
+                    ["3.1 GHz", "91", "36 W", "73 °C", "94 %"].map(String::from),
+                ],
+                cooling: crate::policy::health::Card {
+                    head: "Steady since 08/12".into(),
+                    mark: Mark::Good,
+                    rows: vec![("CPU".into(), "0.75 → 0.76 °C per W (+1 %)".into())],
+                    note: "The cooling does as well as at first.".into(),
+                },
                 cooling_points: [vec![0.0, 0.02, -0.01, 0.01], vec![0.0, 0.0, 0.01, 0.0]],
-                battery: crate::policy::health::Card { head: "Full and plugged in while you play".into(), mark: Mark::Watch, rows: vec![("Charge".into(), "100 % on average, full in 95 % of readings".into())], note: "Heat with a full charge wears a battery fastest.".into() },
+                battery: crate::policy::health::Card {
+                    head: "Full and plugged in while you play".into(),
+                    mark: Mark::Watch,
+                    rows: vec![("Charge".into(), "100 % on average, full in 95 % of readings".into())],
+                    note: "Heat with a full charge wears a battery fastest.".into(),
+                },
             },
             ..Default::default()
         }
@@ -1281,9 +1861,10 @@ pub mod tests {
                     assert!(inside(r), "{page:?}: {c:?} outside the window");
                 }
             }
-            // Navigation and Exit on every page.
-            for pg in PAGES {
-                assert!(f.hits.iter().any(|(_, a)| *a == Act::Nav(pg)));
+            // Every section stays accessible. The remaining destinations are local tabs.
+            for number in 1..=5 {
+                let route = section_shortcut(number).unwrap();
+                assert!(f.hits.iter().any(|(_, a)| *a == route));
             }
             assert!(f.hits.iter().any(|(_, a)| *a == Act::Btn(Btn::Exit)));
             assert_eq!(f.input.is_some(), page == Page::Games);
@@ -1325,6 +1906,10 @@ pub mod tests {
             Act::Toggle(Tog::Afterburner),
             Act::Toggle(Tog::Rtss),
             Act::Toggle(Tog::EndHidden),
+            Act::Toggle(Tog::Omen),
+            Act::Toggle(Tog::OmenTap),
+            Act::Btn(Btn::CheckOmen),
+            Act::Btn(Btn::TestOmen),
             Act::Btn(Btn::CheckSensors),
             Act::Btn(Btn::CheckSetup),
             Act::Btn(Btn::SaveSetup),
@@ -1337,7 +1922,19 @@ pub mod tests {
         for k in 0..5 {
             assert!(acts.contains(&Act::Btn(Btn::Preset(k))));
         }
-        for f in [Field::Cap, Field::Boost, Field::Epp, Field::Restore, Field::Delay, Field::Class1Cap, Field::Target, Field::Floor, Field::Assist, Field::Class1Epp, Field::HwinfoStart] {
+        for f in [
+            Field::Cap,
+            Field::Boost,
+            Field::Epp,
+            Field::Restore,
+            Field::Delay,
+            Field::Class1Cap,
+            Field::Target,
+            Field::Floor,
+            Field::Assist,
+            Field::Class1Epp,
+            Field::HwinfoStart,
+        ] {
             assert!(acts.contains(&Act::Open(Drop::Field(f))), "{f:?} missing");
         }
     }
@@ -1376,12 +1973,24 @@ pub mod tests {
         // check the page says it is reading.
         let dot = |f: &Frame| f.cmds.iter().any(|c| matches!(c, Cmd::Circle { color, .. } if *color == WARM));
         assert!(dot(&f));
-        let quiet = build(&View { setup_drift: false, setup_rows: Vec::new(), ..v.clone() }, &Ui { page: Some(Page::System), ..Default::default() });
+        let quiet = build(
+            &View { setup_drift: false, setup_rows: Vec::new(), ..v.clone() },
+            &Ui { page: Some(Page::System), ..Default::default() },
+        );
         assert!(!dot(&quiet) && texts(&quiet).contains(&"Reading your setup...".to_string()));
         // The Health page: the game, its cards, the table of caps, and the game selector.
         let f = build(&v, &Ui { page: Some(Page::Health), ..Default::default() });
         let t = texts(&f);
-        for s in ["rdr2.exe", "7 sessions since 08/12", "LAST SESSION", "Down to 3.1 GHz, no frames lost", "GPU-bound", "3.1 GHz", "Steady since 08/12", "Full and plugged in while you play"] {
+        for s in [
+            "rdr2.exe",
+            "7 sessions since 08/12",
+            "LAST SESSION",
+            "Down to 3.1 GHz, no frames lost",
+            "GPU-bound",
+            "3.1 GHz",
+            "Steady since 08/12",
+            "Full and plugged in while you play",
+        ] {
             assert!(t.contains(&s.to_string()), "{s} missing");
         }
         assert!(f.hits.iter().any(|(_, a)| *a == Act::Open(Drop::Game)));

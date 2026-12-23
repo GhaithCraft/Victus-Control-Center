@@ -3,6 +3,146 @@
 Every version of Victus Control Center, newest first. Each one installs over the one
 before it, keeping settings, game library and logs.
 
+## 15.2.0 • Tools close again, quietly
+
+- Close HWiNFO, RTSS and MSI Afterburner after the last game again. Since 15.0 Victus runs
+  without administrator rights and Windows dropped its requests to these elevated tools.
+  A short elevated helper now closes, hides or shows only the copy Victus started.
+- Quiet start opens the tools again where Windows elevates without a consent prompt, and
+  hides their windows as they appear. Recognize the sensor window title of HWiNFO 8.60.
+  Where Windows asks for consent, Quiet start still leaves the tools to you.
+- The game library shows each game's own icon from its executable.
+- New angular neon look for all pages. Their order and controls are unchanged.
+- New README in English and Arabic, detailed guides under `docs` and new screenshots.
+  `tools/build-windows.ps1` now builds from a fresh clone.
+
+## 15.1.0 • Game dashboard and quiet startup
+
+- Consolidate navigation into five sections and keep game profile drafts tied to the selected game.
+- In Smart control, wait five continuous minutes away before applying a verified 30 FPS RTSS cap. Restore the session limit on foreground changes, with periodic polling as a fallback.
+- Quiet start is on by default. Companion tools request hidden startup and skip automatic elevation prompts. Automatic OMEN switching is limited to the controls of a verified open window.
+- During Quiet start, authorize automatic sleep protection for the current session in Sleep guard. Recovery and manual controls retain their permission prompts.
+
+## 15.0.0 • Smart center for Windows x64
+
+- Arabic and English views for live activity, verified device settings, play analysis and local diagnostics.
+- Separate per-process CPU and GPU measurements. Game, build, desktop, render, focus and power transitions are tracked separately.
+- Hitch episodes with raw counts, total slow time, worst frame, and time-normalized comparisons. Added a bounded trace and a read-only replay example.
+- Observe, Smart control, V14 mode and Safe mode. Optional RTSS background and render caps use a second recovery journal and honor tighter existing limits.
+- Reversible 100 MHz comparisons across matched sessions, smoothness vetoes and a local 20-second forecast measured against the recent trend.
+- User-level dashboard and sign-in task. Device protection and recovery use separate operations. New Victus Monitor and Victus Safe Mode shortcuts.
+- The installer and hardware integrations require a trial on Windows. See the V15 validation notes.
+
+## 14.0.0 • Game-specific CPU control and frame timing
+
+- Choose Efficiency, Balanced, Performance or Heat only per game. Apply the optional, reversible Far Cry 5 preset from Game tuning with games closed. Existing FPS targets remain intact until a change is requested.
+- Check measured demand during recovery as well as normal play. Wait for a minute of stable readings, test 100 MHz steps, undo unsuccessful increases and remember failed trials. Throttling and thermal limits take priority.
+- Start eligible sessions at an efficient cap learned from matched workloads. Keep the saved restore settings separate from the temporary cap.
+- Flag evidence of a lower FPS limit without changing it. Compare lows and hitch counts for estimated play against the full session and save adjacent readings in `last-hitches.json`.
+- Keep older reports readable. The optional read-only history check and regression tests are described in DEVELOPMENT.md.
+
+## 13.3.1 • Switches that say what they do
+
+- Keep awake, Protect sleep and the wake-shortcut switch return to their
+  previous position and explain why when settings.json cannot be saved.
+  Before, the change showed but was lost on the next start.
+- Sensors shows when the running game's Companion policy keeps a tool
+  closed although its switch is on, and when a switched-off tool stays open
+  because Victus did not start it. Game tuning explains when RTSS starts
+  only on demand.
+- Changing Companion policy during play starts or closes tools at once.
+  Other per-game preferences still apply from the next session.
+- Adaptive and Windows notifications on Game profile say they still need
+  Save, and saving says whether the running game keeps its profile.
+- Turning Auto CPU off lists the tools and OMEN that still start with games.
+  A paused Auto (CPU settings changed by another program) is notified once
+  and says how to resume.
+- OMEN mouse clicks, Check and Test report that OMEN is busy instead of
+  ignoring the click.
+
+## 13.3.0 • OMEN fan curve and automatic cooling
+
+- Confirm Performance and Manual on AC, enable Dynamic fan curve only when
+  clearly unchecked, then confirm the combined settings twice.
+- Restore Balanced and Auto after the last managed game. Retain the recovery
+  record until both settings are confirmed.
+- Attempt recovery if the thermal check fails after entering Performance.
+  Explain the failure even after a successful recovery.
+- Include fan checks in Test both modes, manual synchronization, the Arabic
+  and English interface, and the events log. Preserve stored game settings,
+  the existing switches and the user's fan curve.
+
+## 13.2.2 • OMEN mouse clicks and Afterburner startup
+
+- Use ordinary mouse clicks for device navigation and power modes when the
+  saved visible-click permission is enabled. Check progress at each step.
+- Distinguish a two-click test from a general successful OMEN mode test.
+- Verify that Afterburner remains open and allow one delayed shell retry
+  after an early exit. Log exit status when Windows provides it.
+- Preserve game settings, frame rates, language and saved switches.
+
+## 13.2.1 • OMEN startup timing
+
+- Allow up to 40 seconds to obtain the first readable mode, including device navigation.
+  A slow launch leaves at least 15 seconds for the request and confirmation.
+  The worker returns as soon as it confirms the mode.
+- Log when the mode first became readable. Tell the user when no switch was sent
+  because the selection did not stabilize.
+- No changes to game profiles, frame limits or fan settings.
+
+## 13.2.0 • Arabic and English
+
+- The Control Center, installer and uninstaller open in Arabic by default.
+  The language button changes the interface immediately and saves the choice.
+- All twelve pages support right-to-left layout, including controls, lists,
+  menus, scroll regions and the game name input. The tray menu uses the same language.
+- Game settings, the saved FPS cap, external applications and all automation
+  policies keep the behavior of 13.1.1. Diagnostic logs retain their original text.
+
+## 13.1.1 • OMEN startup and switching
+
+- Recheck the HP window after a splash screen closes. Wait for the Power Mode
+  buttons when the tile image loads first. Retry with newly available controls
+  if the requested selection has stayed unchanged.
+- Verify the result twice and report conflicting readings or an unchanged tile.
+  Keep the original Performance error after confirming Balanced. The OMEN
+  page now shows its own on/off state.
+- Add a separate, optional foreground tap for HP versions that ignore the
+  background actions. The new setting defaults to off on installation and upgrade.
+- Retain existing game profiles, FPS settings, history and the Balanced recovery record.
+
+## 13.1.0 • Optional OMEN Gaming Hub automation
+
+- Request Performance during listed games on AC and Balanced after the last
+  one closes. Run the transition independently of Auto CPU and helper settings.
+- Verify the HP application identity and selection, and recover interrupted
+  Balanced requests. Add a read-only check, a two-mode test and event details.
+- Label OMEN sessions separately. Compare PresentMon with adjacent active RTSS
+  frame windows and flag persistent disagreements without adjusting the FPS cap.
+- Keep existing games, CPU settings, saved FPS goals and session history.
+
+## 13.0.0 • Game tuning and session review
+
+- Configure target FPS, frame generation labels, graphics context and companion
+  policy per game. The default target is 90 FPS.
+- Add temporary, verified per-game RTSS limits with restoration on game exit
+  and recovery after interruption. Preserve lower caps and user edits.
+- Learn CPU efficiency from paired loads, power, FPS, smoothness and heat.
+  Keep independent trial records for each frequency.
+- Process available RTSS frame intervals. Show coverage, lows, hitch duration
+  and nearby sensor conditions. Distinguish brief and sustained VRAM pressure.
+- Compare sessions with matching settings and save a local text summary.
+  Existing reports, game library and tray startup remain available.
+
+## 12.10.1 • Start game tools in the tray
+
+- HWiNFO, MSI Afterburner and RTSS start with their initial window hidden when
+  launched by Victus. A temporary check catches delayed main and sensor panels.
+- Right-click the Victus tray icon to show a managed tool. The startup check
+  stops when you use Show, when shutdown begins or after 12 seconds.
+- The existing game list, startup switches, GPU settings and close delay are unchanged.
+  Copies that were already running remain under your control.
+
 ## 12.10.0 • Game tools
 
 - The Sensors page now manages HWiNFO, MSI Afterburner and RTSS across the entire

@@ -9,9 +9,32 @@ use crate::policy::hwinfo_launch::{valid_hwinfo_start, HWINFO_MANUAL, HWINFO_WIT
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub const FC5: &str = "farcry5.exe";
+
+/// Only two per-game entries are changed. Retain absence as distinct from
+/// a copy of the global profile, so Undo also restores inheritance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FarCryBackup {
+    profile: Option<AutoProfileConfig>,
+    tuning: Option<crate::policy::tuning::Preferences>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(rename = "ControlCenter", skip_serializing_if = "crate::policy::center::Options::is_default")]
+    pub center: crate::policy::center::Options,
+    #[serde(rename = "FarCry5BeforeEfficiency", skip_serializing_if = "Option::is_none")]
+    pub fc5_backup: Option<FarCryBackup>,
+    /// Keep automatic companion launches and routine notices out of the way.
+    #[serde(rename = "QuietStart")]
+    pub quiet_start: bool,
+    #[serde(rename = "OMENWithGames")]
+    pub omen_games: bool,
+    #[serde(rename = "OMENVisibleTap", skip_serializing_if = "std::ops::Not::not")]
+    pub omen_tap: bool,
+    #[serde(rename = "GameTuning", skip_serializing_if = "BTreeMap::is_empty")]
+    pub tuning: BTreeMap<String, crate::policy::tuning::Preferences>,
     #[serde(rename = "KeepAwake")]
     pub keep_awake: bool,
     #[serde(rename = "AutoSleep")]
@@ -50,12 +73,21 @@ pub struct Settings {
     /// Programs the app has named as possible games in a notification (12.8.0): each once.
     #[serde(rename = "SuggestedGames")]
     pub suggested_games: Vec<String>,
+    /// Where each listed game's executable was last seen, for its icon.
+    #[serde(rename = "GamePaths", skip_serializing_if = "BTreeMap::is_empty")]
+    pub game_paths: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
     /// What loadSettings starts from before reading the file.
     fn default() -> Self {
         Settings {
+            center: Default::default(),
+            fc5_backup: None,
+            quiet_start: true,
+            omen_games: false,
+            omen_tap: false,
+            tuning: BTreeMap::new(),
             keep_awake: true,
             auto_sleep: true,
             auto_cpu: false,
@@ -71,6 +103,7 @@ impl Default for Settings {
             hwinfo_chosen: false,
             wake_shortcut_only: true,
             suggested_games: Vec::new(),
+            game_paths: BTreeMap::new(),
         }
     }
 }
@@ -84,13 +117,70 @@ impl Settings {
         if !s.auto_profile.valid() {
             s.auto_profile = default_auto_profile();
         }
+        s.tuning.retain(|_, p| p.valid());
         s.game_profiles.retain(|_, c| c.valid());
+        if s.fc5_backup.as_ref().is_some_and(|b| {
+            b.profile.is_some_and(|v| !v.valid())
+                || b.tuning.is_some_and(|p| !p.valid())
+                || !s.game_profiles.contains_key(FC5)
+                || !s.tuning.contains_key(FC5)
+        }) {
+            s.fc5_backup = None;
+        }
         if !valid_hwinfo_start(s.hwinfo_start) {
             s.hwinfo_start = HWINFO_MANUAL;
         }
         s
     }
 
+    pub fn use_omen_for(&self, game: &str) -> bool {
+        self.omen_games && !(game == FC5 && self.fc5_backup.is_some())
+    }
+
+    /// This is an explicit, reversible action, never a settings migration.
+    pub fn toggle_fc5(&mut self) -> Result<(), String> {
+        use crate::policy::tuning::Key;
+        if !crate::policy::auto_cpu::parse_games(&self.game_names)?.contains(FC5) {
+            return Err("Add Far Cry 5 to the game library first.".into());
+        }
+        if let Some(old) = self.fc5_backup.take() {
+            self.game_profiles.remove(FC5);
+            self.tuning.remove(FC5);
+            if let Some(c) = old.profile {
+                self.game_profiles.insert(FC5.into(), c);
+            }
+            if let Some(p) = old.tuning {
+                self.tuning.insert(FC5.into(), p);
+            }
+            return Ok(());
+        }
+        let old = FarCryBackup { profile: self.game_profiles.get(FC5).copied(), tuning: self.tuning.get(FC5).copied() };
+        let mut cpu = old.profile.unwrap_or(self.auto_profile);
+        cpu.adaptive = true;
+        cpu.target_temp = 78;
+        cpu.floor = 2800;
+        cpu.cap = 3100;
+        cpu.class1_cap = 0;
+        if cpu.boost == 0 {
+            cpu.boost = 2;
+        }
+        let mut p = old.tuning.unwrap_or_default();
+        p.fps = 90;
+        p.set(Key::Learn, 0);
+        // Preserve the user's measure-only, FG, graphics and companion choices.
+        // Clear an obsolete Performance comparison label without changing OMEN.
+        p.power = 2;
+        if !p.valid() || !cpu.valid() {
+            return Err("Invalid Far Cry 5 profile.".into());
+        }
+        self.game_profiles.insert(FC5.into(), cpu);
+        self.tuning.insert(FC5.into(), p);
+        self.fc5_backup = Some(old);
+        Ok(())
+    }
+    pub fn prefs(&self, name: &str) -> crate::policy::tuning::Preferences {
+        self.tuning.get(name).copied().unwrap_or_default()
+    }
     pub fn game_tools(&self) -> crate::policy::game_tools::Flags {
         [self.hwinfo_start == HWINFO_WITH_GAMES, self.rtss_games, self.afterburner_games]
     }
@@ -126,7 +216,10 @@ mod tests {
     fn reads_the_users_file() {
         let s = Settings::load(Some(USER_FILE));
         assert!(s.auto_cpu && s.keep_awake && s.auto_sleep && s.hwinfo_start == 1);
-        assert_eq!(s.auto_profile, AutoProfileConfig { cap: 3500, adaptive: true, target_temp: 78, floor: 2800, ..default_auto_profile() });
+        assert_eq!(
+            s.auto_profile,
+            AutoProfileConfig { cap: 3500, adaptive: true, target_temp: 78, floor: 2800, ..default_auto_profile() }
+        );
         assert_eq!(s.hwinfo_path, r"C:\Users\Example\Downloads\hwi_860\HWiNFO64.exe");
         // What 12.x writes back reads the same, so 11.11.x can read it too.
         assert_eq!(Settings::load(Some(&s.to_json())), s);
@@ -156,7 +249,9 @@ mod tests {
         // 12.0.5: a file without the field (11.x, 12.0.0 to 12.0.4) wakes only with the shortcut.
         assert!(s.wake_shortcut_only);
         // An invalid global profile is reset, invalid game profiles dropped, odd start modes fixed.
-        let s = Settings::load(Some(r#"{ "AutoProfile": { "Cap": 1234 }, "GameProfiles": { "a.exe": { "Cap": 1 }, "b.exe": { "Cap": 3300 } }, "HWiNFOStart": 7 }"#));
+        let s = Settings::load(Some(
+            r#"{ "AutoProfile": { "Cap": 1234 }, "GameProfiles": { "a.exe": { "Cap": 1 }, "b.exe": { "Cap": 3300 } }, "HWiNFOStart": 7 }"#,
+        ));
         assert_eq!(s.auto_profile, default_auto_profile());
         assert_eq!(s.game_profiles.keys().collect::<Vec<_>>(), ["b.exe"]);
         assert_eq!(s.hwinfo_start, HWINFO_MANUAL);

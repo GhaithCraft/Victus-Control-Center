@@ -3,7 +3,7 @@
 //! - %ProgramFiles%\Victus Pointer Guard: VictusPointerGuardV11.exe and Uninstall.exe,
 //! - Start menu (all users)\Victus Pointer Guard: the program, Emergency Restore (--restore)
 //!   and the uninstaller,
-//! - the scheduled task VictusPointerGuardV11 (at sign-in, highest privileges, --startup),
+//! - the scheduled task VictusPointerGuardV11 (at sign-in, user privileges, --startup),
 //! - HKLM\...\Uninstall\VictusPointerGuardV11 (Installed apps).
 //!
 //! The settings and logs in %LOCALAPPDATA%\VictusPointerGuardV11 are never touched.
@@ -36,7 +36,13 @@ const REG_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Vict
 const APP_CLASS: &str = "VictusPointerGuardV11Window";
 /// The program's Exit completely command (Go's idExit), accepted from setup.
 const ID_EXIT: usize = 104;
-const LINKS: [&str; 3] = ["Victus Pointer Guard.lnk", "Emergency Restore.lnk", "Uninstall Victus Pointer Guard.lnk"];
+const LINKS: [&str; 5] = [
+    "Victus Pointer Guard.lnk",
+    "Emergency Restore.lnk",
+    "Uninstall Victus Pointer Guard.lnk",
+    "Victus Monitor.lnk",
+    "Victus Safe Mode.lnk",
+];
 
 const FOLDERID_PROGRAM_FILES: GUID = GUID::from_u128(0x905e63b6_c1bf_494e_b29c_65b732d3d21a);
 const FOLDERID_COMMON_PROGRAMS: GUID = GUID::from_u128(0x0139d44e_6afe_49f2_8690_3dafcae6ffb8);
@@ -190,7 +196,9 @@ pub fn ensure_idle() -> Result<(), Stop> {
     }
     for v in 6..=10 {
         if running.iter().any(|n| *n == format!("victuspointerguardv{v}.exe")) {
-            return Err(Stop::Failed("Close all running guard versions first: Ctrl+Alt+F12, then Exit completely. Wait for recovery to finish.".into()));
+            return Err(Stop::Failed(
+                "Close all running guard versions first: Ctrl+Alt+F12, then Exit completely. Wait for recovery to finish.".into(),
+            ));
         }
     }
     let local = known_folder(&FOLDERID_LOCAL_APPDATA)?;
@@ -198,7 +206,12 @@ pub fn ensure_idle() -> Result<(), Stop> {
         for name in ["pending.json", "active_guard.json"] {
             let p = local.join(format!("VictusPointerGuardV{v}")).join(name);
             match std::fs::metadata(&p) {
-                Ok(_) => return Err(Stop::Failed(format!("Recovery state exists in V{v}. Restore the mouse in that version before continuing.\n{}", p.display()))),
+                Ok(_) => {
+                    return Err(Stop::Failed(format!(
+                        "Recovery state exists in V{v}. Restore the mouse in that version before continuing.\n{}",
+                        p.display()
+                    )))
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(Stop::Failed(io_text(&e))),
             }
@@ -270,7 +283,7 @@ pub fn task_xml(sid: &str, base: &Path) -> String {
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
 <RegistrationInfo><Description>Starts Victus Pointer Guard idle at sign-in. Does not turn off the screen automatically.</Description></RegistrationInfo>
 <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{id}</UserId></LogonTrigger></Triggers>
-<Principals><Principal id="Author"><UserId>{id}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+<Principals><Principal id="Author"><UserId>{id}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
 <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><RunOnlyIfIdle>false</RunOnlyIfIdle><WakeToRun>false</WakeToRun><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>
 <Actions Context="Author"><Exec><Command>{cmd}</Command><Arguments>--startup</Arguments><WorkingDirectory>{dir}</WorkingDirectory></Exec></Actions></Task>"#,
         id = xml_escape(sid),
@@ -350,7 +363,17 @@ fn register_app(base: &Path, size_kb: u32) -> Result<(), String> {
     unsafe {
         let k = wide(REG_KEY);
         let mut key: HKEY = null_mut();
-        let r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, k.as_ptr(), 0, null(), REG_OPTION_NON_VOLATILE, KEY_SET_VALUE | KEY_WOW64_64KEY, null(), &mut key, null_mut());
+        let r = RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            k.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            null(),
+            &mut key,
+            null_mut(),
+        );
         if r != ERROR_SUCCESS {
             return Err(format!("Windows refused the Installed apps entry: {}", errno(r)));
         }
@@ -552,6 +575,14 @@ pub fn install(p: &Payload, startup: bool, close: bool) -> Result<(), Stop> {
     write_atomic(&base.join(UNINSTALL_EXE), p.uninstaller)?;
     let target = base.join(EXE_NAME);
     shortcut(&menu.join(LINKS[0]), &target, "", &base, "USB mouse sleep guard and CPU profiles")?;
+    shortcut(
+        &menu.join(LINKS[3]),
+        &target,
+        "--monitor",
+        &base,
+        "Read-only V15 activity and session dashboard",
+    )?;
+    shortcut(&menu.join(LINKS[4]), &target, "--safe", &base, "Start without game automation")?;
     shortcut(&menu.join(LINKS[1]), &target, "--restore", &base, "Restores a mouse the guard switched off")?;
     shortcut(&menu.join(LINKS[2]), &base.join(UNINSTALL_EXE), "", &base, "Uninstall Victus Pointer Guard")?;
     register_task(&base, startup)?;
@@ -569,12 +600,14 @@ pub fn install(p: &Payload, startup: bool, close: bool) -> Result<(), Stop> {
     Ok(())
 }
 
-/// Opens the program after setup, with its window (setup runs elevated, so no second prompt).
+/// Ask the interactive desktop shell to open the installed Start menu link.
 /// The Go setup ran the sign-in task instead, which started the program hidden.
 pub fn launch() -> Result<(), String> {
-    let (base, _) = paths()?;
-    let (verb, file, dir) = (wide("open"), wide_path(&base.join(EXE_NAME)), wide_path(&base));
-    let r = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), null(), dir.as_ptr(), SW_SHOWNORMAL) };
+    let (base, menu) = paths()?;
+    let explorer = known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Windows)?.join("explorer.exe");
+    let (verb, file, dir) = (wide("open"), wide_path(&explorer), wide_path(&base));
+    let link = wide(&format!("\"{}\"", menu.join(LINKS[0]).display()));
+    let r = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), link.as_ptr(), dir.as_ptr(), SW_SHOWNORMAL) };
     if (r as isize) <= 32 {
         return Err("Could not launch the app; open it from Start.".into());
     }
@@ -588,8 +621,18 @@ pub fn uninstall(close: bool) -> Result<bool, Stop> {
         other => other?,
     }
     let local = known_folder(&FOLDERID_LOCAL_APPDATA)?;
+    if ["rtss-session.json", "rtss-temporary-v15.json"]
+        .iter()
+        .any(|p| local.join("VictusPointerGuardV11").join(p).exists())
+    {
+        return Err(Stop::Failed(
+            "RTSS restore pending. Start Control Center with RTSS installed and exit again before uninstalling.".into(),
+        ));
+    }
     if local.join("VictusPointerGuardV11").join("auto-cpu-session.json").exists() {
-        return Err(Stop::Failed("CPU recovery is pending. Start Control Center, disable Auto, restore the saved profile, then exit before uninstalling.".into()));
+        return Err(Stop::Failed(
+            "CPU recovery is pending. Start Control Center, disable Auto, restore the saved profile, then exit before uninstalling.".into(),
+        ));
     }
     let (base, menu) = paths()?;
     remove_task()?;
@@ -627,7 +670,7 @@ mod tests {
     fn task_definition() {
         let x = task_xml("S-1-5-21-1", Path::new(r"C:\Program Files\Victus Pointer Guard"));
         assert!(x.contains(r"<Command>C:\Program Files\Victus Pointer Guard\VictusPointerGuardV11.exe</Command><Arguments>--startup</Arguments>"));
-        assert!(x.contains("<UserId>S-1-5-21-1</UserId>") && x.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(x.contains("<UserId>S-1-5-21-1</UserId>") && x.contains("<RunLevel>LeastPrivilege</RunLevel>"));
         assert_eq!(xml_escape(r#"a&b<c>"d'"#), "a&amp;b&lt;c&gt;&#34;d&#39;");
     }
 }

@@ -16,6 +16,7 @@ const LINE: usize = 52;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    Language,
     Primary,
     Secondary,
     ToggleStartup,
@@ -295,6 +296,23 @@ pub fn build(v: &View) -> Ui {
         button(&mut c, &mut hot, v, Button { r, label, action: Action::Secondary, fill: TRACK, ink: TEXT });
     }
     Ui { cmds: c, hot }
+}
+
+/// The language control lives in the brand panel and never overlaps a
+/// destructive action. The button always names the other available language.
+pub fn localized(v:&View, arabic:bool) -> Ui {
+    let mut frame=build(v);
+    if !matches!(v.screen,Screen::Working{..}) {
+        button(&mut frame.cmds,&mut frame.hot,v,Button {
+            r:rect(32.,225.,140.,35.),label:if arabic {"English"} else {"العربية"},
+            action:Action::Language,fill:TRACK,ink:ACCENT
+        });
+    }
+    if arabic {
+        crate::arabic::localize(&mut frame.cmds,WIDTH,&[]);
+        for (r,_) in &mut frame.hot {crate::arabic::mirror(r,WIDTH);}
+    }
+    frame
 }
 
 #[cfg(test)]

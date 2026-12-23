@@ -6,19 +6,31 @@
 //!   SCREEN: ready, update, closeapp, working, installed, uninstall, removed, failed
 //! cargo run --example preview -- icon <out.png>
 //! cargo run --example preview -- ico <out.ico>      (the icon file used by the installer; no fonts)
-//! PAGE: overview, guard, games, profile, cpu, sensors, events. FIELD opens a drop-down list
+//! Windows only (GDI+, Segoe UI, synthetic session, no app or hardware access):
+//! cargo run --example preview -- native:PAGE[:ar][:empty][:tab=N][:readonly][:open=FIELD] <out.png> [scale]
+//! PAGE: overview, center, guard, games, profile, tuning, omen, review, health, cpu, sensors,
+//! system, events. Center tab N goes from 0 to 3. FIELD opens a drop-down list
 //! (cap, class1cap, target, game, start). The samples CSV (t,temp,watts,throttle,gpu_temp,
 //! gpu_load,fps,...) fills the Overview's live readings; without it they show no data.
 
-use victus::policy::setup_check::{battery, game_mode, hags, memory_compression, own_use, page_file, pcie, refresh, resizable_bar, resolution, scaling, summary, trim, Baseline, Fact};
 use fontdue::{Font, FontSettings};
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform};
 use victus::draw::{icon, palette, Align, Cmd, Color, Rect, ICON};
 use victus::forms::{game_captions, game_count, preset_index, thermal_describe, Field, ProfileForm};
 use victus::policy::auto_profile::{default_auto_profile, AutoProfileConfig};
 use victus::policy::cpu_topology::{classify_cores, CpuSetEntry};
+use victus::policy::setup_check::{
+    battery, game_mode, hags, memory_compression, own_use, page_file, pcie, refresh, resizable_bar, resolution, scaling, summary,
+    trim, Baseline, Fact,
+};
 use victus::setup_scene::{self, Screen, View};
 use victus::ui::{self, Act, Btn, Drop, LiveView, Page, Tone, Ui};
+
+#[cfg(windows)]
+use victus::{arabic, draw, win};
+#[cfg(windows)]
+#[path = "preview/native.rs"]
+mod native;
 
 fn paint(c: Color) -> Paint<'static> {
     let mut p = Paint::default();
@@ -89,7 +101,19 @@ fn draw_text(px: &mut Pixmap, font: &Font, scale: f32, r: Rect, s: &str, size: f
 
 /// One line of text in a box given in pixels.
 #[allow(clippy::too_many_arguments)]
-fn draw_line(px: &mut Pixmap, font: &Font, _scale: f32, rx: f32, ry: f32, rw: f32, rh: f32, s: &str, size: f32, color: Color, align: Align) {
+fn draw_line(
+    px: &mut Pixmap,
+    font: &Font,
+    _scale: f32,
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    s: &str,
+    size: f32,
+    color: Color,
+    align: Align,
+) {
     let width = text_width(font, s, size);
     let lm = font.horizontal_line_metrics(size).unwrap();
     let mut x = match align {
@@ -163,8 +187,13 @@ fn draw(px: &mut Pixmap, cmds: &[Cmd], fonts: Option<(&Font, &Font)>, scale: f32
     let t = Transform::from_scale(scale, scale).post_translate(dx, 0.0);
     for c in cmds {
         match c {
+            Cmd::Icon { .. } => {} // needs Windows: see native:
             Cmd::Fill { r, radius, color } => {
-                let path = if *radius > 0.0 { rounded(*r, *radius) } else { PathBuilder::from_rect(tiny_skia::Rect::from_xywh(r.x, r.y, r.w, r.h).unwrap()) };
+                let path = if *radius > 0.0 {
+                    rounded(*r, *radius)
+                } else {
+                    PathBuilder::from_rect(tiny_skia::Rect::from_xywh(r.x, r.y, r.w, r.h).unwrap())
+                };
                 px.fill_path(&path, &paint(*color), FillRule::Winding, t, None);
             }
             Cmd::Line { from, to, width, color, dashed } => {
@@ -204,7 +233,8 @@ fn draw(px: &mut Pixmap, cmds: &[Cmd], fonts: Option<(&Font, &Font)>, scale: f32
                 draw_text(px, if *b { bold } else { regular }, scale, *r, text, *size, *color, *align);
             }
             Cmd::Stroke { r, radius, width, color } => {
-                let path = rounded(Rect { x: r.x + width / 2.0, y: r.y + width / 2.0, w: r.w - width, h: r.h - width }, radius - width / 2.0);
+                let path =
+                    rounded(Rect { x: r.x + width / 2.0, y: r.y + width / 2.0, w: r.w - width, h: r.h - width }, radius - width / 2.0);
                 px.stroke_path(&path, &paint(*color), &stroke(*width, false), t, None);
             }
             Cmd::Para { r, text, size, bold: b, color } => {
@@ -300,12 +330,19 @@ fn i7_cores() -> Vec<CpuSetEntry> {
 fn demo_view(page: Page, csv: Option<&str>) -> ui::View {
     let types = classify_cores(&i7_cores());
     let global = AutoProfileConfig { cap: 3500, adaptive: true, target_temp: 78, floor: 2800, ..default_auto_profile() };
-    let names: Vec<String> = ["farcry5.exe", "ittakestwo.exe", "rdr2.exe", "re8.exe", "thewolfamongus.exe"].iter().map(|s| s.to_string()).collect();
+    let names: Vec<String> =
+        ["farcry5.exe", "ittakestwo.exe", "rdr2.exe", "re8.exe", "thewolfamongus.exe"].iter().map(|s| s.to_string()).collect();
     let mut profiles = std::collections::BTreeMap::new();
     profiles.insert("rdr2.exe".to_string(), AutoProfileConfig { cap: 3400, ..global });
     let gaming = page != Page::Guard;
     let applied = if gaming { [3200, 3200, 2] } else { [0, 0, 2] };
-    let mut live = LiveView { now: 1_795_868_820, target: Some(78), cap: "3.2 GHz".into(), cap_note: "P-cores ≤ 3.19 · E-cores ≤ 3.19 GHz".into(), ..Default::default() };
+    let mut live = LiveView {
+        now: 1_795_868_820,
+        target: Some(78),
+        cap: "3.2 GHz".into(),
+        cap_note: victus::forms::limits_text(&types, 3200, 3200, 2),
+        ..Default::default()
+    };
     match csv {
         Some(path) => {
             let text = std::fs::read_to_string(path).expect("samples file");
@@ -327,7 +364,8 @@ fn demo_view(page: Page, csv: Option<&str>) -> ui::View {
                 fps: get(6).unwrap_or(f64::NAN),
                 fps_group: format!("presentmon [{}]", last.get(7).cloned().unwrap_or_default()),
                 gpu_watts: get(10).unwrap_or(f64::NAN),
-                gpu_clock_mhz: get(16), gpu_mv: get(17),
+                gpu_clock_mhz: get(16),
+                gpu_mv: get(17),
                 ..Default::default()
             };
             live.fps = sample.game_fps("rdr2.exe");
@@ -357,6 +395,8 @@ fn demo_view(page: Page, csv: Option<&str>) -> ui::View {
     ];
     let saved = Baseline::from_facts(&setup, "06/12 17:04");
     ui::View {
+        game_icons: Default::default(),
+        center: Default::default(),
         version: env!("CARGO_PKG_VERSION").into(),
         guard_word: if page == Page::Guard { "Armed".into() } else { "Ready".into() },
         guard_tone: if page == Page::Guard { Tone::Busy } else { Tone::Good },
@@ -370,6 +410,10 @@ fn demo_view(page: Page, csv: Option<&str>) -> ui::View {
         keep_awake: true,
         wake_shortcut: true,
         auto_sleep: true,
+        standby_ready: true,
+        control_mode: victus::policy::center::Mode::Observe,
+        profile_game: None,
+        profile_dirty: false,
         hotkeys_ok: true,
         auto_cpu: true,
         auto_message: if gaming { "Auto: rdr2.exe -> 3.4 GHz / boost 2".into() } else { "Auto ready: no listed game. No settings changed.".into() },
@@ -381,8 +425,8 @@ fn demo_view(page: Page, csv: Option<&str>) -> ui::View {
         session: if gaming { "rdr2.exe · 3.2 GHz".into() } else { String::new() },
         game_count: game_count(names.len()),
         games: game_captions(&names, &profiles),
-        selected_game: Some(2),
-        selected_note: "Has its own profile: 3.4 GHz cap, boost Aggressive, adaptive target 78 °C (minimum 2800 MHz). Other games use the global profile.".into(),
+        selected_game: Some(if page==Page::Tuning {0} else {2}),
+        selected_note: format!("Has its own profile: {}",victus::forms::profile_summary(&profiles["rdr2.exe"])),
         selected_report: [
             "Last session: 08/12 21:40 · 1 h 12 min · comfortable".into(),
             "CPU 72 °C (P95 76) · GPU 66 °C (P95 69)".into(),
@@ -400,10 +444,12 @@ fn demo_view(page: Page, csv: Option<&str>) -> ui::View {
         hwinfo_note: "Found automatically (the copy that was running). Start mode: With games.".into(),
         hwinfo_start: 1,
         tool_note: if gaming { "Playing  ·  rdr2.exe".into() } else { "Waiting for a listed game".into() },
+        tool_off: Default::default(),
         tool_status: if gaming { ["Managed", "Managed", "Managed"] } else { ["Ready", "Ready", "Ready"] }.map(str::to_owned),
         afterburner_games: true,
         rtss_games: true,
         end_hidden_tools: false,
+        quiet_start: true,
         check_note: "Last check 21:04: HWiNFO data usable; Windows sensor not calibrated yet.".into(),
         calibration: "Not calibrated yet. The program learns how a Windows thermal zone follows the CPU during adaptive sessions with HWiNFO running; afterwards the engine can work without HWiNFO.".into(),
         setup_rows: ui::setup_rows(&setup, &saved),
@@ -412,6 +458,25 @@ fn demo_view(page: Page, csv: Option<&str>) -> ui::View {
         setup_drift: false,
         own_use: own_use(41_000, 11_520_000, 20, 9_017_000),
         own_note: "Running for 3 h 12 min. As Windows measures this program's own process, across all 20 processor threads. The setup check above only reads: it never changes a setting.".into(),
+        omen_games:true, omen_tap:false, omen_note:"Performance, Manual and Dynamic fan curve confirmed.".into(),
+        omen_game:"rdr2.exe".into(),omen_last:"Performance".into(),
+        omen_warning:false,omen_sync:true,omen_busy:false,
+        tuning: victus::policy::tuning::Preferences{ fps:100,..Default::default() },
+        fc5_backup:false,
+        tune_status:"RTSS profile verified at 100 FPS".into(),
+        review:victus::policy::tuning::Review{
+          detail:String::new(),
+          headline:"Example run · 1 h 12 min · 856 readings".into(),workload:"Active 89.6 FPS · 96% near or above 90 · 3 polls over +5%".into(),
+          temps:"CPU 72 °C · GPU 66 °C · 0 throttled CPU readings".into(),
+          context:"1920 × 1080 · High · DLSS Quality · FG Off · 90 FPS · 581.57 · Balanced AC".into(),
+          limit:"RTSS profile verified at 90 FPS · 90 FPS measured target".into(),
+          frames:"Estimated play · 344092 frames · 1% 68.4 · 0.1% 52.9 FPS".into(),
+          hitches:"Hitches · play 5 · menus 2 · loading 3 · background 1 · unknown 1 · total 12".into(),
+          nearby:"Entire session · 1% 63.7 · 0.1% 47.1 FPS · 66.2 ms worst · 99% covered · 0 gaps".into(),
+          memory:"84.1% peak · below 95% · 0 of 856 polls ≥95%".into(),trials:"3.2 GHz  0/628   ·   3.1 GHz  0/228".into(),
+          vs:"Previous 07/12 17:13 · +1.0 FPS · -2.0 CPU °C · -3.1 GPU W · +4.1 FPS at 1% low".into(),
+          advice:"Matched loads support a 3.1 GHz ceiling.".into()
+        },
         health: victus::policy::health::health(&demo_reports(), "rdr2.exe", 180),
         live,
         events: (0..40)
@@ -425,13 +490,28 @@ fn demo_reports() -> Vec<victus::policy::session_report::Report> {
     use victus::policy::session_report::{BatteryUse, CapStat, Fps, GpuLimits, Report, Temps, Vram};
     let level = |cap: u32, n: usize, fps: f64, bound: f64, cpu_w: f64, cpu_t: f64, gpu_w: f64| {
         let k = n as f64;
-        CapStat { cap, n, fps_sum: fps * k, fps_n: n, bound: (bound * k) as usize, load_n: n, cpu_w_sum: cpu_w * k, cpu_w_n: n, cpu_t_sum: cpu_t * k, cpu_t_n: n, gpu_w_sum: gpu_w * k, gpu_w_n: n, ..Default::default() }
+        CapStat {
+            cap,
+            n,
+            fps_sum: fps * k,
+            fps_n: n,
+            bound: (bound * k) as usize,
+            load_n: n,
+            cpu_w_sum: cpu_w * k,
+            cpu_w_n: n,
+            cpu_t_sum: cpu_t * k,
+            cpu_t_n: n,
+            gpu_w_sum: gpu_w * k,
+            gpu_w_n: n,
+            ..Default::default()
+        }
     };
     let t = |m: f64, p: f64, x: f64| Some(Temps { mean: m, p95: p, max: x });
     (0..8)
         .map(|w| {
             let wobble = [0.0, 0.4, -0.3, 0.2, 0.5, -0.2, 0.3, 0.1][w];
             Report {
+                insights: None,
                 game: "rdr2.exe".into(),
                 start: 1_795_868_820 + w as i64 * 7 * 86_400,
                 seconds: 4_320,
@@ -444,21 +524,48 @@ fn demo_reports() -> Vec<victus::policy::session_report::Report> {
                 throttling: 0.0,
                 cap: 3290.0,
                 limit: "GPU".into(),
-                by_cap: vec![level(3400, 420, 90.1, 0.95, 44.2, 78.1, 101.0), level(3300, 260, 89.8, 0.96, 41.0, 76.2, 104.0), level(3200, 140, 89.5, 0.95, 38.3, 74.4, 106.0), level(3100, 44, 86.0, 0.81, 35.9, 72.9, 106.0)],
+                by_cap: vec![
+                    level(3400, 420, 90.1, 0.95, 44.2, 78.1, 101.0),
+                    level(3300, 260, 89.8, 0.96, 41.0, 76.2, 104.0),
+                    level(3200, 140, 89.5, 0.95, 38.3, 74.4, 106.0),
+                    level(3100, 44, 86.0, 0.81, 35.9, 72.9, 106.0),
+                ],
                 by_cap_play: None,
                 probe: None,
                 hotspot: t(82.1 + wobble, 85.0, 88.0),
                 gpu_limits: Some(GpuLimits { n: 850, power: 0.64, heat: 0.0, hardware: 0.0 }),
                 vram: Some(Vram { peak: 6.9, mean: 6.2, total: 8.0 }),
                 start_temp: Some(46.0),
-                battery: Some(BatteryUse { n: 864, mean_pct: 100.0, full: 0.97, plugged: 1.0, charging: 0.03, temp: None, full_wh: Some(74.6 - w as f64 * 0.05) }),
+                battery: Some(BatteryUse {
+                    n: 864,
+                    mean_pct: 100.0,
+                    full: 0.97,
+                    plugged: 1.0,
+                    charging: 0.03,
+                    temp: None,
+                    full_wh: Some(74.6 - w as f64 * 0.05),
+                }),
                 own_cpu: Some(0.000_08),
                 fps_followed: String::new(),
                 performance: {
-                    use victus::policy::performance::{Performance, GpuSummary, Stats, OperatingPoint};
+                    use victus::policy::performance::{GpuSummary, OperatingPoint, Performance, Stats};
                     let stat = |mean| Some(Stats { n: 720, mean, p05: mean, median: mean, p95: mean, max: mean });
-                    let high = GpuSummary { n: 720, core_mv: stat(948.0), clock_mhz: stat(2582.0), effective_mhz: stat(2561.0), common_point: Some(OperatingPoint { mv: 950, mean_mhz: 2602.0, n: 570 }), ..Default::default() };
-                    Some(Performance { high_load_min_pct: 90.0, high_load: Some(high), rtss_n: 856, paired_power_n: 856, fps_per_watt: Some(89.6 / 145.5), ..Default::default() })
+                    let high = GpuSummary {
+                        n: 720,
+                        core_mv: stat(948.0),
+                        clock_mhz: stat(2582.0),
+                        effective_mhz: stat(2561.0),
+                        common_point: Some(OperatingPoint { mv: 950, mean_mhz: 2602.0, n: 570 }),
+                        ..Default::default()
+                    };
+                    Some(Performance {
+                        high_load_min_pct: 90.0,
+                        high_load: Some(high),
+                        rtss_n: 856,
+                        paired_power_n: 856,
+                        fps_per_watt: Some(89.6 / 145.5),
+                        ..Default::default()
+                    })
                 },
             }
         })
@@ -468,12 +575,16 @@ fn demo_reports() -> Vec<victus::policy::session_report::Report> {
 fn page_by_name(name: &str) -> Page {
     match name {
         "overview" => Page::Overview,
+        "center" => Page::Center,
         "guard" => Page::Guard,
         "games" => Page::Games,
         "profile" => Page::Profile,
         "cpu" => Page::Cpu,
         "sensors" => Page::Sensors,
         "system" => Page::System,
+        "tuning" => Page::Tuning,
+        "omen" => Page::Omen,
+        "review" => Page::Review,
         "health" => Page::Health,
         "events" => Page::Events,
         other => panic!("unknown page {other}"),
@@ -487,12 +598,150 @@ fn drop_by_name(name: &str) -> Drop {
         "target" => Drop::Field(Field::Target),
         "start" => Drop::Field(Field::HwinfoStart),
         "game" => Drop::Game,
+        "mode" => Drop::Tuning(victus::policy::tuning::Key::Learn),
+        "goal" => Drop::Tuning(victus::policy::tuning::Key::Goal),
         other => panic!("unknown list {other}"),
     }
 }
 
+/// A deterministic five-minute trace for previewing the native drawing path.
+/// Only the example synthesizes readings. Missing data stays missing in the app.
+#[cfg(windows)]
+fn demo_session(view: &mut ui::View) {
+    let l = &mut view.live;
+    l.source = "HWiNFO · live, read every 2 s while this window is in view".into();
+    l.note.clear();
+    l.points = (0..=150)
+        .map(|i| {
+            let n = i as f64;
+            let t = 75.0 + 3.1 * (n * 0.17).sin() + 1.8 * (n * 0.47).cos() + 2.7 * (n * 0.057).cos() + 1.1 * (n * 2.07).sin()
+                - 11.0 * (-((n - 64.0) / 6.0).powi(2)).exp();
+            (l.now - 300 + 2 * i, t, false)
+        })
+        .collect();
+    let avg = l.points.iter().rev().take(10).map(|p| p.1).sum::<f64>() / 10.0;
+    let temp = l.points.last().unwrap().1;
+    l.avg = Some(avg);
+    l.temp = Some(temp);
+    l.watts = Some(24.9);
+    l.gpu = Some(70.);
+    l.gpu_load = Some(96.);
+    l.gpu_detail = "2582 MHz · 948 mV · 104.0 W".into();
+    l.fps = Some(87.);
+    l.fps_note = "PresentMon · rdr2.exe".into();
+    view.sensor_status = format!(
+        "Cap 3.2 GHz | CPU {temp:.0} °C, average {avg:.1} | throttling 0% | 24.9 W | GPU 70 °C | FPS 87 (PresentMon follows rdr2.exe)"
+    );
+}
+
+#[cfg(windows)]
+fn native_preview(spec: &str, path: &str, scale: f32) {
+    let mut parts = spec.split(':');
+    let page = page_by_name(parts.next().unwrap());
+    let mut state = Ui { page: Some(page), ..Default::default() };
+    let (mut away, mut icons) = (false, false);
+    let (mut tab, mut empty, mut readonly) = (0, false, false);
+    for option in parts {
+        match option {
+            "ar" => state.arabic = true,
+            "en" => state.arabic = false,
+            "empty" => empty = true,
+            "readonly" => readonly = true,
+            "away" => away = true,
+            "icons" => icons = true, // from the games installed on this PC
+            _ if option.starts_with("open=") => state.open = Some(drop_by_name(&option[5..])),
+            _ if option.starts_with("tab=") => tab = option[4..].parse().expect("center tab number"),
+            _ => panic!("unknown native preview option {option}"),
+        }
+    }
+    assert!(tab <= 3 && (page == Page::Center || (tab == 0 && !readonly)), "expected center:tab=0..3 or center:readonly");
+    let mut view = demo_view(page, None);
+    if empty {
+        view.games.clear();
+        view.game_count = game_count(0);
+        view.selected_game = None;
+        view.selected_note = "Select a game in the list to see which profile it uses.".into();
+        view.selected_report = Default::default();
+        view.session.clear();
+        view.auto_message = "Auto ready: no listed game. No settings changed.".into();
+        view.sensor_status = "Idle | sensor polling off".into();
+        view.live = LiveView { note: "Readings start when the window opens".into(), cap: "--".into(), ..Default::default() };
+        view.cpu_title = "Not available".into();
+        view.preset = None;
+        view.thermal_text = "Reading CPU settings...".into();
+        view.tuning = Default::default();
+        view.tune_status.clear();
+        view.review = victus::policy::tuning::review(&[], "", 180);
+        view.health = victus::policy::health::health(&[], "", 180);
+        view.omen_game.clear();
+        view.omen_note.clear();
+        view.omen_last.clear();
+        view.tool_note = "Waiting for a listed game".into();
+        view.tool_status = ["Ready"; 3].map(str::to_owned);
+        view.events.clear();
+    } else if page != Page::Guard {
+        demo_session(&mut view);
+        view.selected_game = Some(2);
+        view.tuning.fps = 90;
+        view.tune_status = "RTSS profile verified at 90 FPS".into();
+        if page == Page::Center {
+            view.center = demo_center(tab);
+        }
+    }
+    if icons {
+        let names = view.games.iter().map(|g| g.0.clone()).collect();
+        view.game_icons = victus::win::game_icons::find(&names, &Default::default());
+    }
+    view.center.tab = tab;
+    view.center.readonly = readonly;
+    if away && page == Page::Center && !readonly {
+        view.center.options.mode = victus::policy::center::Mode::Managed;
+        view.center.options.background_limit = true;
+        view.center.latest.task = victus::policy::center::Task::Away;
+        view.center.background_remaining_secs = Some(116);
+    }
+    if empty && page == Page::Guard {
+        view.standby_ready = false;
+        view.guard_active = false;
+        view.guard_state = "Sleep guard is off. Authorize protection for this session in Sleep guard.".into();
+    }
+    if readonly {
+        view.session.clear();
+        view.auto_cpu = false;
+        view.center.decision = None;
+    }
+    if page == Page::Profile && !empty {
+        view.profile_game = Some("rdr2.exe".into());
+        view.form.cap = victus::policy::auto_profile::AUTO_CAPS.iter().position(|&cap| cap == 3400).unwrap();
+        view.preview = view.form.preview(&view.types).unwrap_or_default();
+        view.profile_status = "Editing rdr2.exe (save for selected game).".into();
+    }
+    view.control_mode = view.center.options.mode;
+    let mut frame = ui::build(&view, &state);
+    if let Some(r) = frame.input {
+        let cue = "Or enter name, e.g. game.exe";
+        frame.cmds.push(Cmd::Text {
+            r: victus::draw::rect(r.x + 13., r.y, r.w - 26., r.h),
+            text: if state.arabic { victus::arabic::tr(cue) } else { cue.into() },
+            size: 12.,
+            bold: false,
+            color: palette::MUTED,
+            align: if state.arabic { Align::Right } else { Align::Left },
+        });
+    }
+    native::render(&frame.cmds, scale).save_png(path).expect("write png");
+    println!("wrote {path}");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    if let Some(spec) = args.get(1).and_then(|a| a.strip_prefix("native:")) {
+        let out = args.get(2).expect("output PNG path");
+        let scale = args.get(3).map(|s| s.parse().expect("numeric scale")).unwrap_or(1.0);
+        native_preview(spec, out, scale);
+        return;
+    }
     if args.len() == 3 && args[1] == "ico" {
         write_ico(&args[2]);
         println!("wrote {}", args[2]);
@@ -539,7 +788,10 @@ fn main() {
     let mut parts = spec.split(':');
     let page = page_by_name(parts.next().unwrap());
     let open = parts.next().and_then(|o| o.strip_prefix("open=")).map(drop_by_name);
-    let view = demo_view(page, args.get(6).map(String::as_str));
+    let mut view = demo_view(page, args.get(6).map(String::as_str).filter(|v| !v.is_empty()));
+    if page == Page::Center {
+        view.center = demo_center(args.get(7).and_then(|n| n.parse().ok()).unwrap_or_default());
+    }
     let hover = match page {
         Page::Guard => Some(Act::Btn(Btn::Wake)),
         _ => None,
@@ -548,4 +800,100 @@ fn main() {
     let frame = ui::build(&view, &state);
     render(&frame.cmds, (&regular, &bold), scale, (ui::WIDTH, ui::HEIGHT)).save_png(&args[2]).expect("write png");
     println!("wrote {}", args[2]);
+}
+
+fn demo_center(tab: u8) -> victus::policy::center::Panel {
+    use victus::policy::center::*;
+    let mut data = Panel {
+        tab,
+        label: "rdr2.exe".into(),
+        age: Some(1100),
+        elapsed: 184,
+        latest: Snapshot {
+            task: Task::Game,
+            ac: Some(true),
+            valid_gpu: true,
+            valid_cpu: true,
+            load: Load::Both,
+            game: Some(Process { name: "rdr2.exe".into(), ..Default::default() }),
+            gpu: Some(Process {
+                name: "blender.exe".into(),
+                gpu: Some(36.),
+                engine: "1 Compute".into(),
+                adapter: "00000000.00001a2b.0".into(),
+                ..Default::default()
+            }),
+            cpu: Some(Process { name: "blender.exe".into(), cpu: Some(14.), ..Default::default() }),
+            ..Default::default()
+        },
+        decision: Some(Decision {
+            old: 3200,
+            proposed: 3200,
+            requested: 3200,
+            verified: Some(3200),
+            reason: "External workload".into(),
+            outcome: "Held".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    if tab == 1 {
+        // Example counterparts of the seven readbacks in App::capabilities.
+        data.capabilities = [
+            ("CPU cap", "Windows", "3200 MHz", "3200 MHz", "Verified", true),
+            ("P / E", "HWiNFO", "", "3.09 / 2.29 GHz", "Read only", false),
+            ("Frame rate", "RTSS", "90 FPS", "87.0 FPS", "Profile verified", true),
+            ("OMEN", "HP", "Performance", "Performance", "UI only", true),
+            ("GPU engines", "Windows PDH", "", "60%", "Read only", true),
+            ("Battery", "Windows", "", "74.6 Wh", "Last session", true),
+            ("Fan control", "HP", "", "Manual", "OEM only", false),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, source, ask, got, state, ok))| Capability {
+            resource: name.into(),
+            source: source.into(),
+            requested: ask.into(),
+            observed: got.into(),
+            state: state.into(),
+            verified: ok,
+            age_ms: (i < 3).then_some(1100),
+            ..Default::default()
+        })
+        .collect();
+    }
+    data.summary = Some(Study {
+        impact: Impact {
+            play: 68,
+            eligible: 157,
+            excluded: 40,
+            alone: Exposure {
+                observed_ms: 600000,
+                frames: 53200,
+                episodes: 8,
+                slow_us: 855000,
+                low_n: 120,
+                low_sum: 7860.,
+                polls: 120,
+                fps_sum: 10650.,
+                reached: 110,
+            },
+            competing: Exposure {
+                observed_ms: 600000,
+                frames: 49200,
+                episodes: 60,
+                slow_us: 14354000,
+                low_n: 120,
+                low_sum: 5450.,
+                polls: 120,
+                fps_sum: 9880.,
+                reached: 84,
+            },
+            freeze: Some(Episode { worst_us: 502000, ..Default::default() }),
+            total_slow_us: 15209000,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    data
 }

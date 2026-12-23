@@ -4,6 +4,7 @@
 //! Everything runs on the window's thread. Modal dialogs are queued as effects and run
 //! after the current message is handled, so no dialog ever runs while the state is in use.
 
+use super::guard_process::{self, GuardProcess};
 use crate::forms::{self, ProfileForm};
 use crate::logf;
 use crate::policy::adaptive::{SessionStats, ThermalController};
@@ -12,14 +13,15 @@ use crate::policy::auto_profile::AutoProfileSession;
 use crate::policy::builtin_sensors::Calibrator;
 use crate::policy::cpu_topology::{ClockCheck, CoreTypes};
 use crate::policy::display_guard::{
-    end_wakes_display, explains_wake, is_user_input, reoff_retry_delay, toggle_without_guard, DisplayOn, Ident, InputSource, Toggle, Wakes, DISPLAY_STATE_CHECK, FOREIGN_DESKTOP_INPUT, LATE_CAUSE, REWAKE_WINDOW, WAKE_CHECK, WAKE_TRIES,
+    end_wakes_display, explains_wake, is_user_input, reoff_retry_delay, toggle_without_guard, DisplayOn, Ident, InputSource, Toggle, Wakes,
+    DISPLAY_STATE_CHECK, FOREIGN_DESKTOP_INPUT, LATE_CAUSE, REWAKE_WINDOW, WAKE_CHECK, WAKE_TRIES,
 };
 use crate::policy::display_timeout::{reoff_step, ReoffStep, IDLE_OFF_FALLBACK, IDLE_OFF_OVERRIDES};
-use crate::win::display_off;
-use crate::win::input_lock;
 use crate::policy::guard_health::{active_sleep_state, off_confirmation, release_overdue, ActiveSleep, OffCheck, OFF_CONFIRM_WAIT, RELEASE_DEADLINE};
 use crate::policy::power::sleep_wanted_for_mode;
-use crate::policy::protected::{auto_arm_allowed, release_for_power_event, release_for_session_event, session_event_name, suspend_action, SleepCycle, SuspendAction};
+use crate::policy::protected::{
+    auto_arm_allowed, release_for_power_event, release_for_session_event, session_event_name, suspend_action, SleepCycle, SuspendAction,
+};
 use crate::policy::sample::SensorSample;
 use crate::policy::selection::{targets, Device};
 use crate::policy::Ms;
@@ -28,18 +30,25 @@ use crate::store::write_atomic;
 use crate::ui::{Page, Ui};
 use crate::win::builtin::PdhQuery;
 use crate::win::device::{self, enumerate, enumerate_mode, journal_present, quick_recover, recover_pending, worker_mutex};
+use crate::win::display_off;
 use crate::win::hwinfo;
+use crate::win::input_lock;
 use crate::win::sys::{go_duration, io_text, last_error_text, mono_ms, now_ms, system32, wide};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::process::Child;
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::System::Power::{RegisterPowerSettingNotification, SetThreadExecutionState, UnregisterPowerSettingNotification, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, HPOWERNOTIFY};
+use windows_sys::Win32::System::Power::{
+    RegisterPowerSettingNotification, SetThreadExecutionState, UnregisterPowerSettingNotification, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+    HPOWERNOTIFY,
+};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, RegisterHotKey, LASTINPUTINFO};
-use windows_sys::Win32::UI::Input::{GetRawInputDeviceList, RegisterRawInputDevices, RAWINPUTDEVICE, RAWINPUTDEVICELIST, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDEV_REMOVE};
+use windows_sys::Win32::UI::Input::{
+    GetRawInputDeviceList, RegisterRawInputDevices, RAWINPUTDEVICE, RAWINPUTDEVICELIST, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDEV_REMOVE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    KillTimer, PostMessageW, RegisterDeviceNotificationW, SetTimer, UnregisterDeviceNotification, DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_ALL_INTERFACE_CLASSES, DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W, HDEVNOTIFY, SC_MONITORPOWER, WM_SYSCOMMAND,
+    KillTimer, PostMessageW, RegisterDeviceNotificationW, SetTimer, UnregisterDeviceNotification, DBT_DEVTYP_DEVICEINTERFACE,
+    DEVICE_NOTIFY_ALL_INTERFACE_CLASSES, DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W, HDEVNOTIFY, SC_MONITORPOWER, WM_SYSCOMMAND,
 };
 
 pub const TITLE: &str = "Victus Control Center";
@@ -59,11 +68,15 @@ pub const TIMER_WAKE: usize = 7;
 /// Tries the notification-area icon again until Windows takes it (12.5.1).
 pub const TIMER_TRAY: usize = 9;
 pub const TIMER_TOOL_CLOSE: usize = 10;
+pub const TIMER_FRAMES: usize = 12;
+pub const TIMER_TOOL_START: usize = 11;
 
 /// Questions whose answer continues a command.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Then {
     ResetGames,
+    RemoveGame(String),
+    Profile(crate::ui::Btn, Option<String>, ProfileForm),
     TestHwinfo,
     OpenReport(PathBuf),
 }
@@ -118,7 +131,8 @@ pub struct App {
     pub auto_arm_deadline: Ms,
     pub session_dir: PathBuf,
     pub devices: Vec<Device>,
-    pub worker: Option<Child>,
+    pub(super) worker: Option<GuardProcess>,
+    pub(super) standby: Option<guard_process::Standby>,
     pub worker_ending: bool,
     pub worker_restoring: bool,
     pub last_status: String,
@@ -205,6 +219,7 @@ pub struct App {
     pub ac_line: Option<bool>,
     // auto_cpu_windows.go
     pub game_names: BTreeSet<String>,
+    pub(super) game_icons: std::collections::BTreeMap<String, String>,
     pub cpu_state: AutoCpuState,
     pub cpu_notice: AutoNoticeState,
     pub cpu_paused_until: Option<Ms>,
@@ -215,6 +230,10 @@ pub struct App {
     pub session_verified: bool,
     pub recovery_on_startup: bool,
     pub form: ProfileForm,
+    // Unsaved CPU edits belong to the named executable, or None for global.
+    pub profile_game: Option<String>,
+    pub profile_base: ProfileForm,
+    pub profile_drafts: HashMap<Option<String>, ProfileForm>,
     pub profile_status: String,
     // adaptive_windows.go
     pub adaptive: ThermalController,
@@ -255,6 +274,9 @@ pub struct App {
     pub preset: Option<usize>,
     pub applied: Option<[u32; 3]>,
     // Process handles and game-only lifecycle, independent of CPU policy.
+    pub(super) omen: crate::win::omen::Runtime,
+    pub(super) center: crate::win::center::Runtime,
+    pub(super) tune: crate::win::tuning::Runtime,
     pub(super) tools: crate::win::game_tools::GameTools,
     pub hw_test: Option<(String, Ms)>,
     pub check_note: String,
@@ -303,6 +325,7 @@ impl App {
             session_dir: PathBuf::new(),
             devices: Vec::new(),
             worker: None,
+            standby: None,
             worker_ending: false,
             worker_restoring: false,
             last_status: String::new(),
@@ -353,6 +376,7 @@ impl App {
             logged: HashSet::new(),
             ac_line: None,
             game_names: BTreeSet::new(),
+            game_icons: Default::default(),
             cpu_state: AutoCpuState::default(),
             cpu_notice: AutoNoticeState::default(),
             cpu_paused_until: None,
@@ -362,6 +386,9 @@ impl App {
             session_verified: false,
             recovery_on_startup: false,
             form,
+            profile_game: None,
+            profile_base: form,
+            profile_drafts: HashMap::new(),
             profile_status: "Editing global profile. Changes apply next game session.".into(),
             adaptive: ThermalController::default(),
             adaptive_stats: SessionStats::default(),
@@ -390,10 +417,17 @@ impl App {
             thermal_text: "Reading CPU settings...".into(),
             preset: None,
             applied: None,
+            omen: Default::default(),
+            center: Default::default(),
+            tune: Default::default(),
             tools: Default::default(),
             hw_test: None,
             check_note: String::new(),
-            ui: Ui { page: Some(Page::Overview), ..Default::default() },
+            ui: Ui {
+                arabic: crate::win::language::arabic(),
+                page: Some(Page::Overview),
+                ..Default::default()
+            },
             selected_game: None,
             live: Live::default(),
             events: Vec::new(),
@@ -437,7 +471,11 @@ impl App {
         let via = match lock {
             None => "hotkey".to_string(),
             Some(f) => {
-                let held: Vec<&str> = [(input_lock::HELD_CTRL, "Ctrl"), (input_lock::HELD_ALT, "Alt")].into_iter().filter(|&(b, _)| f & b != 0).map(|(_, n)| n).collect();
+                let held: Vec<&str> = [(input_lock::HELD_CTRL, "Ctrl"), (input_lock::HELD_ALT, "Alt")]
+                    .into_iter()
+                    .filter(|&(b, _)| f & b != 0)
+                    .map(|(_, n)| n)
+                    .collect();
                 if held.is_empty() {
                     "heard by the key lock".to_string()
                 } else {
@@ -502,7 +540,10 @@ impl App {
         } else if !self.display_known {
             logf!("Wake sent ({why}); Windows does not report the display state here");
         } else {
-            logf!("Screen still reported {} ({why}){after}; a key or the touchpad turns it on now", if self.display_value == 2 { "dimmed" } else { "off" });
+            logf!(
+                "Screen still reported {} ({why}){after}; a key or the touchpad turns it on now",
+                if self.display_value == 2 { "dimmed" } else { "off" }
+            );
         }
     }
 
@@ -545,13 +586,25 @@ impl App {
             }
             Ok(ts) => {
                 self.targets_found = Some(ts.len());
-                self.state(format!("Ready: {} external USB mouse interface(s) detected automatically. No selection needed.", ts.len()))
+                self.state(format!(
+                    "Ready: {} external USB mouse interface(s) detected automatically. No selection needed.",
+                    ts.len()
+                ))
             }
         }
     }
 
     pub fn device_labels(&self) -> Vec<String> {
-        self.devices.iter().map(|d| if d.problem != 0 { format!("[problem {}] {}", d.problem, d.id) } else { d.id.clone() }).collect()
+        self.devices
+            .iter()
+            .map(|d| {
+                if d.problem != 0 {
+                    format!("[problem {}] {}", d.problem, d.id)
+                } else {
+                    d.id.clone()
+                }
+            })
+            .collect()
     }
 
     /// All power calls occur on the window's thread. Never keep the system awake unless this
@@ -560,7 +613,14 @@ impl App {
         // 12.0.4: through the display timeout, the PC is kept awake from the moment it is set,
         // not only once the display is off, so the screen-off cannot slip into a sleep.
         let off = self.seen_off || self.idle_off_since.is_some();
-        let want = sleep_wanted_for_mode(self.protected_sleep, self.active, self.off_requested, off, self.releasing, self.saved.keep_awake);
+        let want = sleep_wanted_for_mode(
+            self.protected_sleep,
+            self.active,
+            self.off_requested,
+            off,
+            self.releasing,
+            self.saved.keep_awake,
+        );
         if want == self.sleep_held {
             return true;
         }
@@ -578,7 +638,10 @@ impl App {
     }
 
     pub fn last_input_tick() -> (u32, bool) {
-        let mut v = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        let mut v = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
         let ok = unsafe { GetLastInputInfo(&mut v) } != 0;
         (v.dwTime, ok)
     }
@@ -636,13 +699,24 @@ impl App {
             SuspendAction::Ignore => {
                 if self.active && active_sleep_state(self.protected_sleep, self.releasing || self.worker_restoring) == ActiveSleep::Restoring {
                     logf!("Sleep started while the previous protection was still restoring the mouse; this sleep is not protected");
-                    crate::win::window::guard_notice(self, "Sleep protection skipped", "The PC went to sleep again while the previous protection was still restoring the mouse, so this sleep was not protected.");
+                    crate::win::window::guard_notice(
+                        self,
+                        "Sleep protection skipped",
+                        "The PC went to sleep again while the previous protection was still restoring the mouse, so this sleep was not protected.",
+                    );
                 } else if self.active {
-                    logf!("Suspend notification during an armed protection; it stays armed (phase {})", self.auto_cycle.phase as u8);
+                    logf!(
+                        "Suspend notification during an armed protection; it stays armed (phase {})",
+                        self.auto_cycle.phase as u8
+                    );
                 }
                 return;
             }
             SuspendAction::StartAuto => {}
+        }
+        if self.standby.is_none() {
+            logf!("Automatic sleep protection unavailable. Sleep left unchanged.");
+            return;
         }
         self.auto_arm_deadline = now_ms() + 1400;
         self.begin_mode(false, true);
@@ -700,7 +774,12 @@ impl App {
             fail(self, "Emergency hotkeys Ctrl+Alt+F9 and Ctrl+Alt+F12 are in use by another program, so the guard cannot arm safely. Close that program; the guard tries the hotkeys again each time it starts.");
             return;
         }
-        for name in ["Local\\VictusPointerGuardV10", "Local\\VictusPointerGuardV9", "Local\\VictusPointerGuardV8", "Local\\VictusPointerGuardV7"] {
+        for name in [
+            "Local\\VictusPointerGuardV10",
+            "Local\\VictusPointerGuardV9",
+            "Local\\VictusPointerGuardV8",
+            "Local\\VictusPointerGuardV7",
+        ] {
             let n = wide(name);
             let h = unsafe { windows_sys::Win32::System::Threading::OpenMutexW(0x0010_0000, 0, n.as_ptr()) };
             if crate::win::sys::Handle::new(h).is_some() {
@@ -723,7 +802,10 @@ impl App {
             }
         }
         if journal_present() && !quick_recover("before starting a guard") {
-            fail(self, "A previous mouse recovery is still pending: the mouse it lists is not back yet. Press Wake / restore, or reconnect the mouse to its original USB port.");
+            fail(
+                self,
+                "A previous mouse recovery is still pending: the mouse it lists is not back yet. Press Wake / restore, or reconnect the mouse to its original USB port.",
+            );
             return;
         }
         let dir = match make_cycle_dir() {
@@ -733,21 +815,30 @@ impl App {
                 return;
             }
         };
-        let exe = match std::env::current_exe() {
-            Ok(e) => e,
-            Err(e) => {
-                self.state(io_text(&e));
-                return;
-            }
-        };
         if let Err(e) = std::fs::write(dir.join("heartbeat"), "alive") {
             self.state(io_text(&e));
             return;
         }
         // 12.0.4: up to 24 hours (was 8), so long work with the screen off is not cut short.
         let duration = if test { 20 } else { 86400 };
-        let mode = if protected { format!("sleep:{}", self.auto_arm_deadline) } else { duration.to_string() };
-        let child = std::process::Command::new(exe).arg("--worker").arg(&dir).arg(std::process::id().to_string()).arg(mode).spawn();
+        let mode = if protected {
+            format!("sleep:{}", self.auto_arm_deadline)
+        } else {
+            duration.to_string()
+        };
+        let child = if protected {
+            self.standby
+                .as_ref()
+                .ok_or_else(|| std::io::Error::other("automatic sleep guard unavailable"))
+                .and_then(|w| w.arm(&dir, &mode))
+        } else {
+            GuardProcess::start(&dir, &mode)
+        };
+        if let Err(e) = &child {
+            logf!("Guard request was not started: {}", io_text(e));
+            let _ = std::fs::remove_file(dir.join("heartbeat"));
+            let _ = std::fs::remove_dir(&dir);
+        }
         let child = match child {
             Ok(c) => c,
             Err(e) => {
@@ -825,16 +916,26 @@ impl App {
             if !self.idle_overrides_done && since.is_some_and(|d| d >= IDLE_OFF_OVERRIDES) {
                 // A program keeping the screen on (a game, a video) holds a display request.
                 self.idle_overrides_done = true;
-                logf!("Display still on {} after setting the display timeout: {}", go_duration(IDLE_OFF_OVERRIDES), display_off::hold_display_requests());
+                logf!(
+                    "Display still on {} after setting the display timeout: {}",
+                    go_duration(IDLE_OFF_OVERRIDES),
+                    display_off::hold_display_requests()
+                );
             }
             if !self.idle_fallback_sent && since.is_some_and(|d| d >= IDLE_OFF_FALLBACK) {
                 self.idle_fallback_sent = true;
                 log_power_requests("the display timeout did not turn the display off");
                 if self.saved.keep_awake {
                     // Turning it off directly would put this PC to sleep and stop your work.
-                    logf!("Display still on {} after setting the display timeout; it goes off once nothing keeps it on (it is not turned off directly: on this PC that is a sleep)", go_duration(IDLE_OFF_FALLBACK));
+                    logf!(
+                        "Display still on {} after setting the display timeout; it goes off once nothing keeps it on (it is not turned off directly: on this PC that is a sleep)",
+                        go_duration(IDLE_OFF_FALLBACK)
+                    );
                 } else {
-                    logf!("Display still on {} after setting the display timeout; turning it off directly (the PC may sleep: keep awake is off)", go_duration(IDLE_OFF_FALLBACK));
+                    logf!(
+                        "Display still on {} after setting the display timeout; turning it off directly (the PC may sleep: keep awake is off)",
+                        go_duration(IDLE_OFF_FALLBACK)
+                    );
                     self.monitor(2);
                 }
             }
@@ -850,11 +951,20 @@ impl App {
                 self.stop(reason, false);
             }
         } else if !self.releasing && self.off_requested {
-            match off_confirmation(self.seen_off, self.off_send_at.is_none(), self.off_request_time, self.off_rechecked_at, mono_ms()) {
+            match off_confirmation(
+                self.seen_off,
+                self.off_send_at.is_none(),
+                self.off_request_time,
+                self.off_rechecked_at,
+                mono_ms(),
+            ) {
                 OffCheck::Recheck => {
                     // A missed notification must not end the guard: ask Windows for the state again.
                     self.off_rechecked_at = Some(mono_ms());
-                    logf!("Display-off not confirmed after {}; asking Windows for the current display state", go_duration(OFF_CONFIRM_WAIT));
+                    logf!(
+                        "Display-off not confirmed after {}; asking Windows for the current display state",
+                        go_duration(OFF_CONFIRM_WAIT)
+                    );
                     self.refresh_display_notifications("display-off not confirmed");
                 }
                 OffCheck::GiveUp => {
@@ -887,7 +997,11 @@ impl App {
                         ReoffStep::Reassert => {
                             // Windows turns it off a second after the last input; the timeout is
                             // set again in case something changed it.
-                            logf!("Display still on; setting the {} s display timeout again (attempt {})", crate::policy::display_timeout::IDLE_OFF_SECONDS, self.reoff_tries + 1);
+                            logf!(
+                                "Display still on; setting the {} s display timeout again (attempt {})",
+                                crate::policy::display_timeout::IDLE_OFF_SECONDS,
+                                self.reoff_tries + 1
+                            );
                             display_off::reassert();
                         }
                     }
@@ -926,7 +1040,10 @@ impl App {
             // stuck. Ending it lets this guard close: the recovery record is then restored
             // below, as after any worker exit, instead of leaving every later guard blocked.
             self.worker_ending = true;
-            logf!("Guard: the recovery worker has not finished {} after the release request; ending it so the guard can close", go_duration(RELEASE_DEADLINE));
+            logf!(
+                "Guard: the recovery worker has not finished {} after the release request; ending it so the guard can close",
+                go_duration(RELEASE_DEADLINE)
+            );
             if let Some(w) = &mut self.worker {
                 if let Err(e) = w.kill() {
                     logf!("Guard: could not end the recovery worker: {}", io_text(&e));
@@ -970,7 +1087,10 @@ impl App {
                         // The keyboards and mice you have now; any other is connected later.
                         self.raw_known = raw_device_list();
                         if self.raw_known.is_none() {
-                            logf!("Raw input device list unavailable ({}); input from devices connected later is not told apart", last_error_text());
+                            logf!(
+                                "Raw input device list unavailable ({}); input from devices connected later is not told apart",
+                                last_error_text()
+                            );
                         }
                     }
                 }
@@ -980,7 +1100,11 @@ impl App {
         }
         let exited = match &mut self.worker {
             Some(w) => match w.try_wait() {
-                Ok(Some(st)) => Some(if st.success() { None } else { Some(format!("exit status {}", st.code().unwrap_or(1))) }),
+                Ok(Some(st)) => Some(if st.success() {
+                    None
+                } else {
+                    Some(format!("exit status {}", st.code().unwrap_or(1)))
+                }),
                 Ok(None) => None,
                 Err(e) => Some(Some(io_text(&e))),
             },
@@ -1048,6 +1172,13 @@ impl App {
             return;
         }
         self.wake_screen("manual release");
+        if !guard_process::privileged() && journal_present() {
+            match guard_process::recovery() {
+                Err(e) => self.state(io_text(&e)),
+                Ok(()) => self.state("Recovery requested. Check the result in the recovery window."),
+            }
+            return;
+        }
         let lock = match worker_mutex() {
             Ok(l) => l,
             Err(e) => {
@@ -1083,17 +1214,23 @@ impl App {
     pub fn ensure_hotkeys(&mut self, reason: &str) -> bool {
         const MODS: u32 = 0x4003; // MOD_ALT | MOD_CONTROL | MOD_NOREPEAT
         if !self.hot_toggle_ok {
-            self.hot_toggle_ok = unsafe { RegisterHotKey(self.hwnd, HOT_TOGGLE, MODS, 0x78) } != 0; // F9
+            self.hot_toggle_ok = unsafe { RegisterHotKey(self.hwnd, HOT_TOGGLE, MODS, 0x78) } != 0;
+            // F9
         }
         if !self.hot_wake_ok {
-            self.hot_wake_ok = unsafe { RegisterHotKey(self.hwnd, HOT_WAKE, MODS, 0x7B) } != 0; // F12
+            self.hot_wake_ok = unsafe { RegisterHotKey(self.hwnd, HOT_WAKE, MODS, 0x7B) } != 0;
+            // F12
         }
         let was = self.hot_ok;
         self.hot_ok = self.hot_toggle_ok && self.hot_wake_ok;
         if self.hot_ok && !was && reason != "startup" {
             logf!("Emergency hotkeys registered ({reason})");
         } else if !self.hot_ok && (was || reason == "startup") {
-            logf!("Emergency hotkeys unavailable ({reason}): Ctrl+Alt+F9 {}, Ctrl+Alt+F12 {}", self.hot_toggle_ok, self.hot_wake_ok);
+            logf!(
+                "Emergency hotkeys unavailable ({reason}): Ctrl+Alt+F9 {}, Ctrl+Alt+F12 {}",
+                self.hot_toggle_ok,
+                self.hot_wake_ok
+            );
         }
         self.hot_ok
     }
@@ -1199,7 +1336,11 @@ impl App {
                         let yours = !ok || (unsafe { GetTickCount() }.wrapping_sub(tick) as Ms) <= FOREIGN_DESKTOP_INPUT;
                         logf!(
                             "Display on while another desktop has the keyboard (lock screen, Ctrl+Alt+Del screen or a secure prompt; no program hears the shortcut there): {}",
-                            if yours { "input just now, so it is yours and the guard ends" } else { "no input in the last 5 s" }
+                            if yours {
+                                "input just now, so it is yours and the guard ends"
+                            } else {
+                                "no input in the last 5 s"
+                            }
                         );
                         yours
                     } else {
@@ -1216,7 +1357,10 @@ impl App {
                 // lock screen that does not report your keys can never shut you out.
                 if self.session_locked && !input {
                     if self.locked_wake.is_some_and(|t| now - t < REWAKE_WINDOW) {
-                        logf!("Display on again at the lock screen within {}: the guard ends, so you can sign in", go_duration(REWAKE_WINDOW));
+                        logf!(
+                            "Display on again at the lock screen within {}: the guard ends, so you can sign in",
+                            go_duration(REWAKE_WINDOW)
+                        );
                         self.stop("display on twice at the lock screen", false);
                         return;
                     }
@@ -1226,7 +1370,10 @@ impl App {
                 match self.wakes.display_on(now, input, cause.is_some()) {
                     DisplayOn::End => self.stop("display no longer off", false),
                     DisplayOn::ReOff { counted: false } => {
-                        logf!("Display turned on by {}; turning it off again, the guard continues", cause.unwrap_or("a device"));
+                        logf!(
+                            "Display turned on by {}; turning it off again, the guard continues",
+                            cause.unwrap_or("a device")
+                        );
                         self.reoff(now);
                     }
                     DisplayOn::ReOff { counted: true } => {
@@ -1284,8 +1431,18 @@ impl App {
     pub fn register_raw_input(&mut self, on: bool) {
         let register = |flags: u32, target: HWND| {
             let devices = [
-                RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: flags, hwndTarget: target }, // mice
-                RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: flags, hwndTarget: target }, // keyboards
+                RAWINPUTDEVICE {
+                    usUsagePage: 1,
+                    usUsage: 2,
+                    dwFlags: flags,
+                    hwndTarget: target,
+                }, // mice
+                RAWINPUTDEVICE {
+                    usUsagePage: 1,
+                    usUsage: 6,
+                    dwFlags: flags,
+                    hwndTarget: target,
+                }, // keyboards
             ];
             unsafe { RegisterRawInputDevices(devices.as_ptr(), devices.len() as u32, std::mem::size_of::<RAWINPUTDEVICE>() as u32) != 0 }
         };
@@ -1294,11 +1451,17 @@ impl App {
         } else if register(RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, self.hwnd) {
             true
         } else {
-            logf!("Raw input arrival notices unavailable ({}); a device connected later is known from its first input", last_error_text());
+            logf!(
+                "Raw input arrival notices unavailable ({}); a device connected later is known from its first input",
+                last_error_text()
+            );
             register(RIDEV_INPUTSINK, self.hwnd)
         };
         if on && !ok {
-            logf!("Raw input unavailable ({}); any keyboard or mouse input ends the guard, as before", last_error_text());
+            logf!(
+                "Raw input unavailable ({}); any keyboard or mouse input ends the guard, as before",
+                last_error_text()
+            );
         }
         self.raw_input = on && ok;
         self.raw_devices.clear();
@@ -1318,9 +1481,16 @@ impl App {
                 let mut filter: DEV_BROADCAST_DEVICEINTERFACE_W = std::mem::zeroed();
                 filter.dbcc_size = std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32;
                 filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
-                self.dev_notify = RegisterDeviceNotificationW(self.hwnd, (&filter as *const DEV_BROADCAST_DEVICEINTERFACE_W).cast(), DEVICE_NOTIFY_WINDOW_HANDLE | DEVICE_NOTIFY_ALL_INTERFACE_CLASSES);
+                self.dev_notify = RegisterDeviceNotificationW(
+                    self.hwnd,
+                    (&filter as *const DEV_BROADCAST_DEVICEINTERFACE_W).cast(),
+                    DEVICE_NOTIFY_WINDOW_HANDLE | DEVICE_NOTIFY_ALL_INTERFACE_CLASSES,
+                );
                 if self.dev_notify.is_null() {
-                    logf!("Device notifications unavailable ({}); device changes are still seen, without names", last_error_text());
+                    logf!(
+                        "Device notifications unavailable ({}); device changes are still seen, without names",
+                        last_error_text()
+                    );
                 }
             }
         }
@@ -1341,7 +1511,11 @@ impl App {
             self.user_input_off = true;
             return;
         }
-        let what = if source == InputSource::UsbMouse { "an external USB mouse plugged in again or newly connected" } else { "a USB device being connected or removed" };
+        let what = if source == InputSource::UsbMouse {
+            "an external USB mouse plugged in again or newly connected"
+        } else {
+            "a USB device being connected or removed"
+        };
         if self.logged.insert(format!("{source:?}")) {
             logf!("Guard: input from {what}; it does not end the guard");
         }
@@ -1409,19 +1583,47 @@ impl App {
             }
         }
         if self.off_requested {
-            self.device_event(if arrival { "a keyboard or mouse being connected" } else { "a keyboard or mouse being removed" }, true);
+            self.device_event(
+                if arrival {
+                    "a keyboard or mouse being connected"
+                } else {
+                    "a keyboard or mouse being removed"
+                },
+                true,
+            );
         }
     }
 
     /// PBT_APMPOWERSTATUSCHANGE: the charger plugged in or out, or the battery level changed.
     pub fn power_status_changed(&mut self, ac: bool) {
-        if self.ac_line.replace(ac).is_some_and(|was| was != ac) {
+        let previous = self.ac_line.replace(ac);
+        if previous != Some(ac) {
+            self.meter_transition();
+            if !ac && self.saved.center.managed() {
+                self.sync_omen(Some(""));
+                self.restore_limit();
+                self.tune.game.clear();
+                if self.auto_session.is_some() && self.finish_auto_session().is_err() {
+                    self.center.note = "CPU recovery pending".into();
+                }
+            }
+        }
+        if previous.is_some_and(|was| was != ac) {
+            if let Some(live) = &mut self.tune.live {
+                live.ctx.mixed = true;
+            }
             self.device_event(if ac { "the charger being plugged in" } else { "the charger being unplugged" }, true);
         }
     }
 
     /// Other WM_POWERBROADCAST events (wParam).
     pub fn on_power(&mut self, wp: u32) {
+        if matches!(wp, 4 | 7 | 18) {
+            self.meter_transition();
+        }
+        if matches!(wp, 7 | 18) && self.auto_session.is_none() {
+            self.check_setup();
+        }
         if wp == 10 {
             // PBT_APMPOWERSTATUSCHANGE: never ends a guard.
             self.power_status_changed(crate::win::power::on_ac());
@@ -1431,7 +1633,11 @@ impl App {
             self.cpu_state = AutoCpuState::default();
             self.on_suspend();
         } else if self.active && self.protected_sleep && (wp == 7 || wp == 18) {
-            logf!("Sleep cycle: resume notification 0x{wp:X} ignored; phase={} displayOff={}", self.auto_cycle.phase as u8, self.display_off);
+            logf!(
+                "Sleep cycle: resume notification 0x{wp:X} ignored; phase={} displayOff={}",
+                self.auto_cycle.phase as u8,
+                self.display_off
+            );
         } else if release_for_power_event(self.protected_sleep, self.off_requested, wp) {
             if self.active {
                 self.stop("power transition", false);
@@ -1463,9 +1669,24 @@ impl App {
         }
     }
 
-    /// The Keep awake / Protect sleep switches.
+    /// A switch kept in settings.json. If the file cannot be written the switch goes back to
+    /// where it was and says so, instead of showing a change that is lost on the next start.
+    pub fn toggle_saved(&mut self, field: fn(&mut Settings) -> &mut bool, sleep: bool) {
+        let value = field(&mut self.saved);
+        *value = !*value;
+        if let Err(e) = self.save_settings() {
+            let value = field(&mut self.saved);
+            *value = !*value;
+            self.alert(format!("Could not save this switch, so it is unchanged. {e}"));
+            return;
+        }
+        if sleep {
+            self.sleep_options_changed();
+        }
+    }
+
+    /// The Keep awake / Protect sleep switches, once saved.
     pub fn sleep_options_changed(&mut self) {
-        let _ = self.save_settings();
         if self.active && self.protected_sleep && !self.saved.auto_sleep {
             self.stop("automatic sleep protection disabled", false);
         }
@@ -1507,8 +1728,14 @@ impl App {
         let game = self.auto_session.as_ref().map(|s| s.game.as_str()).unwrap_or_else(|| self.tools.game());
         let (mut sample, err) = hwinfo::live_sensors(hwinfo::unix_secs(now), game);
         // Reuse the session's PID-checked RTSS interval. No extra poll while drawing the UI.
-        if let Some(last) = self.last_session_sample.as_ref().filter(|s| s.from_rtss() && (0..=5).contains(&(now / 1000 - s.poll))) {
-            if let Some(rate) = last.game_fps(game) { sample.use_rtss(game, rate); }
+        if let Some(last) = self
+            .last_session_sample
+            .as_ref()
+            .filter(|s| s.from_rtss() && (0..=5).contains(&(now / 1000 - s.poll)))
+        {
+            if let Some(rate) = last.game_fps(game) {
+                sample.use_rtss(game, rate);
+            }
         }
         let (sample, source) = match err {
             None => (Some(sample), "HWiNFO · live, read every 2 s while this window is in view".to_string()),
@@ -1527,7 +1754,9 @@ impl App {
         };
         self.live.tool_fps = if sample.as_ref().and_then(|s| s.game_fps(game)).is_none() {
             self.tools.live_fps(game).map(|rate| (game.to_string(), rate))
-        } else { None };
+        } else {
+            None
+        };
         if sample.is_none() && self.live.tool_fps.is_some() {
             self.live.note = "RTSS is reporting game FPS. Waiting for HWiNFO sensor data.".into();
         }
@@ -1548,7 +1777,9 @@ impl App {
 
     /// Reads the last lines of events.log for the Events page.
     pub fn load_events(&mut self) {
-        let text = std::fs::read(root().join("events.log")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let text = std::fs::read(root().join("events.log"))
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
         let lines: Vec<&str> = text.lines().collect();
         let from = lines.len().saturating_sub(400);
         self.events = lines[from..].iter().map(|s| s.to_string()).collect();
@@ -1566,7 +1797,11 @@ impl App {
     pub fn cap_text(&self) -> (String, String) {
         match self.applied {
             Some(v) => {
-                let name = if v[0] == v[1] { forms::cap_name(v[0]) } else { format!("E {} · P {}", forms::cap_name(v[0]), forms::cap_name(v[1])) };
+                let name = if v[0] == v[1] {
+                    forms::cap_name(v[0])
+                } else {
+                    format!("E {} · P {}", forms::cap_name(v[0]), forms::cap_name(v[1]))
+                };
                 let lim = forms::limits_text(&self.types, v[0], v[1], v[2]);
                 (name, lim)
             }
@@ -1613,7 +1848,11 @@ fn raw_device_list() -> Option<HashSet<isize>> {
 /// (powercfg /requests, part of Windows), to explain a display that will not stay off.
 pub fn log_power_requests(reason: &str) {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new(system32("powercfg.exe")).arg("/requests").creation_flags(0x0800_0000).stdin(std::process::Stdio::null()).output();
+    let out = std::process::Command::new(system32("powercfg.exe"))
+        .arg("/requests")
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .output();
     let out = match out {
         Ok(o) if o.status.success() => o.stdout,
         Ok(o) => {

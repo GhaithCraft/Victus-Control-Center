@@ -216,7 +216,16 @@ pub fn cuts_buy(sessions: &[&[CapStat]]) -> Option<CutsBuy> {
     let k = cols.len() - 1; // the cap is the last column
     let mean = |k: usize| raw.iter().map(|r| r[0] * r[k]).sum::<f64>() / n;
     let (cpu, gpu) = (mean(4), mean(2));
-    Some(CutsBuy { degrees: t[k], se: t_se, watts: w[k], gpu_share: gpu / (cpu + gpu), n: n as usize, caps: caps.len(), span, sessions: groups })
+    Some(CutsBuy {
+        degrees: t[k],
+        se: t_se,
+        watts: w[k],
+        gpu_share: gpu / (cpu + gpu),
+        n: n as usize,
+        caps: caps.len(),
+        span,
+        sessions: groups,
+    })
 }
 
 /// Fits rows[y] = Σ b_i × rows[cols_i], weighted by rows[0], on rows that `groups` session
@@ -238,7 +247,10 @@ fn wls(rows: &[[f64; 5]], cols: &[usize], y: usize, groups: usize) -> Option<(Ve
     let coef: Vec<f64> = (0..k).map(|i| (0..k).map(|j| inv[i][j] * b[j]).sum()).collect();
     let dof = rows.len().checked_sub(k + groups).filter(|d| *d > 0)? as f64;
     // Weighted by reading counts, the residuals give the variance of one reading.
-    let rss = rows.iter().map(|r| r[0] * (r[y] - cols.iter().zip(&coef).map(|(&c, b)| b * r[c]).sum::<f64>()).powi(2)).sum::<f64>();
+    let rss = rows
+        .iter()
+        .map(|r| r[0] * (r[y] - cols.iter().zip(&coef).map(|(&c, b)| b * r[c]).sum::<f64>()).powi(2))
+        .sum::<f64>();
     Some((coef, (rss / dof * inv[k - 1][k - 1]).sqrt()))
 }
 
@@ -341,7 +353,16 @@ pub fn safe_cap(of: &[&Report]) -> Option<SafeCap> {
         }
         let chance = fewer_by_chance(n, thr, hot_n, hot_thr);
         if chance <= SAFE_CHANCE {
-            return Some(SafeCap { cap: levels[i].0, n, thr, hot: levels[i + 1].0, hot_n, hot_thr, chance, sessions });
+            return Some(SafeCap {
+                cap: levels[i].0,
+                n,
+                thr,
+                hot: levels[i + 1].0,
+                hot_n,
+                hot_thr,
+                chance,
+                sessions,
+            });
         }
     }
     None
@@ -543,7 +564,11 @@ fn cost_card(levels: &[CapStat], buy: Option<(CutsBuy, bool)>, safe: Option<Safe
         })
         .collect();
     // Why FPS are missing, when that is known; and, after a measured conclusion, the frames.
-    let missing = if followed.is_empty() { String::new() } else { format!(" FPS not measured (HWiNFO followed {followed}).") };
+    let missing = if followed.is_empty() {
+        String::new()
+    } else {
+        format!(" FPS not measured (HWiNFO followed {followed}).")
+    };
     let with_tail = |note: String| {
         let frames = frames_text(levels);
         format!("{note}{}{frames}{missing}", if frames.is_empty() { "" } else { " " })
@@ -575,11 +600,18 @@ fn cost_card(levels: &[CapStat], buy: Option<(CutsBuy, bool)>, safe: Option<Safe
             Card {
                 head: "Cuts buy little here".into(),
                 mark: Mark::Good,
-                note: with_tail(format!("{measured} The GPU drew {} of the power, so the engine cuts for throttling, not for the GPU's heat.{start}", pct(b.gpu_share))),
+                note: with_tail(format!(
+                    "{measured} The GPU drew {} of the power, so the engine cuts for throttling, not for the GPU's heat.{start}",
+                    pct(b.gpu_share)
+                )),
                 ..Default::default()
             }
         } else {
-            Card { head: format!("Each 100 MHz cools {:.1} °C here", b.degrees), note: with_tail(format!("{measured} Cuts cool this game, so the engine uses them as usual.")), ..Default::default() }
+            Card {
+                head: format!("Each 100 MHz cools {:.1} °C here", b.degrees),
+                note: with_tail(format!("{measured} Cuts cool this game, so the engine uses them as usual.")),
+                ..Default::default()
+            }
         };
         return (card, table);
     }
@@ -593,7 +625,10 @@ fn cost_card(levels: &[CapStat], buy: Option<(CutsBuy, bool)>, safe: Option<Safe
             Some(b) if b >= BOUND => Card {
                 head: format!("The GPU set the pace at {}", cap_text(c.cap)),
                 mark: Mark::Good,
-                note: format!("The GPU was at full load in {} of readings, so the CPU cap did not hold the frames back. Sessions at other caps show what a cut buys here.{missing}", pct(b)),
+                note: format!(
+                    "The GPU was at full load in {} of readings, so the CPU cap did not hold the frames back. Sessions at other caps show what a cut buys here.{missing}",
+                    pct(b)
+                ),
                 ..Default::default()
             },
             Some(b) if b < 0.5 => Card {
@@ -606,7 +641,11 @@ fn cost_card(levels: &[CapStat], buy: Option<(CutsBuy, bool)>, safe: Option<Safe
                 note: format!("The GPU set the pace in {} of readings. A session at another cap shows what a step costs.", pct(b)),
                 ..Default::default()
             },
-            None => Card { head: format!("One cap so far: {}", cap_text(c.cap)), note: "A comparison needs readings at a second cap.".into(), ..Default::default() },
+            None => Card {
+                head: format!("One cap so far: {}", cap_text(c.cap)),
+                note: "A comparison needs readings at a second cap.".into(),
+                ..Default::default()
+            },
         },
         Cost::Free { from, to } => {
             let fps = |c: &CapStat| c.fps().filter(|_| c.fps_n >= FPS_MIN);
@@ -631,7 +670,10 @@ fn cost_card(levels: &[CapStat], buy: Option<(CutsBuy, bool)>, safe: Option<Safe
                         said.push(format!("The GPU drew {:.0} W more there: the power the CPU left may have gone to it (Dynamic Boost).", b - a));
                     }
                 }
-                said.push(format!("A cap of {} for this game would likely keep the frames with less heat. Set it in Game profile if you want it; nothing is changed for you.", cap_text(to.cap)));
+                said.push(format!(
+                    "A cap of {} for this game would likely keep the frames with less heat. Set it in Game profile if you want it; nothing is changed for you.",
+                    cap_text(to.cap)
+                ));
             } else {
                 // The adaptive engine lowers the cap when the CPU runs hot, so a lower cap's
                 // readings can come from the hottest moments.
@@ -646,15 +688,34 @@ fn cost_card(levels: &[CapStat], buy: Option<(CutsBuy, bool)>, safe: Option<Safe
             if !missing.is_empty() {
                 said.push(missing.trim_start().to_string());
             }
-            let head = if measured { format!("Down to {}, no frames lost", cap_text(to.cap)) } else { format!("Down to {}, the GPU set the pace", cap_text(to.cap)) };
-            Card { head, mark: Mark::Good, note: said.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" "), ..Default::default() }
+            let head = if measured {
+                format!("Down to {}, no frames lost", cap_text(to.cap))
+            } else {
+                format!("Down to {}, the GPU set the pace", cap_text(to.cap))
+            };
+            Card {
+                head,
+                mark: Mark::Good,
+                note: said.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" "),
+                ..Default::default()
+            }
         }
         Cost::Costs { from, below } => {
             let lost = match (from.fps(), below.fps()) {
-                (Some(a), Some(b)) if a > 0.0 && from.fps_n >= FPS_MIN && below.fps_n >= FPS_MIN => format!("At {} the frames fell {:.0} % ({b:.0} FPS against {a:.0}).", cap_text(below.cap), (1.0 - b / a) * 100.0),
-                _ => format!("At {} the GPU set the pace in only {} of readings.", cap_text(below.cap), below.gpu_bound().map(pct).unwrap_or_default()),
+                (Some(a), Some(b)) if a > 0.0 && from.fps_n >= FPS_MIN && below.fps_n >= FPS_MIN => {
+                    format!("At {} the frames fell {:.0} % ({b:.0} FPS against {a:.0}).", cap_text(below.cap), (1.0 - b / a) * 100.0)
+                }
+                _ => format!(
+                    "At {} the GPU set the pace in only {} of readings.",
+                    cap_text(below.cap),
+                    below.gpu_bound().map(pct).unwrap_or_default()
+                ),
             };
-            Card { head: format!("Below {}, frames drop", cap_text(from.cap)), note: format!("{lost} In this game the CPU cap costs frames, so {} is its healthy point.{missing}", cap_text(from.cap)), ..Default::default() }
+            Card {
+                head: format!("Below {}, frames drop", cap_text(from.cap)),
+                note: format!("{lost} In this game the CPU cap costs frames, so {} is its healthy point.{missing}", cap_text(from.cap)),
+                ..Default::default()
+            }
         }
     };
     (card, table)
@@ -698,20 +759,31 @@ fn last_card(r: &Report, when: &str) -> Card {
         rows.push(("GPU held by".to_string(), v));
         let strain = l.heat + l.hardware;
         if strain >= 0.05 {
-            notes.push(format!("The GPU slowed down from heat or a hardware signal in {} of busy readings: its cooling was at its limit.", pct(strain)));
+            notes.push(format!(
+                "The GPU slowed down from heat or a hardware signal in {} of busy readings: its cooling was at its limit.",
+                pct(strain)
+            ));
             mark = mark.max(if strain >= 0.2 { Mark::Look } else { Mark::Watch });
         }
     }
     if let Some(v) = r.vram {
         rows.push(("Video memory".to_string(), format!("peak {:.1} of {:.1} GB", v.peak, v.total)));
-        if v.total > 0.0 && v.peak >= v.total * 0.95 {
+        if let Some(a) = &r.insights {
+            if a.vram.warn() {
+                mark = mark.max(Mark::Watch);
+                notes.push(a.vram.text());
+            }
+        } else if v.total > 0.0 && v.peak >= v.total * 0.95 {
             notes.push("Video memory was nearly full: textures may load late or stutter.".into());
             mark = mark.max(Mark::Watch);
         }
     }
     if let (Some(h), Some(g)) = (r.hotspot, r.gpu) {
         if h.p95 - g.p95 >= 20.0 {
-            notes.push(format!("The hot spot ran {:.0} °C above the GPU temperature: a gap that large can mean the thermal paste is drying.", h.p95 - g.p95));
+            notes.push(format!(
+                "The hot spot ran {:.0} °C above the GPU temperature: a gap that large can mean the thermal paste is drying.",
+                h.p95 - g.p95
+            ));
             mark = mark.max(Mark::Watch);
         }
     }
@@ -726,7 +798,11 @@ fn last_card(r: &Report, when: &str) -> Card {
         perf.push(format!("FPS not measured: HWiNFO followed {}", r.fps_followed));
     } else if let Some(p) = &r.performance {
         let n = p.present_mon_n + p.rtss_n;
-        perf.push(if n == 0 { "No game FPS · check RTSS or PresentMon".into() } else { format!("Only {n} game FPS readings") });
+        perf.push(if n == 0 {
+            "No game FPS · check RTSS or PresentMon".into()
+        } else {
+            format!("Only {n} game FPS readings")
+        });
     }
     if let Some(e) = r.fps_per_watt() {
         perf.push(format!("{e:.2} FPS/W"));
@@ -747,13 +823,22 @@ fn last_card(r: &Report, when: &str) -> Card {
             notes.push(format!("The CPU throttled in {} of readings.", pct(r.throttling)));
             mark = mark.max(if r.throttling >= 0.1 { Mark::Look } else { Mark::Watch });
         }
-        k => minor.push(format!("The CPU throttled {} in {} readings: rare, nothing to do.", if k == 1 { "once".to_string() } else { format!("{k} times") }, r.samples)),
+        k => minor.push(format!(
+            "The CPU throttled {} in {} readings: rare, nothing to do.",
+            if k == 1 { "once".to_string() } else { format!("{k} times") },
+            r.samples
+        )),
     }
     if notes.is_empty() && r.gpu_limits.is_some() {
         notes.push("No sign of strain: no heat slowdown, and the power limit is normal under full load.".into());
     }
     notes.extend(minor);
-    Card { head: format!("{when} · {}{comfort}", duration(r.seconds)), mark, rows, note: notes.join(" ") }
+    Card {
+        head: format!("{when} · {}{comfort}", duration(r.seconds)),
+        mark,
+        rows,
+        note: notes.join(" "),
+    }
 }
 
 // ------------------------------------------------------------------ cooling over time
@@ -814,7 +899,11 @@ pub fn trend(points: &[(i64, f64)]) -> Option<Trend> {
     }
     let early = median(&first.iter().map(|p| p.1).collect::<Vec<_>>());
     let recent = median(&last.iter().map(|p| p.1).collect::<Vec<_>>());
-    (early > 0.0).then(|| Trend { early, recent, change: recent / early - 1.0 })
+    (early > 0.0).then(|| Trend {
+        early,
+        recent,
+        change: recent / early - 1.0,
+    })
 }
 
 fn change_mark(c: f64) -> Mark {
@@ -890,7 +979,9 @@ fn cooling_card(reports: &[&Report], offset_min: i32) -> (Card, [Vec<f64>; 2]) {
         _ => format!("Steady since {since}"),
     };
     let note = match mark {
-        Mark::Look | Mark::Watch => format!("{compared} Each watt now warms it more than before: the cooling works harder, as with dust in the fans or drying thermal paste. Cleaning the fans usually brings it back."),
+        Mark::Look | Mark::Watch => format!(
+            "{compared} Each watt now warms it more than before: the cooling works harder, as with dust in the fans or drying thermal paste. Cleaning the fans usually brings it back."
+        ),
         _ => format!("{compared} The cooling does as well as at first."),
     };
     (Card { head, mark, rows, note }, points)
@@ -918,13 +1009,21 @@ fn battery_card(all: &[Report], offset_min: i32) -> Card {
     let warm = temps.iter().map(|t| t.p95).fold(f64::MIN, f64::max);
     rows.push((
         "Temperature".to_string(),
-        if temps.is_empty() { "not reported by the battery".into() } else { format!("{:.0} °C on average (P95 up to {warm:.0})", temps.iter().map(|t| t.mean).sum::<f64>() / temps.len() as f64) },
+        if temps.is_empty() {
+            "not reported by the battery".into()
+        } else {
+            format!("{:.0} °C on average (P95 up to {warm:.0})", temps.iter().map(|t| t.mean).sum::<f64>() / temps.len() as f64)
+        },
     ));
     // Capacity over every session that read it, oldest against newest.
     let caps: Vec<(i64, f64)> = all.iter().filter_map(|r| r.battery.and_then(|b| b.full_wh).map(|w| (r.start, w))).collect();
     if let (Some(first), Some(last)) = (caps.first(), caps.last()) {
         let day = |t: i64| stamp(t, offset_min).split(' ').next().unwrap_or_default().to_string();
-        let v = if caps.len() >= 2 && last.0 > first.0 { format!("{:.1} Wh, {:.1} Wh on {} ({:+.1})", last.1, first.1, day(first.0), last.1 - first.1) } else { format!("{:.1} Wh", last.1) };
+        let v = if caps.len() >= 2 && last.0 > first.0 {
+            format!("{:.1} Wh, {:.1} Wh on {} ({:+.1})", last.1, first.1, day(first.0), last.1 - first.1)
+        } else {
+            format!("{:.1} Wh", last.1)
+        };
         rows.push(("Full charge".to_string(), v));
     }
     let (head, mark) = if plugged >= 0.9 && full >= 0.8 {
@@ -943,7 +1042,11 @@ fn battery_card(all: &[Report], offset_min: i32) -> Card {
         rows,
         note: format!(
             "{} Heat with a full charge wears a battery fastest. Victus BIOSes may offer Adaptive Battery Optimizer rather than a fixed charge limit. This program only reads.",
-            if recent.len() == 1 { "The last session.".to_string() } else { format!("The last {} sessions of every game.", recent.len()) }
+            if recent.len() == 1 {
+                "The last session.".to_string()
+            } else {
+                format!("The last {} sessions of every game.", recent.len())
+            }
         ),
     }
 }
@@ -959,33 +1062,95 @@ pub struct Alert {
     pub text: String,
 }
 
+fn matching<'a>(reports: &'a [Report], game: &str) -> Vec<&'a Report> {
+    let Some(last) = reports.iter().rev().find(|r| r.game == game) else { return Vec::new() };
+    reports
+        .iter()
+        .filter(|r| {
+            r.game == game
+                && (std::ptr::eq(*r, last)
+                    || match (&last.insights, &r.insights) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => a.context.matches(&b.context),
+                        _ => false,
+                    })
+        })
+        .collect()
+}
+
 /// What is worth a look after a session of a game: the cooling a tenth warmer per watt than in
 /// its first sessions; and in the last session the GPU slowed by heat or a hardware signal in
 /// 5 % of busy readings, its video memory nearly full, its hot spot 20 °C above it, or the CPU
 /// throttling in 1 % of readings. The same lines as on the Health page.
 pub fn alerts(reports: &[Report], game: &str, offset_min: i32) -> Vec<Alert> {
-    let of: Vec<&Report> = reports.iter().filter(|r| r.game == game).collect();
+    let of = matching(reports, game);
     let Some(last) = of.last() else { return Vec::new() };
     let mut out = Vec::new();
-    let mut add = |what: &str, text: String| out.push(Alert { key: format!("{game}|{what}"), text });
+    let mut add = |what: &str, text: String| {
+        out.push(Alert {
+            key: format!("{game}|{what}"),
+            text,
+        })
+    };
     let cooling = cooling_card(&of, offset_min).0;
     if cooling.mark >= Mark::Watch {
-        add("cooling", format!("{}: each watt warms it more than in its first sessions. Cleaning the fans usually brings it back.", cooling.head));
+        add(
+            "cooling",
+            format!("{}: each watt warms it more than in its first sessions. Cleaning the fans usually brings it back.", cooling.head),
+        );
     }
     if let Some(l) = last.gpu_limits {
         let strain = l.heat + l.hardware;
         if strain >= 0.05 {
-            add("gpu", format!("The GPU slowed down from heat or a hardware signal in {} of busy readings: its cooling was at its limit.", pct(strain)));
+            add(
+                "gpu",
+                format!(
+                    "The GPU slowed down from heat or a hardware signal in {} of busy readings: its cooling was at its limit.",
+                    pct(strain)
+                ),
+            );
         }
     }
-    if let Some(v) = last.vram {
+    if let Some(a) = &last.insights {
+        if a.vram.warn() {
+            add("vram", format!("Video memory pressure. {}", a.vram.text()));
+        }
+        if a.disagreement() {
+            add(
+                "fps-counters",
+                "PresentMon and RTSS disagree in active play. Check the two rates in Session review before changing the limiter.".into(),
+            );
+        } else if let Some(n) = super::tuning::suspected_limit(reports, game) {
+            add(
+                "lower-limit",
+                format!("Possible {} FPS limit. Check the game, driver and RTSS before lowering graphics.", n),
+            );
+        } else if a.excess() {
+            add(
+                "fps",
+                format!(
+                    "Frame rate stayed above the {} FPS measurement target. Check RTSS and frame generation.",
+                    a.context.prefs.target()
+                ),
+            );
+        }
+    } else if let Some(v) = last.vram {
         if v.total > 0.0 && v.peak >= v.total * 0.95 {
-            add("vram", format!("Video memory was nearly full ({:.1} of {:.1} GB): textures may load late or stutter.", v.peak, v.total));
+            add(
+                "vram",
+                format!("Video memory was nearly full ({:.1} of {:.1} GB): textures may load late or stutter.", v.peak, v.total),
+            );
         }
     }
     if let (Some(h), Some(g)) = (last.hotspot, last.gpu) {
         if h.p95 - g.p95 >= 20.0 {
-            add("hotspot", format!("The GPU hot spot ran {:.0} °C above the GPU temperature: a gap that large can mean the thermal paste is drying.", h.p95 - g.p95));
+            add(
+                "hotspot",
+                format!(
+                    "The GPU hot spot ran {:.0} °C above the GPU temperature: a gap that large can mean the thermal paste is drying.",
+                    h.p95 - g.p95
+                ),
+            );
         }
     }
     if last.throttling >= 0.01 {
@@ -1020,11 +1185,15 @@ pub fn alert_notice(game: &str, new: &[Alert]) -> Option<(String, String)> {
 
 /// The Health page for a game, from every report kept (newest last).
 pub fn health(reports: &[Report], game: &str, offset_min: i32) -> Health {
-    let of: Vec<&Report> = reports.iter().filter(|r| r.game == game).collect();
+    let of = matching(reports, game);
     let battery = battery_card(reports, offset_min);
     let Some(last) = of.last() else {
         let head = if game.is_empty() { "No game sessions yet" } else { "No session of this game yet" };
-        let none = |what: &str| Card { head: head.into(), note: format!("{what} appears after a game session of a minute or more with Auto on."), ..Default::default() };
+        let none = |what: &str| Card {
+            head: head.into(),
+            note: format!("{what} appears after a game session of a minute or more with Auto on."),
+            ..Default::default()
+        };
         return Health {
             game: game.to_string(),
             scope: if game.is_empty() { "Choose a game".into() } else { "No sessions yet".into() },
@@ -1037,11 +1206,36 @@ pub fn health(reports: &[Report], game: &str, offset_min: i32) -> Health {
     };
     let day = stamp(of[0].start, offset_min);
     let scope = format!("{} session{} since {}", of.len(), if of.len() == 1 { "" } else { "s" }, day.split(' ').next().unwrap_or_default());
-    let followed = of.iter().rev().find(|r| r.fps.is_some() || !r.fps_followed.is_empty()).map(|r| r.fps_followed.clone()).unwrap_or_default();
+    let followed = of
+        .iter()
+        .rev()
+        .find(|r| r.fps.is_some() || !r.fps_followed.is_empty())
+        .map(|r| r.fps_followed.clone())
+        .unwrap_or_default();
     let levels = merged_caps(&of);
-    let (cost, cost_table) = cost_card(&levels, little_of(&of).map(|(b, little, _)| (b, little)), safe_cap(&of), &followed);
+    let (mut cost, cost_table) = cost_card(&levels, little_of(&of).map(|(b, little, _)| (b, little)), safe_cap(&of), &followed);
+    if let Some(a) = &last.insights {
+        let best = super::tuning::efficient(reports, game, &a.context);
+        cost.head = best
+            .map(|cap| format!("Matched loads support {}", cap_text(cap)))
+            .unwrap_or_else(|| "Observed averages by CPU cap".into());
+        cost.note = if best.is_some() {
+            "Similar GPU loads across sessions kept FPS and short-window lows.".into()
+        } else {
+            "Scene load varies. Learning needs matched samples from at least two sessions.".into()
+        };
+    }
     let (cooling, cooling_points) = cooling_card(&of, offset_min);
-    Health { game: game.to_string(), scope, last: last_card(last, &stamp(last.start, offset_min)), cost, cost_table, cooling, cooling_points, battery }
+    Health {
+        game: game.to_string(),
+        scope,
+        last: last_card(last, &stamp(last.start, offset_min)),
+        cost,
+        cost_table,
+        cooling,
+        cooling_points,
+        battery,
+    }
 }
 
 #[cfg(test)]
@@ -1081,7 +1275,17 @@ mod tests {
             (2800, 256, 4838.15, 19604.0, 22257.30),
         ]
         .iter()
-        .map(|&(cap, n, cpu_w, cpu_t, gpu_w)| CapStat { cap, n, cpu_w_sum: cpu_w, cpu_w_n: n, cpu_t_sum: cpu_t, cpu_t_n: n, gpu_w_sum: gpu_w, gpu_w_n: n, ..Default::default() })
+        .map(|&(cap, n, cpu_w, cpu_t, gpu_w)| CapStat {
+            cap,
+            n,
+            cpu_w_sum: cpu_w,
+            cpu_w_n: n,
+            cpu_t_sum: cpu_t,
+            cpu_t_n: n,
+            gpu_w_sum: gpu_w,
+            gpu_w_n: n,
+            ..Default::default()
+        })
         .collect()
     }
 
@@ -1092,17 +1296,30 @@ mod tests {
         // 94 %, one throttled reading, a hot spot 11 °C above the GPU).
         let mut r = session(0, 114, 40.0, 75.9, 19.3, 70.5, 82.4);
         (r.gpu, r.hotspot, r.samples, r.throttling) = (t(70.5, 73.8), t(80.6, 85.25), 1369, 1.0 / 1369.0);
-        r.gpu_limits = Some(GpuLimits { n: 209, power: 0.9, heat: 0.0, hardware: 0.0 });
+        r.gpu_limits = Some(GpuLimits {
+            n: 209,
+            power: 0.9,
+            heat: 0.0,
+            hardware: 0.0,
+        });
         r.vram = Some(Vram { peak: 7.52, mean: 6.59, total: 8.0 });
         assert!(alerts(std::slice::from_ref(&r), "rdr2.exe", 0).is_empty());
         // Each condition, with a stable key.
         let mut bad = r.clone();
-        bad.gpu_limits = Some(GpuLimits { n: 209, power: 0.5, heat: 0.04, hardware: 0.02 });
+        bad.gpu_limits = Some(GpuLimits {
+            n: 209,
+            power: 0.5,
+            heat: 0.04,
+            hardware: 0.02,
+        });
         bad.vram = Some(Vram { peak: 7.7, mean: 7.0, total: 8.0 });
         bad.hotspot = t(96.0, 95.0);
         bad.throttling = 0.03;
         let a = alerts(&[bad.clone()], "rdr2.exe", 0);
-        assert_eq!(a.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(), ["rdr2.exe|gpu", "rdr2.exe|vram", "rdr2.exe|hotspot", "rdr2.exe|throttling"]);
+        assert_eq!(
+            a.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(),
+            ["rdr2.exe|gpu", "rdr2.exe|vram", "rdr2.exe|hotspot", "rdr2.exe|throttling"]
+        );
         assert_eq!(a[1].text, "Video memory was nearly full (7.7 of 8.0 GB): textures may load late or stutter.");
         // Told once; again only after it cleared. Other games' keys stay.
         let told = vec!["re8.exe|vram".to_string()];
@@ -1124,7 +1341,10 @@ mod tests {
         let mut all: Vec<Report> = (0..3).map(|d| session(d * DAY, 30, 45.0, 78.0, 44.0, 70.0, 100.0)).collect();
         all.extend((60..63).map(|d| session(d * DAY, 30, 45.0, 86.0, 44.0, 70.0, 100.0)));
         let a = alerts(&all, "rdr2.exe", 0);
-        assert!(a.len() == 1 && a[0].key == "rdr2.exe|cooling" && a[0].text.starts_with("Clearly warmer per watt: CPU +24 %:"), "{a:?}");
+        assert!(
+            a.len() == 1 && a[0].key == "rdr2.exe|cooling" && a[0].text.starts_with("Clearly warmer per watt: CPU +24 %:"),
+            "{a:?}"
+        );
     }
 
     /// The first Red Dead Redemption 2 session with 12.4.0 (2026-12-09), each cap's sums.
@@ -1138,7 +1358,17 @@ mod tests {
             (3000, 11, 201.77, 843.0, 830.70),
         ]
         .iter()
-        .map(|&(cap, n, cpu_w, cpu_t, gpu_w)| CapStat { cap, n, cpu_w_sum: cpu_w, cpu_w_n: n, cpu_t_sum: cpu_t, cpu_t_n: n, gpu_w_sum: gpu_w, gpu_w_n: n, ..Default::default() })
+        .map(|&(cap, n, cpu_w, cpu_t, gpu_w)| CapStat {
+            cap,
+            n,
+            cpu_w_sum: cpu_w,
+            cpu_w_n: n,
+            cpu_t_sum: cpu_t,
+            cpu_t_n: n,
+            gpu_w_sum: gpu_w,
+            gpu_w_n: n,
+            ..Default::default()
+        })
         .collect()
     }
 
@@ -1148,7 +1378,19 @@ mod tests {
     pub fn rdr2_caps_1210() -> [Vec<CapStat>; 2] {
         let caps = |rows: &[(u32, usize, f64, f64, f64, f64, usize)]| -> Vec<CapStat> {
             rows.iter()
-                .map(|&(cap, n, cpu_w, cpu_t, gpu_w, max, thr)| CapStat { cap, n, cpu_w_sum: cpu_w, cpu_w_n: n, cpu_t_sum: cpu_t, cpu_t_n: n, gpu_w_sum: gpu_w, gpu_w_n: n, cpu_t_max: max, thr, ..Default::default() })
+                .map(|&(cap, n, cpu_w, cpu_t, gpu_w, max, thr)| CapStat {
+                    cap,
+                    n,
+                    cpu_w_sum: cpu_w,
+                    cpu_w_n: n,
+                    cpu_t_sum: cpu_t,
+                    cpu_t_n: n,
+                    gpu_w_sum: gpu_w,
+                    gpu_w_n: n,
+                    cpu_t_max: max,
+                    thr,
+                    ..Default::default()
+                })
                 .collect()
         };
         [
@@ -1198,7 +1440,11 @@ mod tests {
                     ..Default::default()
                 })
                 .collect();
-            Report { game: "rdr2.exe".into(), by_cap, ..Default::default() }
+            Report {
+                game: "rdr2.exe".into(),
+                by_cap,
+                ..Default::default()
+            }
         };
         vec![
             caps(&[(3500, 54, 776.30, 2878.0, 567.87, 0.0, 0, 0, 54)]),
@@ -1266,10 +1512,22 @@ mod tests {
         let rep = |start: i64, probe: Option<(u32, u32, bool)>| Report {
             game: "rdr2.exe".into(),
             start,
-            probe: probe.map(|(cap, failed, held)| Probe { cap, tries: failed.max(1), failed, held }),
+            probe: probe.map(|(cap, failed, held)| Probe {
+                cap,
+                tries: failed.max(1),
+                failed,
+                held,
+            }),
             ..Default::default()
         };
-        let all = [rep(1, Some((3200, 1, false))), rep(2, Some((3200, 0, true))), rep(3, Some((3200, 1, false))), rep(4, None), rep(5, Some((3200, 0, false))), rep(6, Some((3200, 2, false)))];
+        let all = [
+            rep(1, Some((3200, 1, false))),
+            rep(2, Some((3200, 0, true))),
+            rep(3, Some((3200, 1, false))),
+            rep(4, None),
+            rep(5, Some((3200, 0, false))),
+            rep(6, Some((3200, 2, false))),
+        ];
         assert_eq!(probe_failures(&all, "rdr2.exe", 3200), 3);
         assert_eq!(probe_failures(&all, "rdr2.exe", 3300), 0);
         assert_eq!(probe_failures(&all, "other.exe", 3200), 0);
@@ -1284,12 +1542,21 @@ mod tests {
         let all = rdr2_caps_1211();
         let of: Vec<&Report> = all.iter().collect();
         let s = safe_cap(&of).unwrap();
-        assert!(s.cap == 3100 && (s.n, s.thr) == (781, 0) && (s.hot, s.hot_n, s.hot_thr) == (3200, 1083, 12) && s.sessions == 4, "{s:?}");
+        assert!(
+            s.cap == 3100 && (s.n, s.thr) == (781, 0) && (s.hot, s.hot_n, s.hot_thr) == (3200, 1083, 12) && s.sessions == 4,
+            "{s:?}"
+        );
         assert!((s.chance - 0.0015).abs() < 0.0003, "{s:?}");
         assert_eq!(s.start(3500, 2800), Some(3100));
         // Counted with every reading, as 12.6.0 did, the paused half hour at 3.3 GHz made it the
         // safe cap.
-        let every: Vec<Report> = all.iter().map(|r| Report { by_cap: r.by_cap.iter().map(|c| CapStat { load_n: 0, ..*c }).collect(), ..r.clone() }).collect();
+        let every: Vec<Report> = all
+            .iter()
+            .map(|r| Report {
+                by_cap: r.by_cap.iter().map(|c| CapStat { load_n: 0, ..*c }).collect(),
+                ..r.clone()
+            })
+            .collect();
         assert_eq!(safe_cap(&every.iter().collect::<Vec<_>>()).map(|s| s.cap), Some(3300));
         // A report of 12.7.0 keeps play apart: the same session with its play counted as the
         // GPU-bound readings were changes nothing.
@@ -1312,7 +1579,11 @@ mod tests {
     /// caps' doing (12.6.0).
     #[test]
     fn cuts_buy_within_sessions() {
-        let report = |by_cap: Vec<CapStat>| Report { game: "rdr2.exe".into(), by_cap, ..Default::default() };
+        let report = |by_cap: Vec<CapStat>| Report {
+            game: "rdr2.exe".into(),
+            by_cap,
+            ..Default::default()
+        };
         let [night, afternoon] = rdr2_caps_1210();
         let all = [report(rdr2_caps()), report(rdr2_caps_1240()), report(night), report(afternoon)];
         let of: Vec<&Report> = all.iter().collect();
@@ -1328,7 +1599,17 @@ mod tests {
         let one = cuts_buy(&[&rdr2_caps()]).unwrap();
         assert!((one.degrees - 0.09).abs() < 0.01 && one.sessions == 1);
         // A session at one cap has nothing to compare within.
-        let flat = report(vec![CapStat { cap: 3500, n: 600, cpu_t_sum: 48000.0, cpu_t_n: 600, cpu_w_sum: 12000.0, cpu_w_n: 600, gpu_w_sum: 48000.0, gpu_w_n: 600, ..Default::default() }]);
+        let flat = report(vec![CapStat {
+            cap: 3500,
+            n: 600,
+            cpu_t_sum: 48000.0,
+            cpu_t_n: 600,
+            cpu_w_sum: 12000.0,
+            cpu_w_n: 600,
+            gpu_w_sum: 48000.0,
+            gpu_w_n: 600,
+            ..Default::default()
+        }]);
         assert_eq!(play_buy(&[&flat]), None);
         assert_eq!(play_buy(&[&all[0], &flat]).map(|b| b.sessions), Some(1));
     }
@@ -1336,7 +1617,11 @@ mod tests {
     /// The safe cap: the highest one that clearly throttled less than the caps above it (12.6.0).
     #[test]
     fn safe_cap_learned() {
-        let report = |by_cap: Vec<CapStat>| Report { game: "rdr2.exe".into(), by_cap, ..Default::default() };
+        let report = |by_cap: Vec<CapStat>| Report {
+            game: "rdr2.exe".into(),
+            by_cap,
+            ..Default::default()
+        };
         let [night, afternoon] = rdr2_caps_1210();
         // After the night session alone: one throttled reading at 3.5 GHz is no evidence.
         assert_eq!(safe_cap(&[&report(night.clone())]), None);
@@ -1344,25 +1629,52 @@ mod tests {
         // at 3.3 GHz and above. These fixtures keep no GPU load, so every reading counts.
         let (a, b) = (report(night), report(afternoon));
         let s = safe_cap(&[&a, &b]).unwrap();
-        assert!(s.cap == 3200 && (s.n, s.thr) == (815, 0) && (s.hot, s.hot_n, s.hot_thr) == (3300, 577, 9) && s.sessions == 2, "{s:?}");
+        assert!(
+            s.cap == 3200 && (s.n, s.thr) == (815, 0) && (s.hot, s.hot_n, s.hot_thr) == (3300, 577, 9) && s.sessions == 2,
+            "{s:?}"
+        );
         assert!(s.chance < 0.001, "{s:?}");
         // Reports before 12.5.0 count no throttling per cap: they are left out.
         let old = report(rdr2_caps());
         assert_eq!(safe_cap(&[&old, &a, &b]), Some(s));
         assert_eq!(game_safe_cap(&[old.clone(), a.clone(), b.clone()], "rdr2.exe"), Some(s));
         // A throttled reading at a lower cap does not hide it.
-        let low = report(vec![CapStat { cap: 3000, n: 200, cpu_t_max: 95.0, thr: 1, ..Default::default() }]);
+        let low = report(vec![CapStat {
+            cap: 3000,
+            n: 200,
+            cpu_t_max: 95.0,
+            thr: 1,
+            ..Default::default()
+        }]);
         assert_eq!(safe_cap(&[&a, &b, &low]).map(|s| s.cap), Some(3200));
         // An hour at 3.3 GHz without throttling moves it there.
-        let probe = report(vec![CapStat { cap: 3300, n: 720, cpu_t_max: 90.0, ..Default::default() }]);
+        let probe = report(vec![CapStat {
+            cap: 3300,
+            n: 720,
+            cpu_t_max: 90.0,
+            ..Default::default()
+        }]);
         let s3 = safe_cap(&[&a, &b, &probe]).unwrap();
         assert!(s3.cap == 3300 && (s3.n, s3.thr) == (1816, 1) && (s3.hot, s3.hot_n, s3.hot_thr) == (3400, 296, 8), "{s3:?}");
         // Throttling at every cap the same: no safe cap.
-        let even = report((0..6).map(|k| CapStat { cap: 3500 - 100 * k, n: 400, cpu_t_max: 95.0, thr: 4, ..Default::default() }).collect());
+        let even = report(
+            (0..6)
+                .map(|k| CapStat {
+                    cap: 3500 - 100 * k,
+                    n: 400,
+                    cpu_t_max: 95.0,
+                    thr: 4,
+                    ..Default::default()
+                })
+                .collect(),
+        );
         assert_eq!(safe_cap(&[&even]), None);
         // Where a session starts: within 500 MHz of the profile's cap (300 before 12.7.0), above
         // its floor, below it.
-        assert_eq!([(3500, 2800), (3300, 2800), (3200, 2800), (3800, 2800), (4000, 2800), (3500, 3300)].map(|(u, f)| s.start(u, f)), [Some(3200), Some(3200), None, Some(3300), Some(3500), Some(3300)]);
+        assert_eq!(
+            [(3500, 2800), (3300, 2800), (3200, 2800), (3800, 2800), (4000, 2800), (3500, 3300)].map(|(u, f)| s.start(u, f)),
+            [Some(3200), Some(3200), None, Some(3300), Some(3500), Some(3300)]
+        );
         // The chance itself: 1 of 75 against none of 161 is 75 in 236.
         assert!((fewer_by_chance(161, 0, 75, 1) - 75.0 / 236.0).abs() < 1e-12);
         assert!((fewer_by_chance(10, 10, 10, 0) - 1.0).abs() < 1e-12);
@@ -1372,7 +1684,11 @@ mod tests {
     /// itself reaching a quarter of a degree does (12.5.0).
     #[test]
     fn cuts_buy_little_sticks() {
-        let report = |by_cap: Vec<CapStat>| Report { game: "rdr2.exe".into(), by_cap, ..Default::default() };
+        let report = |by_cap: Vec<CapStat>| Report {
+            game: "rdr2.exe".into(),
+            by_cap,
+            ..Default::default()
+        };
         let (dec8, dec9) = (report(rdr2_caps()), report(rdr2_caps_1240()));
         let (b, little, kept) = little_of(&[&dec8]).unwrap();
         assert!(little && !kept && b.little(), "{b:?}");
@@ -1384,7 +1700,13 @@ mod tests {
         // The newest session alone never said so: nothing to keep.
         assert!(little_of(&[&dec9]).is_none_or(|(_, little, _)| !little));
         // Where a later session shows cuts cooling a degree, it is undone.
-        let strong: Vec<CapStat> = rdr2_caps().iter().map(|c| CapStat { cpu_t_sum: c.cpu_t_sum + (c.cap as f64 - 2800.0) / 100.0 * c.n as f64 * 3.0, ..*c }).collect();
+        let strong: Vec<CapStat> = rdr2_caps()
+            .iter()
+            .map(|c| CapStat {
+                cpu_t_sum: c.cpu_t_sum + (c.cap as f64 - 2800.0) / 100.0 * c.n as f64 * 3.0,
+                ..*c
+            })
+            .collect();
         let (b, little, _) = little_of(&[&dec8, &report(strong.clone()), &report(strong)]).unwrap();
         assert!(!little && b.degrees >= BUY_LITTLE, "{b:?}");
     }
@@ -1401,7 +1723,17 @@ mod tests {
             .map(|i| {
                 let (cap, g) = (3500 - 100 * i, 80.0 + [0.0, 3.0, -2.0, 4.0, 1.0, -1.0][i as usize]);
                 let t = 50.0 + 0.3 * g + (cap as f64 - 2800.0) / 100.0 + [0.2, -0.3, 0.1, -0.2, 0.3, -0.1][i as usize];
-                CapStat { cap, n: 100, cpu_t_sum: 100.0 * t, cpu_t_n: 100, gpu_w_sum: 100.0 * g, gpu_w_n: 100, cpu_w_sum: 2500.0, cpu_w_n: 100, ..Default::default() }
+                CapStat {
+                    cap,
+                    n: 100,
+                    cpu_t_sum: 100.0 * t,
+                    cpu_t_n: 100,
+                    gpu_w_sum: 100.0 * g,
+                    gpu_w_n: 100,
+                    cpu_w_sum: 2500.0,
+                    cpu_w_n: 100,
+                    ..Default::default()
+                }
             })
             .collect();
         let b = cuts_buy(&[&strong]).unwrap();
@@ -1411,7 +1743,16 @@ mod tests {
         assert!(cuts_buy(&[&flat]).is_some_and(|b| b.degrees > 0.5));
         // Too few caps, readings or MHz: no measure.
         assert_eq!(cuts_buy(&[&strong[..3]]), None);
-        let few: Vec<CapStat> = strong.iter().map(|c| CapStat { n: 50, cpu_t_n: 50, gpu_w_n: 50, cpu_w_n: 50, ..*c }).collect();
+        let few: Vec<CapStat> = strong
+            .iter()
+            .map(|c| CapStat {
+                n: 50,
+                cpu_t_n: 50,
+                gpu_w_n: 50,
+                cpu_w_n: 50,
+                ..*c
+            })
+            .collect();
         assert_eq!(cuts_buy(&[&few[..5]]), None);
         // The CPU making half of the heat: not the GPU's game.
         let cpu: Vec<CapStat> = rdr2_caps().iter().map(|c| CapStat { cpu_w_sum: c.gpu_w_sum, ..*c }).collect();
@@ -1421,8 +1762,16 @@ mod tests {
     #[test]
     fn what_comfort_costs() {
         // Two sessions of the same game add up per cap.
-        let a = Report { game: "rdr2.exe".into(), by_cap: vec![level(3400, 30, 92.0, 0.96, 44.0, 78.0, 104.0), level(3200, 20, 92.0, 0.95, 39.0, 75.0, 106.0)], ..Default::default() };
-        let b = Report { game: "rdr2.exe".into(), by_cap: vec![level(3100, 24, 91.0, 0.94, 36.0, 73.0, 108.0), level(3400, 10, 92.0, 0.96, 44.0, 78.0, 104.0)], ..Default::default() };
+        let a = Report {
+            game: "rdr2.exe".into(),
+            by_cap: vec![level(3400, 30, 92.0, 0.96, 44.0, 78.0, 104.0), level(3200, 20, 92.0, 0.95, 39.0, 75.0, 106.0)],
+            ..Default::default()
+        };
+        let b = Report {
+            game: "rdr2.exe".into(),
+            by_cap: vec![level(3100, 24, 91.0, 0.94, 36.0, 73.0, 108.0), level(3400, 10, 92.0, 0.96, 44.0, 78.0, 104.0)],
+            ..Default::default()
+        };
         let m = merged_caps(&[&a, &b]);
         assert_eq!(m.iter().map(|c| (c.cap, c.n)).collect::<Vec<_>>(), vec![(3400, 40), (3200, 20), (3100, 24)]);
         // Down to 3.1 GHz the frames held (91 >= 92 * 0.97).
@@ -1431,18 +1780,35 @@ mod tests {
         let card_of = |m: &[CapStat]| cost_card(m, cuts_buy(&[m]).map(|b| (b, b.little())), None, "");
         let (card, table) = card_of(&m);
         assert_eq!(card.head, "Down to 3.1 GHz, no frames lost");
-        assert!(card.note.starts_with("Down to 3.1 GHz the frames held (91 FPS against 92 at 3.4 GHz). At 3.1 GHz it was 8 W less CPU power, 5 °C cooler. The GPU drew 4 W more there"), "{}", card.note);
+        assert!(
+            card.note
+                .starts_with("Down to 3.1 GHz the frames held (91 FPS against 92 at 3.4 GHz). At 3.1 GHz it was 8 W less CPU power, 5 °C cooler. The GPU drew 4 W more there"),
+            "{}",
+            card.note
+        );
         assert_eq!(table[0], ["3.4 GHz", "92", "44 W", "78 °C", "98 %"].map(String::from));
         // The first step down that loses frames stops the search, even if a lower cap held.
-        let m = vec![level(3400, 40, 92.0, 0.5, 44.0, 78.0, 90.0), level(3300, 30, 85.0, 0.3, 40.0, 76.0, 90.0), level(3000, 30, 91.0, 0.9, 30.0, 70.0, 90.0)];
+        let m = vec![
+            level(3400, 40, 92.0, 0.5, 44.0, 78.0, 90.0),
+            level(3300, 30, 85.0, 0.3, 40.0, 76.0, 90.0),
+            level(3000, 30, 91.0, 0.9, 30.0, 70.0, 90.0),
+        ];
         assert!(matches!(cost(&m), Cost::Costs { from, below } if from.cap == 3400 && below.cap == 3300));
-        assert!(card_of(&m).0.note.starts_with("At 3.3 GHz the frames fell 8 % (85 FPS against 92). In this game the CPU cap costs frames, so 3.4 GHz is its healthy point."));
+        assert!(card_of(&m)
+            .0
+            .note
+            .starts_with("At 3.3 GHz the frames fell 8 % (85 FPS against 92). In this game the CPU cap costs frames, so 3.4 GHz is its healthy point."));
         // Without FPS, whether the GPU set the pace decides, and no frames are claimed.
         let m = vec![level(3400, 40, 0.0, 0.95, 44.0, 78.0, 90.0), level(3200, 30, 0.0, 0.85, 40.0, 76.0, 90.0)];
         assert!(matches!(cost(&m), Cost::Free { to, .. } if to.cap == 3200));
         let (card, _) = cost_card(&m, None, None, "dwm.exe");
         assert_eq!(card.head, "Down to 3.2 GHz, the GPU set the pace");
-        assert!(card.note.ends_with("The GPU was at full load in 91 % of readings: the CPU's speed hardly held the frames back. FPS not measured (HWiNFO followed dwm.exe)."), "{}", card.note);
+        assert!(
+            card.note
+                .ends_with("The GPU was at full load in 91 % of readings: the CPU's speed hardly held the frames back. FPS not measured (HWiNFO followed dwm.exe)."),
+            "{}",
+            card.note
+        );
         // One cap: the GPU's share says whether a step down is worth a try; too few readings: not yet.
         assert_eq!(card_of(&[level(3400, 40, 92.0, 0.96, 44.0, 78.0, 90.0)]).0.head, "The GPU set the pace at 3.4 GHz");
         assert_eq!(card_of(&[level(3400, 40, 92.0, 0.2, 44.0, 78.0, 90.0)]).0.head, "The CPU set the pace at 3.4 GHz");
@@ -1451,28 +1817,49 @@ mod tests {
         // the CPU ran hot): no saving is claimed.
         let biased = vec![level(2900, 15, 90.0, 1.0, 36.0, 73.5, 100.0), level(2800, 56, 90.0, 1.0, 43.1, 82.2, 100.0)];
         let note = card_of(&biased).0.note;
-        assert!(note.starts_with("Down to 2.8 GHz the frames held (90 FPS against 90 at 2.9 GHz). Its readings at 2.8 GHz were not cooler") && !note.contains("less heat"), "{note}");
+        assert!(
+            note.starts_with("Down to 2.8 GHz the frames held (90 FPS against 90 at 2.9 GHz). Its readings at 2.8 GHz were not cooler") && !note.contains("less heat"),
+            "{note}"
+        );
         // The table keeps the highest cap and the one named, with at most four rows.
         let many: Vec<CapStat> = (0..7).map(|k| level(3400 - 100 * k, 20 + k as usize, 92.0, 0.95, 44.0 - k as f64, 78.0, 90.0)).collect();
         let (card, table) = card_of(&many);
         assert_eq!(card.head, "Down to 2.8 GHz, no frames lost");
         assert_eq!(table.iter().map(|r| r[0].clone()).collect::<Vec<_>>(), ["3.4 GHz", "3.0 GHz", "2.9 GHz", "2.8 GHz"]);
         // No cap counts as the highest.
-        let m = merged_caps(&[&Report { by_cap: vec![level(3400, 20, 92.0, 0.9, 40.0, 75.0, 90.0), level(0, 20, 93.0, 0.9, 50.0, 82.0, 90.0)], ..Default::default() }]);
+        let m = merged_caps(&[&Report {
+            by_cap: vec![level(3400, 20, 92.0, 0.9, 40.0, 75.0, 90.0), level(0, 20, 93.0, 0.9, 50.0, 82.0, 90.0)],
+            ..Default::default()
+        }]);
         assert_eq!(m[0].cap, 0);
         assert_eq!(card_of(&m).0.head, "Down to 3.4 GHz, no frames lost");
         // Red Dead Redemption 2 on this laptop: measured at the same GPU power, cuts buy little.
         let (card, table) = cost_card(&rdr2_caps(), cuts_buy(&[&rdr2_caps()]).map(|b| (b, b.little())), None, "dwm.exe");
         assert_eq!((card.head.as_str(), card.mark), ("Cuts buy little here", Mark::Good));
-        assert!(card.note.starts_with("Within each session's play at the same GPU power, 100 MHz less bought 0.1 °C and 0.2 W (1369 readings, 1 session). The GPU drew 81 % of the power"), "{}", card.note);
-        assert!(card.note.ends_with("so the engine cuts for throttling, not for the GPU's heat. After a short burst it holds 100 MHz lower. FPS not measured (HWiNFO followed dwm.exe)."), "{}", card.note);
+        assert!(
+            card.note
+                .starts_with("Within each session's play at the same GPU power, 100 MHz less bought 0.1 °C and 0.2 W (1369 readings, 1 session). The GPU drew 81 % of the power"),
+            "{}",
+            card.note
+        );
+        assert!(
+            card.note
+                .ends_with("so the engine cuts for throttling, not for the GPU's heat. After a short burst it holds 100 MHz lower. FPS not measured (HWiNFO followed dwm.exe)."),
+            "{}",
+            card.note
+        );
         assert_eq!(table.len(), TABLE_ROWS);
         // With a safe cap learned (12.6.0, from play since 12.7.0), where sessions start; the
         // note still fits the card.
         let all = rdr2_caps_1211();
         let of: Vec<&Report> = all.iter().collect();
         let (card, _) = cost_card(&merged_caps(&of), little_of(&of).map(|(b, l, _)| (b, l)), safe_cap(&of), "dwm.exe");
-        assert!(card.note.starts_with("Within each session's play at the same GPU power, 100 MHz less bought 0.1 °C and 0.1 W (3502 readings, 5 sessions)."), "{}", card.note);
+        assert!(
+            card.note
+                .starts_with("Within each session's play at the same GPU power, 100 MHz less bought 0.1 °C and 0.1 W (3502 readings, 5 sessions)."),
+            "{}",
+            card.note
+        );
         assert!(card.note.ends_with("not for the GPU's heat. 3.2 GHz and above throttled in 12 of 1083 readings, 3.1 GHz and below in none of 781: sessions start there. FPS not measured (HWiNFO followed dwm.exe)."), "{}", card.note);
         assert!(card.note.chars().count() < 380, "{}", card.note.chars().count());
         let h = health(&all, "rdr2.exe", 0);
@@ -1480,8 +1867,24 @@ mod tests {
     }
 
     fn session(start: i64, minutes: i64, start_temp: f64, cpu: f64, cpu_w: f64, gpu: f64, gpu_w: f64) -> Report {
-        let t = |m: f64| Some(Temps { mean: m, p95: m + 3.0, max: m + 5.0 });
-        Report { game: "rdr2.exe".into(), start, seconds: minutes * 60, cpu: t(cpu), gpu: t(gpu), cpu_watts: Some(cpu_w), gpu_watts: Some(gpu_w), start_temp: Some(start_temp), ..Default::default() }
+        let t = |m: f64| {
+            Some(Temps {
+                mean: m,
+                p95: m + 3.0,
+                max: m + 5.0,
+            })
+        };
+        Report {
+            game: "rdr2.exe".into(),
+            start,
+            seconds: minutes * 60,
+            cpu: t(cpu),
+            gpu: t(gpu),
+            cpu_watts: Some(cpu_w),
+            gpu_watts: Some(gpu_w),
+            start_temp: Some(start_temp),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -1492,7 +1895,11 @@ mod tests {
         let r = rise(&early[0]).unwrap();
         assert!((r.cpu.unwrap() - 33.0 / 144.0).abs() < 1e-9 && (r.gpu.unwrap() - 25.0 / 144.0).abs() < 1e-9);
         // Without the GPU's power, or under 40 W: not comparable.
-        assert!(rise(&Report { gpu_watts: None, ..early[0].clone() }).is_none());
+        assert!(rise(&Report {
+            gpu_watts: None,
+            ..early[0].clone()
+        })
+        .is_none());
         assert!(rise(&session(0, 30, 45.0, 60.0, 10.0, 50.0, 25.0)).is_none());
         // Not comparable: too short, or started warm.
         assert!(rise(&session(0, 5, 45.0, 78.0, 44.0, 70.0, 100.0)).is_none());
@@ -1529,7 +1936,12 @@ mod tests {
         r.cpu = t(72.0, 76.0);
         r.gpu = t(66.0, 69.0);
         r.hotspot = t(78.0, 82.0);
-        r.gpu_limits = Some(GpuLimits { n: 800, power: 0.62, heat: 0.0, hardware: 0.0 });
+        r.gpu_limits = Some(GpuLimits {
+            n: 800,
+            power: 0.62,
+            heat: 0.0,
+            hardware: 0.0,
+        });
         r.vram = Some(Vram { peak: 6.9, mean: 6.1, total: 8.0 });
         let c = last_card(&r, "08/12 21:40");
         assert_eq!(c.head, "08/12 21:40 · 1 h 12 min · comfortable");
@@ -1543,19 +1955,43 @@ mod tests {
         (once.samples, once.throttling, once.fps_followed) = (864, 1.0 / 864.0, "dwm.exe".into());
         let c = last_card(&once, "x");
         assert_eq!(c.mark, Mark::Good);
-        assert!(c.note.ends_with("No sign of strain: no heat slowdown, and the power limit is normal under full load. The CPU throttled once in 864 readings: rare, nothing to do."), "{}", c.note);
+        assert!(
+            c.note
+                .ends_with("No sign of strain: no heat slowdown, and the power limit is normal under full load. The CPU throttled once in 864 readings: rare, nothing to do."),
+            "{}",
+            c.note
+        );
         assert!(c.rows.iter().any(|(k, v)| k == "Frames" && v == "FPS not measured: HWiNFO followed dwm.exe"), "{:?}", c.rows);
         once.throttling = 0.03;
         assert!(last_card(&once, "x").mark == Mark::Watch && last_card(&once, "x").note.contains("The CPU throttled in 3 % of readings."));
         // Heat slowdown, full video memory and a wide hot-spot gap are each said.
-        r.gpu_limits = Some(GpuLimits { n: 800, power: 0.5, heat: 0.12, hardware: 0.0 });
+        r.gpu_limits = Some(GpuLimits {
+            n: 800,
+            power: 0.5,
+            heat: 0.12,
+            hardware: 0.0,
+        });
         r.vram = Some(Vram { peak: 7.8, mean: 7.0, total: 8.0 });
         r.hotspot = t(88.0, 92.0);
         let c = last_card(&r, "x");
         assert_eq!(c.mark, Mark::Watch);
-        assert!(c.note.contains("in 12 % of busy readings") && c.note.contains("nearly full") && c.note.contains("23 °C above"), "{}", c.note);
+        assert!(
+            c.note.contains("in 12 % of busy readings") && c.note.contains("nearly full") && c.note.contains("23 °C above"),
+            "{}",
+            c.note
+        );
         // The battery, over the last sessions of every game.
-        let b = |full: f64, wh: f64| Some(BatteryUse { n: 100, mean_pct: 99.5, full, plugged: 1.0, charging: 0.05, temp: t(41.0, 44.0), full_wh: Some(wh) });
+        let b = |full: f64, wh: f64| {
+            Some(BatteryUse {
+                n: 100,
+                mean_pct: 99.5,
+                full,
+                plugged: 1.0,
+                charging: 0.05,
+                temp: t(41.0, 44.0),
+                full_wh: Some(wh),
+            })
+        };
         let mut a = session(0, 60, 45.0, 70.0, 40.0, 65.0, 100.0);
         a.battery = b(0.9, 75.0);
         let mut z = session(90 * 86_400, 60, 45.0, 70.0, 40.0, 65.0, 100.0);
@@ -1568,12 +2004,12 @@ mod tests {
         assert_eq!(battery_card(&[], 0).head, "No battery readings yet");
         // The page for a game without sessions still shows the battery.
         let h = health(&[], "re8.exe", 0);
-        assert_eq!((h.scope.as_str(), h.last.head.as_str(), h.battery.head.as_str()), ("No sessions yet", "No session of this game yet", "No battery readings yet"));
+        assert_eq!(
+            (h.scope.as_str(), h.last.head.as_str(), h.battery.head.as_str()),
+            ("No sessions yet", "No session of this game yet", "No battery readings yet")
+        );
         assert_eq!(health(&[], "", 0).last.head, "No game sessions yet");
         let h = health(&[r.clone(), r], "rdr2.exe", 0);
         assert_eq!(h.scope, "2 sessions since 01/01");
     }
 }
-
-
-

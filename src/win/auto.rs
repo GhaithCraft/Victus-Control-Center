@@ -5,18 +5,26 @@
 
 use crate::forms::{self, cap_name, ProfileForm, PRESETS};
 use crate::logf;
-use crate::policy::adaptive::{probe_wait, ControlConfig, SessionStats, ThermalController, CTL_CEILING, CTL_DEAD_DOWN, CTL_RECOVER_DUTY_IN, CTL_RECOVER_MARGIN, CTL_SAFE_MARGIN, GUARD_MARGIN, SOURCE_HWINFO, SOURCE_WINDOWS};
+use crate::policy::adaptive::{
+    probe_wait, ControlConfig, SessionStats, ThermalController, CTL_CEILING, CTL_DEAD_DOWN, CTL_RECOVER_DUTY_IN, CTL_RECOVER_MARGIN,
+    CTL_SAFE_MARGIN, GUARD_MARGIN, SOURCE_HWINFO, SOURCE_WINDOWS,
+};
+use crate::policy::auto_cpu::{change_game, parse_games, AutoCpuState, AutoNoticeState, DEFAULT_GAMES};
+use crate::policy::auto_profile::{choose_game, game_profile, new_auto_session, AutoProfileConfig, AutoProfileSession, ProfileStore};
+use crate::policy::builtin_sensors::{
+    effective_target, hwinfo_starting, merge_calibration, pick_source, wait_reason, Calibrator, HWINFO_STARTING, SOURCE_NONE,
+};
+use crate::policy::cpu_topology::{ClockCheck, I7_13700H};
 use crate::policy::game_tools::{Flags, Tool};
 use crate::policy::health::{alert_notice, alerts, game_cuts_little, game_safe_cap, probe_failures, to_tell};
-use crate::policy::auto_cpu::{change_game, parse_games, AutoCpuState, AutoNoticeState, DEFAULT_GAMES};
-use crate::policy::auto_profile::{apply_profile, choose_game, game_profile, new_auto_session, AutoProfileConfig, AutoProfileSession, ProfileStore};
-use crate::policy::builtin_sensors::{effective_target, hwinfo_starting, merge_calibration, pick_source, wait_reason, Calibrator, HWINFO_STARTING, SOURCE_NONE};
-use crate::policy::cpu_topology::{ClockCheck, I7_13700H};
 use crate::policy::hwinfo_check::HwinfoCheck;
-use crate::policy::hwinfo_launch::{check_hwinfo_choice, choose_hwinfo_path, hwinfo_plan, hwinfo_test_message, valid_hwinfo_start, HwinfoEvent, HwinfoTestResult, HWINFO_START_LABELS, HWINFO_TEST_WAIT, HWINFO_WITH_APP};
+use crate::policy::hwinfo_launch::{
+    check_hwinfo_choice, choose_hwinfo_path, hwinfo_plan, hwinfo_test_message, valid_hwinfo_start, HwinfoEvent, HwinfoTestResult,
+    HWINFO_START_LABELS, HWINFO_TEST_WAIT, HWINFO_WITH_APP,
+};
 use crate::policy::sample::SensorSample;
-use crate::policy::session_report::{gpu_strain, keep, Extras, Recorder, Report};
 use crate::policy::sensors::{fps_source, metric, read_for_game};
+use crate::policy::session_report::{gpu_strain, keep, Extras, Recorder, Report};
 use crate::policy::thermal::{apply_thermal, thermal_preset, ThermalStore};
 use crate::policy::{format_clock, Ms};
 use crate::store::write_atomic;
@@ -27,7 +35,9 @@ use crate::win::hwinfo::{self, file_exists, installed, process_age, process_info
 use crate::win::power::{balanced_active, on_ac, WindowsProfile, WindowsThermal};
 use crate::win::sys::{from_wide, io_text, last_error_text, now_ms, utc_offset_min, Handle};
 use crate::win::window::{profile_notice, quiet_notice};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextW, SetWindowTextW, MB_ICONINFORMATION, MB_ICONWARNING, MB_YESNO};
 
 impl App {
@@ -43,6 +53,25 @@ impl App {
         self.profile_status = s.into();
     }
 
+    /// The profile page's switches change the form only: say that a Save is still needed,
+    /// and that a running game keeps the profile it started with.
+    pub fn form_unsaved(&mut self) {
+        self.options_status(if self.auto_session.is_some() {
+            "Not saved yet. Press Save. The running game keeps its current profile until it closes."
+        } else {
+            "Not saved yet. Press Save global or Save for selected game."
+        });
+    }
+
+    /// When a saved profile takes effect.
+    fn applies_when(&self) -> &'static str {
+        if self.auto_session.is_some() {
+            "Applies after the running game closes."
+        } else {
+            "Applies next game session."
+        }
+    }
+
     // ---------------------------------------------------------------- game library
 
     /// At startup: the saved list, or the built-in names when it cannot be read.
@@ -55,6 +84,7 @@ impl App {
                 self.saved.auto_cpu = false;
             }
         }
+        self.refresh_icons();
         if self.saved.auto_cpu {
             self.auto_message("Auto enabled; checking games...");
         }
@@ -87,8 +117,14 @@ impl App {
                 return Err(last_error_text());
             }
         }
-        let chosen = choose_game(&matches, &self.saved.auto_profile, &self.saved.game_profiles);
-        let active = self.auto_session.as_ref().map(|s| &s.game).unwrap_or(&chosen);
+        let chosen = self
+            .auto_session
+            .as_ref()
+            .map(|s| &s.game)
+            .filter(|g| matches.contains(g))
+            .cloned()
+            .unwrap_or_else(|| choose_game(&matches, &self.saved.auto_profile, &self.saved.game_profiles));
+        let active = &chosen;
         let pids = matches.iter().zip(ids).filter_map(|(n, id)| (n == active).then_some(id)).collect();
         Ok((chosen, pids, running))
     }
@@ -110,10 +146,15 @@ impl App {
             if exe.is_empty() || self.game_names.contains(&exe) {
                 return None;
             }
-            let busy = crate::policy::game_finder::gpu_3d(&self.gpu_engines.get_or_insert_with(crate::win::builtin::GpuEngines::open).read(pid), pid)?;
+            let busy = crate::policy::game_finder::gpu_3d(
+                &self.gpu_engines.get_or_insert_with(crate::win::builtin::GpuEngines::open).read(pid),
+                pid,
+            )?;
             Some((exe, busy))
         });
-        let Some(exe) = self.finder.look(now, front.as_ref().map(|(e, b)| (e.as_str(), *b))) else { return };
+        let Some(exe) = self.finder.look(now, front.as_ref().map(|(e, b)| (e.as_str(), *b))) else {
+            return;
+        };
         let busy = front.map(|f| f.1).unwrap_or_default();
         logf!("Possible game: {exe} filled the screen with the GPU's 3D engine busy ({busy:.0}% now) for a minute, and it is not in your game library. Nothing was changed; add it on the Games page to give it a profile.");
         self.suggested = Some(exe.clone());
@@ -125,7 +166,11 @@ impl App {
         if !self.saved.suggested_games.contains(&exe) {
             self.saved.suggested_games.push(exe.clone());
             let _ = self.save_settings();
-            crate::win::window::game_notice(self, &format!("Is {exe} a game?"), "It filled the screen with the GPU busy, and it is not in your game library. Click to open Games: its name is in the box. Nothing changes until you add it.");
+            crate::win::window::game_notice(
+                self,
+                &format!("Is {exe} a game?"),
+                "It filled the screen with the GPU busy, and it is not in your game library. Click to open Games: its name is in the box. Nothing changes until you add it.",
+            );
         }
     }
 
@@ -140,15 +185,34 @@ impl App {
         };
         let old = self.saved.game_names.clone();
         let old_profiles = self.saved.game_profiles.clone();
+        let old_fc5 = self.saved.fc5_backup.clone();
+        let old_tuning = self.saved.tuning.clone();
+        let old_paths = self.saved.game_paths.clone();
+        if !m.contains(crate::settings::FC5) && old_fc5.is_some() {
+            let _ = self.saved.toggle_fc5();
+        }
         self.saved.game_profiles.retain(|n, _| m.contains(n));
+        self.saved.game_paths.retain(|n, _| m.contains(n));
         self.saved.game_names = raw.to_string();
         if let Err(e) = self.save_settings() {
             self.saved.game_names = old;
             self.saved.game_profiles = old_profiles;
+            self.saved.fc5_backup = old_fc5;
+            self.saved.tuning = old_tuning;
+            self.saved.game_paths = old_paths;
             self.auto_message(format!("Could not save game library: {e}"));
             return false;
         }
         self.game_names = m;
+        self.refresh_icons();
+        self.profile_drafts.retain(|key, _| key.as_ref().is_none_or(|n| self.game_names.contains(n)));
+        if self.profile_game.as_ref().is_some_and(|n| !self.game_names.contains(n)) {
+            self.profile_game = None;
+            self.profile_base = ProfileForm::show(&self.saved.auto_profile);
+            self.form = self.profile_drafts.remove(&None).unwrap_or(self.profile_base);
+            self.options_status("Editing global profile.");
+        }
+        self.ui.scroll[crate::ui::List::Games as usize] = 0;
         self.cpu_state = AutoCpuState::default();
         self.selected_game = None;
         self.auto_message("Game library saved.");
@@ -157,7 +221,17 @@ impl App {
 
     fn change_games(&mut self, name: &str, remove: bool) -> bool {
         match change_game(&self.saved.game_names, name, remove) {
-            Ok(raw) => self.commit_games(&raw),
+            Ok(raw) => {
+                if !self.commit_games(&raw) {
+                    return false;
+                }
+                if !remove {
+                    let key = name.trim().to_lowercase();
+                    self.selected_game = self.game_names.iter().position(|n| *n == key);
+                    self.reveal_selection();
+                }
+                true
+            }
             Err(e) => {
                 self.auto_message(e);
                 false
@@ -184,6 +258,7 @@ impl App {
             Ok(Some(path)) => {
                 let base = crate::policy::hwinfo_launch::win_base(&path).to_string();
                 self.change_games(&base, false);
+                self.learn_game(&path);
             }
         }
     }
@@ -194,7 +269,12 @@ impl App {
             self.auto_message("Select a game to remove first.");
             return;
         };
-        self.change_games(&n, true);
+        self.effects.push(Effect::Ask(
+            format!("Remove {n} from the library? Its custom CPU profile will be removed. The game files will stay on disk."),
+            "Remove selected".into(),
+            MB_YESNO | MB_ICONWARNING | 0x100,
+            Then::RemoveGame(n),
+        ));
     }
 
     pub fn reset_games(&mut self) {
@@ -228,13 +308,30 @@ impl App {
             }
             match self.finish_auto_session() {
                 Err(e) => self.auto_message(format!("Restore pending: {e}")),
-                Ok(()) => self.auto_message("Auto CPU off. Game tools follow your Sensors settings."),
+                Ok(()) => {
+                    let mut still: Vec<&str> = crate::policy::game_tools::START
+                        .into_iter()
+                        .filter(|t| self.saved.game_tools()[t.i()])
+                        .map(|t| t.name())
+                        .collect();
+                    if self.saved.omen_games {
+                        still.push("OMEN");
+                    }
+                    if still.is_empty() {
+                        self.auto_message("Auto CPU off. Nothing else starts with games.");
+                    } else {
+                        self.auto_message(format!(
+                            "Auto CPU off. These have their own switches and still start with games: {}.",
+                            still.join(", ")
+                        ));
+                    }
+                }
             }
         }
     }
 
     pub fn update_auto_timer(&mut self) {
-        if self.saved.auto_cpu || self.auto_session.is_some() || self.uses_game_tools() {
+        if self.saved.auto_cpu || self.auto_session.is_some() || self.uses_game_tools() || self.omen_active() {
             self.set_timer(TIMER_AUTO_CPU, 5000);
         } else {
             self.kill_timer(TIMER_AUTO_CPU);
@@ -257,15 +354,52 @@ impl App {
     /// a changed power plan prevents restoring a CPU profile.
     pub fn auto_cpu_tick(&mut self) {
         let now = now_ms();
-        let scan = if self.uses_game_tools() {
+        let safe = self.saved.center.mode == crate::policy::center::Mode::Safe;
+        if safe {
+            if self.omen_active() {
+                self.sync_omen(Some(""));
+            }
+            if self.tune.pending {
+                self.restore_limit();
+            }
+            if self.auto_session.is_some() {
+                if let Err(e) = self.finish_auto_session() {
+                    self.auto_message(e);
+                    return;
+                }
+            }
+            self.auto_message("Safe mode");
+            return;
+        }
+        let scan = if self.uses_game_tools() || self.omen_active() {
             let result = self.scan_games();
-            match &result {
-                Ok((name, pids, running)) => self.sync_tools(name, pids, *running),
-                Err(_) => self.tools.scan_failed(),
+            if self.omen_active() {
+                self.sync_omen(result.as_ref().ok().map(|(n, _, _)| n.as_str()));
+            }
+            if self.uses_game_tools() {
+                match &result {
+                    Ok((name, pids, running)) => self.sync_tools(name, pids, *running),
+                    Err(_) => self.tools.scan_failed(),
+                }
             }
             Some(result)
-        } else { None };
-        if self.active || self.releasing || (self.display_known && self.display_off) || self.cpu_paused_until.is_some_and(|t| now < t) {
+        } else {
+            None
+        };
+        if self.saved.center.managed() && !on_ac() {
+            if self.auto_session.is_some() {
+                if let Err(e) = self.finish_auto_session() {
+                    self.auto_message(e);
+                    return;
+                }
+            }
+            if self.tune.pending {
+                self.restore_limit();
+            }
+            self.tune.game.clear();
+        }
+        if self.active || self.releasing || (self.display_known && self.display_off) || self.cpu_paused_until.is_some_and(|t| now < t)
+        {
             self.cpu_state = AutoCpuState::default();
             return;
         }
@@ -290,13 +424,23 @@ impl App {
             return;
         }
         // No CPU profile or sensor polling on battery without an AC session to restore.
-        if !on_ac() && self.auto_session.is_none() {
+        let plugged = on_ac();
+        if !plugged {
+            if let Some(t) = &mut self.tune.live {
+                t.ctx.mixed = true;
+            }
+        }
+        if !plugged && self.auto_session.is_none() {
             self.sensor_status("Battery | sensor polling off");
             self.auto_message("Auto ready: AC only");
             return;
         }
         if !matches!(balanced_active(), Ok(true)) {
             self.cpu_state = AutoCpuState::default();
+            if let Some(t) = &mut self.tune.live {
+                t.ctx.mixed = true;
+            }
+            self.undo_scene_limit();
             self.auto_message("Auto paused: Windows Balanced plan required.");
             return;
         }
@@ -313,7 +457,9 @@ impl App {
                 self.sensor_status("Idle | sensor polling off");
                 self.look_for_game(now);
                 match &self.suggested {
-                    Some(g) => self.auto_message(format!("Auto ready: no listed game. {g} filled the screen with the GPU busy: if it is a game, its name is in the box above; press Add name.")),
+                    Some(g) => self.auto_message(format!(
+                        "Auto ready: no listed game. {g} filled the screen with the GPU busy: if it is a game, its name is in the box above; press Add name."
+                    )),
                     None => self.auto_message("Auto ready: no listed game. No settings changed."),
                 }
                 return;
@@ -333,6 +479,13 @@ impl App {
             self.auto_message("Auto ready: game settings restored.");
             return;
         }
+        if self.auto_session.as_ref().is_some_and(|s| s.game != name) {
+            // Shared tools stay alive, but samples and CPU policy follow the new title.
+            if let Err(e) = self.finish_auto_session() {
+                self.auto_message(format!("Game switch pending. {e}"));
+                return;
+            }
+        }
         self.cpu_state.ready(now, true, self.saved.auto_profile.delay_seconds);
         let cfg = game_profile(&name, &self.saved.auto_profile, &self.saved.game_profiles);
         if let Err(e) = self.start_auto_session(&name, &cfg) {
@@ -347,11 +500,37 @@ impl App {
         if self.session_verified {
             let actual = WindowsProfile.read_profile(count);
             if actual.map(|a| a != s.target).unwrap_or(true) {
-                self.auto_message("Auto paused: power policy changed externally. Restore / restart Auto to resume.");
+                self.center.cpu_lock = true;
+                self.undo_scene_limit();
+                if let Some(l) = &mut self.tune.live {
+                    l.ctx.mixed = true;
+                    l.stream.gap();
+                    if let Some(lab) = &mut l.lab {
+                        lab.reset();
+                    }
+                }
+                // Tell it once per session: the switch stays on while nothing is applied.
+                if self.sensor_status != "Adaptive paused: policy conflict" {
+                    logf!("Auto paused for {name}: CPU power settings were changed by another program");
+                    if s.notifications {
+                        profile_notice(
+                            self,
+                            "Auto CPU paused",
+                            &format!("{name}: another program changed the CPU power settings. Turn Auto off and on to apply again."),
+                        );
+                    }
+                }
+                self.auto_message("Auto paused for this game: another program (OMEN or Windows) changed the CPU power settings. Turn Auto off and on to apply again; the next game starts normally.");
                 self.sensor_status("Adaptive paused: policy conflict");
                 return;
             }
-        } else if let Err(e) = apply_profile(&mut WindowsProfile, count, s.target) {
+        } else if !WindowsProfile.read_profile(count).is_ok_and(|v| v == s.before) {
+            self.auto_message("CPU settings changed. Waiting for recovery.");
+            return;
+        } else if !on_ac() || !balanced_active().unwrap_or(false) {
+            self.auto_message("Auto ready: AC only");
+            return;
+        } else if let Err(e) = crate::policy::center::apply_if_owned(&mut WindowsProfile, count, s.before, s.target) {
             self.auto_message(format!("Auto failed: {e}"));
             logf!("Auto profile: {e}");
             return;
@@ -367,6 +546,12 @@ impl App {
                 profile_notice(self, "Gaming mode active", &format!("{name}: {}. AC CPU settings verified.", cap_name(s.target[0])));
             }
         }
+        self.center.last_verify = super::sys::mono_ms();
+        if self.center.cpu_lock {
+            self.auto_message("CPU writes paused for this session.");
+            return;
+        }
+        self.for_frames(&pids);
         if let Err(e) = self.adjust_session(now, &pids) {
             self.auto_message(format!("Adaptive write failed: {e}"));
             return;
@@ -414,9 +599,21 @@ impl App {
         }
         let before = WindowsProfile.read_profile(c.key_count())?;
         let mut s = new_auto_session(c, before);
+        if self.saved.center.managed() {
+            s.restore = before;
+        }
         s.game = name.to_string();
         if !s.valid() {
             return Err("invalid original power settings".into());
+        }
+        let live = self.prepare_analysis(name, *c);
+        let start = live.starting_cap();
+        if start < c.cap {
+            s.target = s.plan(start);
+            if !s.valid() {
+                return Err("invalid learned starting cap".into());
+            }
+            logf!("Matched start for {name}: {start} MHz within {} to {} MHz", s.floor, s.upper);
         }
         let b = serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?;
         write_atomic(&session_path(), b.as_bytes()).map_err(|e| io_text(&e))?;
@@ -426,6 +623,7 @@ impl App {
         let mut rec = Recorder::new(name, unix_secs(self.session_started));
         rec.own_cpu_start = Some(crate::win::setup_check::own_use().0);
         self.report = Some(rec);
+        self.start_analysis(live);
         self.extras_due = 0;
         Ok(())
     }
@@ -453,7 +651,9 @@ impl App {
             logf!("Health alert after {game}: {}", a.text);
         }
         if keep != told {
-            let saved = serde_json::to_string_pretty(&keep).map_err(|e| e.to_string()).and_then(|b| write_atomic(&alerts_path(), b.as_bytes()).map_err(|e| io_text(&e)));
+            let saved = serde_json::to_string_pretty(&keep)
+                .map_err(|e| e.to_string())
+                .and_then(|b| write_atomic(&alerts_path(), b.as_bytes()).map_err(|e| io_text(&e)));
             if let Err(e) = saved {
                 logf!("Health alerts could not be saved: {e}");
             }
@@ -485,7 +685,18 @@ impl App {
         if !balanced_active()? {
             return Err("select Balanced to restore saved settings".into());
         }
-        apply_profile(&mut WindowsProfile, s.count as usize, s.restore)?;
+        let actual = WindowsProfile.read_profile(s.count as usize)?;
+        let (restore, external) =
+            crate::policy::center::restore_owned(&s, actual, if self.session_verified { None } else { s.previous_target });
+        if external {
+            logf!("Preserving external CPU edits during restore");
+        }
+        if restore != actual {
+            crate::policy::center::apply_if_owned(&mut WindowsProfile, s.count as usize, actual, restore)?;
+        }
+        let mut s = s;
+        s.restore = restore;
+        self.undo_scene_limit();
         if let Err(e) = std::fs::remove_file(session_path()) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 return Err(format!("restored, but recovery file could not be removed: {}", io_text(&e)));
@@ -509,20 +720,51 @@ impl App {
                 }
             }
         }
+        self.kill_timer(crate::win::app::TIMER_FRAMES);
+        let insights = self.tune.live.take();
         if let Some(mut rec) = self.report.take() {
-            rec.probe = self.adaptive.probe();
+            if s.adaptive {
+                rec.probe = self.adaptive.probe();
+            }
             rec.battery_full_wh = self.session_battery.as_mut().and_then(|b| b.full_wh());
             rec.own_cpu_end = Some(crate::win::setup_check::own_use().0);
             rec.threads = crate::win::setup_check::cpu_threads();
-            if let Some(rep) = rec.finish(unix_secs(now_ms())) {
+            if let Some(mut rep) = rec.finish(unix_secs(now_ms())) {
+                rep.insights = insights.as_ref().map(|v| v.finish());
+                if let Some(l) = &insights {
+                    self.finish_center(&mut rep, l);
+                }
+                if let Some(l) = &insights {
+                    let trace = crate::policy::activity::Timeline {
+                        game: &s.game,
+                        session_start_unix: rep.start,
+                        offset_unit: "ms since session start (estimated)",
+                        phases: rep.insights.as_ref().and_then(|a| a.phases.as_ref()),
+                        hitches: l.stream.activity.events(),
+                    };
+                    let path = crate::win::app::root().join("last-hitches.json");
+                    match serde_json::to_vec(&trace) {
+                        Ok(bytes) => {
+                            if let Err(e) = write_atomic(&path, &bytes) {
+                                logf!("Hitch trace could not be saved: {}", io_text(&e));
+                            }
+                        }
+                        Err(e) => logf!("Hitch trace could not be serialized: {e}"),
+                    }
+                }
                 logf!("{}", rep.log_line());
                 keep(&mut self.reports, rep);
                 self.save_reports();
+                self.write_review(&s.game);
                 self.health_alerts(&s.game, s.notifications);
             }
         }
         self.close_windows_sensors();
         self.auto_session = None;
+        self.center.pid = 0;
+        self.center.cpu_lock = false;
+        self.center.invalidate();
+        self.center_timer();
         self.update_auto_timer();
         self.adaptive_game = None;
         self.last_session_sample = None;
@@ -531,7 +773,11 @@ impl App {
         self.cpu_state = AutoCpuState::default();
         logf!("Auto session restored: {}", go_values(&s.restore[..s.count as usize]));
         if s.notifications {
-            profile_notice(self, "CPU profile restored", &format!("Restored: {}, boost {}. AC settings verified.", cap_name(s.restore[0]), s.restore[2]));
+            profile_notice(
+                self,
+                "CPU profile restored",
+                &format!("Restored: {}, boost {}. AC settings verified.", cap_name(s.restore[0]), s.restore[2]),
+            );
         }
         self.refresh_thermal();
         Ok(())
@@ -572,6 +818,27 @@ impl App {
         }
     }
 
+    // Without HWiNFO a fresh RTSS interval can still support a report. Never
+    // synthesize thermal data or feed this observation into adaptive control.
+    fn frame_only(&mut self, game: &str, pids: &[u32], now: Ms, cap: u32) {
+        let mut x = SensorSample {
+            poll: unix_secs(now),
+            temp: f64::NAN,
+            gpu: f64::NAN,
+            gpu_usage: f64::NAN,
+            watts: f64::NAN,
+            gpu_watts: f64::NAN,
+            ..Default::default()
+        };
+        Self::session_frames(&mut x, game, pids);
+        self.observe_game(game, &x, cap);
+        if x.game_fps(game).is_some() {
+            if let Some(r) = &mut self.report {
+                r.add(&x, cap, &Extras::default());
+            }
+        }
+    }
+
     /// One step of the adaptive engine for the running session.
     fn adjust_session(&mut self, now: Ms, pids: &[u32]) -> Result<(), String> {
         let Some(mut s) = self.auto_session.clone() else { return Ok(()) };
@@ -581,6 +848,7 @@ impl App {
             let (mut sample, err) = hwinfo::live_sensors(unix_secs(now), &s.game);
             if err.is_none() {
                 Self::session_frames(&mut sample, &s.game, pids);
+                self.observe_game(&s.game, &sample, s.target[0]);
                 self.last_session_sample = Some(sample.clone());
                 let e = self.session_extras(now, &sample);
                 if let Some(r) = self.report.as_mut() {
@@ -588,7 +856,8 @@ impl App {
                 }
                 self.sensor_status("Fixed profile | HWiNFO read for the session report");
             } else {
-                self.sensor_status("Fixed profile | no sensor polling");
+                self.frame_only(&s.game, pids, now, s.target[0]);
+                self.sensor_status("Fixed profile | no temperature sensor");
             }
             return Ok(());
         }
@@ -603,7 +872,30 @@ impl App {
             self.adaptive_stats = SessionStats::default();
             // What a cut bought in this game's earlier sessions, each compared within itself
             // (12.3.0, 12.6.0).
-            if let Some((b, little, kept)) = game_cuts_little(&self.reports, &s.game) {
+            let mut history = Vec::new();
+            if let Some(live) = &self.tune.live {
+                let ctx = &live.ctx;
+                history = self
+                    .reports
+                    .iter()
+                    .filter(|r| r.game == s.game && r.insights.as_ref().is_some_and(|a| ctx.matches(&a.context)))
+                    .cloned()
+                    .collect();
+                self.adaptive.waits = crate::policy::tuning::waits(&history, &s.game, ctx);
+            }
+            // Preserve the old heat protection during migration, never use unlabelled
+            // FPS as performance evidence or mix different v13 contexts.
+            if game_safe_cap(&history, &s.game).is_none() {
+                let old: Vec<_> = self.reports.iter().filter(|r| r.game == s.game && r.insights.is_none()).cloned().collect();
+                if let Some((sc, cap)) = game_safe_cap(&old, &s.game).and_then(|sc| Some((sc, sc.start(s.upper, s.floor)?))) {
+                    self.adaptive.probe_wait = probe_wait(probe_failures(&old, &s.game, cap + 100));
+                    self.adaptive.learn(cap, now);
+                    self.adaptive_stats.learned = cap;
+                    self.adaptive.weak_cuts = game_cuts_little(&old, &s.game).is_some_and(|(_, little, _)| little);
+                    logf!("Migration: retaining the earlier thermal starting cap of {} MHz ({} readings).", cap, sc.n);
+                }
+            }
+            if let Some((b, little, kept)) = game_cuts_little(&history, &s.game) {
                 self.adaptive.weak_cuts = little;
                 logf!(
                     "Adaptive: in earlier {} sessions, compared within each session's play at the same GPU power, each 100 MHz of cap bought {:.2} C (within {:.2}) and {:.2} W, and the GPU drew {:.0}% of the power of both ({} readings at {} caps in {} sessions). {}",
@@ -630,9 +922,9 @@ impl App {
                 // Where cuts buy little, the cap sets how high a burst peaks: the session starts
                 // at the highest cap that did not throttle in earlier sessions (12.6.0).
                 if little {
-                    if let Some((sc, cap)) = game_safe_cap(&self.reports, &s.game).and_then(|sc| Some((sc, sc.start(s.upper, s.floor)?))) {
+                    if let Some((sc, cap)) = game_safe_cap(&history, &s.game).and_then(|sc| Some((sc, sc.start(s.upper, s.floor)?))) {
                         // Probes that kept bringing bursts wait longer (12.7.1).
-                        let failed = probe_failures(&self.reports, &s.game, cap + 100);
+                        let failed = probe_failures(&history, &s.game, cap + 100);
                         self.adaptive.probe_wait = probe_wait(failed);
                         self.adaptive.learn(cap, now);
                         self.adaptive_stats.learned = cap;
@@ -677,6 +969,7 @@ impl App {
         let win = pdh.read();
         let (source, estimate) = pick_source(hw_err.as_ref(), &self.saved.sensor_cal, &win);
         if source == SOURCE_NONE {
+            self.frame_only(&s.game, pids, now, s.target[0]);
             let found = process_info().ok().filter(|(n, _)| !n.is_empty());
             let starting = hwinfo_starting(found.as_ref().and_then(|(_, pid)| process_age(*pid)), self.tools.hwinfo().started_secs());
             let why = wait_reason(found.is_some(), hw_err.as_ref(), &self.saved.sensor_cal, &self.missing_hwinfo(), starting);
@@ -700,9 +993,21 @@ impl App {
         if source == SOURCE_WINDOWS {
             // The calibrated Windows sensor only: no call into the NVIDIA driver while a game
             // runs (12.3.1), so the GPU's readings stay unknown on this path.
-            sample = SensorSample { poll: unix_secs(now), temp: estimate, watts: f64::NAN, gpu: f64::NAN, gpu_usage: f64::NAN, gpu_watts: f64::NAN, fps: f64::NAN, p_clock: f64::NAN, e_clock: f64::NAN, ..Default::default() };
+            sample = SensorSample {
+                poll: unix_secs(now),
+                temp: estimate,
+                watts: f64::NAN,
+                gpu: f64::NAN,
+                gpu_usage: f64::NAN,
+                gpu_watts: f64::NAN,
+                fps: f64::NAN,
+                p_clock: f64::NAN,
+                e_clock: f64::NAN,
+                ..Default::default()
+            };
         }
         Self::session_frames(&mut sample, &s.game, pids);
+        self.observe_game(&s.game, &sample, s.target[0]);
         self.last_session_sample = Some(sample.clone());
         if self.adaptive_wait_since.is_some() {
             logf!("Adaptive: temperature data available (source {source})");
@@ -720,13 +1025,20 @@ impl App {
         }
         let old = s.target;
         let target = effective_target(s.target_temp, source);
-        let dec = self.adaptive.step(now, &sample, old[0], &ControlConfig { target, upper: s.upper, floor: s.floor });
+        let cfg = ControlConfig { target, upper: s.upper, floor: s.floor };
+        let dec = if let Some(live) = &mut self.tune.live {
+            self.adaptive.step_for_game(now, &sample, old[0], &cfg, live)
+        } else {
+            self.adaptive.step(now, &sample, old[0], &cfg)
+        };
         if source == SOURCE_HWINFO && dec.fresh && win.zone_err.is_none() {
             self.calib.add(now, dec.filtered, &win.zones);
         }
+        self.decision(&sample, old[0], dec.cap, dec.reason);
         let v = s.plan(dec.cap);
         if v != old {
             let mut updated = s.clone();
+            updated.previous_target = Some(old);
             updated.target = v;
             if !updated.valid() {
                 return Err("invalid adaptive target".into());
@@ -734,7 +1046,17 @@ impl App {
             // The original recovery snapshot stays intact; persist the intended values first.
             let b = serde_json::to_string_pretty(&updated).map_err(|e| e.to_string())?;
             write_atomic(&session_path(), b.as_bytes()).map_err(|e| io_text(&e))?;
-            apply_profile(&mut WindowsProfile, s.count as usize, v)?;
+            if !on_ac() || !balanced_active()? || WindowsProfile.read_profile(s.count as usize)? != old {
+                self.center.cpu_lock = true;
+                self.decision_result(None, "Conflict");
+                return Err("profile changed before write".into());
+            }
+            if let Err(e) = crate::policy::center::apply_if_owned(&mut WindowsProfile, s.count as usize, old, v) {
+                self.center.cpu_lock = true;
+                self.decision_result(None, "Verification failed");
+                return Err(e);
+            }
+            self.decision_result(Some(v[0]), "Verified");
             s.target = v;
             self.auto_session = Some(s.clone());
             let epp = if s.epp_assist > 0 && v[3] != old[3] { format!(" | EPP {} -> {}", old[3], v[3]) } else { String::new() };
@@ -781,7 +1103,9 @@ impl App {
             );
         }
         let detail = sample.gpu_detail();
-        if !detail.is_empty() { status += &format!(" | {detail}"); }
+        if !detail.is_empty() {
+            status += &format!(" | {detail}");
+        }
         if dec.fresh && dec.recovering {
             self.adaptive_stats.recovery(dec.best);
         }
@@ -862,7 +1186,7 @@ impl App {
         }
         if dec.reason == "recovery-start" {
             logf!(
-                "Speed recovery: the {} C target is out of reach at the minimum cap ({:.1} C average there, little or no throttling). Holding within {:.1} C of that and giving speed back 100 MHz every two minutes.",
+                "Speed recovery: the {} C target is out of reach at the minimum cap ({:.1} C average there, little or no throttling). Holding within {:.1} C of that. A 100 MHz recovery offer every two minutes still needs clearance.",
                 s.target_temp,
                 dec.best,
                 CTL_RECOVER_MARGIN
@@ -871,7 +1195,10 @@ impl App {
         if dec.recovering {
             status += &format!(" | speed recovery (best {:.1} °C at min cap)", dec.best);
         } else if dec.held && dec.gpu_heat && dec.filtered >= target + CTL_SAFE_MARGIN {
-            status += &format!(" | cap held: the GPU's heat holds the CPU at {:.0} °C, and a lower cap would not cool it (CPU {:.0} W, GPU {:.0} W)", dec.filtered, dec.cpu_w, dec.gpu_w);
+            status += &format!(
+                " | cap held: the GPU's heat holds the CPU at {:.0} °C, and a lower cap would not cool it (CPU {:.0} W, GPU {:.0} W)",
+                dec.filtered, dec.cpu_w, dec.gpu_w
+            );
         } else if dec.held {
             status += &format!(" | cap held: cuts buy little here (CPU {:.0} W, GPU {:.0} W)", dec.cpu_w, dec.gpu_w);
         } else if s.target[0] <= s.floor && dec.fresh && dec.error > CTL_DEAD_DOWN {
@@ -884,12 +1211,23 @@ impl App {
                 self.warned_floor = true;
                 if dec.duty >= CTL_RECOVER_DUTY_IN {
                     // Throttling at the lowest allowed frequency is a cooling limit worth a notice.
-                    logf!("Adaptive: at the minimum cap and still throttling (average {:.1} C, throttling {:.0}%); no further reduction", dec.filtered, 100.0 * dec.duty);
+                    logf!(
+                        "Adaptive: at the minimum cap and still throttling (average {:.1} C, throttling {:.0}%); no further reduction",
+                        dec.filtered,
+                        100.0 * dec.duty
+                    );
                     if s.notifications {
-                        profile_notice(self, "CPU still throttling at the minimum cap", "The CPU throttles even at the lowest allowed frequency. Check the cooling (vents, fans, thermal paste); no further reduction.");
+                        profile_notice(
+                            self,
+                            "CPU still throttling at the minimum cap",
+                            "The CPU throttles even at the lowest allowed frequency. Check the cooling (vents, fans, thermal paste); no further reduction.",
+                        );
                     }
                 } else {
-                    logf!("Adaptive: at the minimum cap, {:.1} C average without throttling: the target is out of reach; speed recovery starts if this holds for two minutes", dec.filtered);
+                    logf!(
+                        "Adaptive: at the minimum cap, {:.1} C average without throttling: the target is out of reach; speed recovery starts if this holds for two minutes",
+                        dec.filtered
+                    );
                 }
             }
         }
@@ -929,12 +1267,85 @@ impl App {
         }
     }
 
+    pub(super) fn reveal_selection(&mut self) {
+        let Some(i) = self.selected_game else { return };
+        let first = &mut self.ui.scroll[crate::ui::List::Games as usize];
+        let rows = crate::ui::VISIBLE_GAMES;
+        *first = (*first).min(i).max((i + 1).saturating_sub(rows));
+    }
+
+    fn selection(&self) -> Option<String> {
+        self.selected_game.and_then(|i| self.game_names.iter().nth(i)).cloned()
+    }
+
+    /// A draft follows its executable, never the mutable index in the sorted list.
+    /// A simple tab change must not reload the disk copy over an unfinished draft.
+    fn switch_profile(&mut self, key: Option<String>, reload: bool) {
+        if self.profile_game == key && !reload {
+            return;
+        }
+        if self.profile_game != key && self.form != self.profile_base {
+            self.profile_drafts.insert(self.profile_game.clone(), self.form);
+        }
+        let profile = key
+            .as_ref()
+            .map(|name| game_profile(name, &self.saved.auto_profile, &self.saved.game_profiles))
+            .unwrap_or(self.saved.auto_profile);
+        self.profile_base = ProfileForm::show(&profile);
+        let draft = self.profile_drafts.remove(&key);
+        self.form = if reload { self.profile_base } else { draft.unwrap_or(self.profile_base) };
+        self.profile_game = key;
+        if self.form != self.profile_base {
+            self.form_unsaved();
+        } else if let Some(name) = &self.profile_game {
+            self.options_status(format!("Editing {name} (save for selected game)."));
+        } else {
+            self.options_status("Editing global profile.");
+        }
+    }
+
+    pub(super) fn edit_selection(&mut self) {
+        self.switch_profile(self.selection(), false);
+    }
+
+    pub(super) fn profile_action(&mut self, b: Btn) {
+        let key = self.selection();
+        let question = match b {
+            Btn::ClearGame => key.as_ref().map(|n| format!("Remove the custom CPU profile for {n} and use the global profile?")),
+            Btn::SaveGame if self.profile_game != key => {
+                key.as_ref().map(|n| format!("Copy these settings to {n} and replace its CPU profile?"))
+            }
+            Btn::SaveGlobal if self.profile_game.is_some() => Some(
+                "Replace the global profile with these game settings? This affects all games without a custom CPU profile.".into(),
+            ),
+            Btn::LoadGame | Btn::LoadGlobal => {
+                let target = if b == Btn::LoadGlobal { None } else { key.clone() };
+                let dirty = if self.profile_game == target {
+                    self.form != self.profile_base
+                } else {
+                    self.profile_drafts.contains_key(&target)
+                };
+                dirty.then(|| "Discard the unsaved changes to the profile being loaded?".to_string())
+            }
+            _ => None,
+        };
+        if let Some(q) = question {
+            self.effects.push(Effect::Ask(
+                q,
+                "Game profile".into(),
+                MB_YESNO | MB_ICONWARNING | 0x100,
+                Then::Profile(b, key, self.form),
+            ));
+        } else {
+            self.auto_profile_command(b);
+        }
+    }
+
     /// Save global / Load global / Load selected game / Save for selected game / Clear override.
-    pub fn auto_profile_command(&mut self, b: Btn) {
+    fn auto_profile_command(&mut self, b: Btn) {
         match b {
             Btn::LoadGlobal => {
-                self.form = ProfileForm::show(&self.saved.auto_profile);
-                self.options_status("Editing global profile.");
+                self.switch_profile(None, true);
                 return;
             }
             Btn::SaveGlobal => {
@@ -945,7 +1356,9 @@ impl App {
                     self.options_status(format!("Save failed: {e}"));
                     return;
                 }
-                self.options_status("Global saved. Applies next game session.");
+                self.switch_profile(None, true);
+                let when = self.applies_when();
+                self.options_status(format!("Global saved. {when}"));
                 if self.auto_session.is_none() {
                     self.auto_cpu_tick();
                 }
@@ -955,25 +1368,29 @@ impl App {
         }
         let Some(name) = self.selected_game_name() else { return };
         if b == Btn::LoadGame || b == Btn::EditGame {
-            self.form = ProfileForm::show(&game_profile(&name, &self.saved.auto_profile, &self.saved.game_profiles));
-            self.options_status(format!("Editing {name} (save for selected game)."));
+            self.switch_profile(Some(name), b == Btn::LoadGame);
             if b == Btn::EditGame {
                 self.ui.page = Some(Page::Profile);
             }
             return;
         }
         let old = self.saved.game_profiles.get(&name).cloned();
+        let backup = self.saved.fc5_backup.clone();
         match b {
             Btn::SaveGame => {
                 let Some(c) = self.read_auto_options() else { return };
                 self.saved.game_profiles.insert(name.clone(), c);
             }
             Btn::ClearGame => {
+                if name == crate::settings::FC5 {
+                    self.saved.fc5_backup = None;
+                }
                 self.saved.game_profiles.remove(&name);
             }
             _ => return,
         }
         if let Err(e) = self.save_settings() {
+            self.saved.fc5_backup = backup;
             match old {
                 Some(o) => self.saved.game_profiles.insert(name.clone(), o),
                 None => self.saved.game_profiles.remove(&name),
@@ -982,11 +1399,12 @@ impl App {
             return;
         }
         self.selected_game = self.sorted_games().iter().position(|n| *n == name);
+        self.switch_profile(Some(name.clone()), true);
         if b == Btn::ClearGame {
-            self.form = ProfileForm::show(&self.saved.auto_profile);
             self.options_status(format!("Override cleared for {name}"));
         } else {
-            self.options_status(format!("Saved for {name}. Applies next game session."));
+            let when = self.applies_when();
+            self.options_status(format!("Saved for {name}. {when}"));
         }
         if self.auto_session.is_none() {
             self.auto_cpu_tick();
@@ -995,8 +1413,12 @@ impl App {
 
     /// What the selected cap, P-cores cap and boost really allow, as soon as a selection changes.
     pub fn auto_preview(&mut self) {
-        if let Some(p) = self.form.preview(&self.types) {
-            self.options_status(p);
+        if self.form != self.profile_base {
+            self.form_unsaved();
+        } else if let Some(name) = &self.profile_game {
+            self.options_status(format!("Editing {name} (save for selected game)."));
+        } else {
+            self.options_status("Editing global profile.");
         }
     }
 
@@ -1100,10 +1522,14 @@ impl App {
         }
     }
 
-    fn start_hwinfo(&mut self, path: &str) -> Result<(), String> {
-        if let Some(note) = self.tools.hwinfo().start(Tool::Hwinfo, path)? {
+    fn start_hwinfo(&mut self, path: &str, manual: bool) -> Result<(), String> {
+        let quiet = !manual && self.saved.quiet_start;
+        let tool = self.tools.hwinfo();
+        let result = if manual { tool.start(Tool::Hwinfo, path) } else { tool.start_with(Tool::Hwinfo, path, false, quiet) };
+        if let Some(note) = result? {
             logf!("{note}");
         }
+        self.watch_start(Tool::Hwinfo, quiet);
         Ok(())
     }
 
@@ -1141,7 +1567,10 @@ impl App {
             }
             return;
         }
-        if let Err(e) = self.start_hwinfo(&path) {
+        if let Err(e) = self.start_hwinfo(&path, false) {
+            if e == hwinfo::START_MANUALLY {
+                self.sensor_status("Start HWiNFO manually to allow access.");
+            }
             logf!("Start HWiNFO: could not start {path}: {e}");
             return;
         }
@@ -1180,7 +1609,11 @@ impl App {
         if !name.is_empty() {
             let path = process_path(pid);
             self.remember_running_hwinfo(&path);
-            let r = if hwinfo::sharing(unix_secs(now_ms())) { HwinfoTestResult::AlreadySharing } else { HwinfoTestResult::AlreadyNotSharing };
+            let r = if hwinfo::sharing(unix_secs(now_ms())) {
+                HwinfoTestResult::AlreadySharing
+            } else {
+                HwinfoTestResult::AlreadyNotSharing
+            };
             self.hwinfo_test_done(r, &path, 0, "");
             return;
         }
@@ -1190,7 +1623,7 @@ impl App {
             self.hwinfo_test_done(HwinfoTestResult::NotFound, &m, 0, "");
             return;
         }
-        if let Err(e) = self.start_hwinfo(&path) {
+        if let Err(e) = self.start_hwinfo(&path, true) {
             self.hwinfo_test_done(HwinfoTestResult::StartFailed, &path, 0, &e);
             return;
         }
@@ -1226,7 +1659,8 @@ impl App {
             self.hw_test = None;
         }
         let (ok, mut msg) = hwinfo_test_message(r, path, secs, err);
-        if started && self.saved.hwinfo_start != HWINFO_WITH_APP && !(self.tools.active() && self.saved.game_tools()[Tool::Hwinfo.i()]) {
+        if started && self.saved.hwinfo_start != HWINFO_WITH_APP && !(self.tools.active() && self.saved.game_tools()[Tool::Hwinfo.i()])
+        {
             self.close_owned_hwinfo();
             msg += "\n\nThe test closed the copy of HWiNFO it started.";
         }
@@ -1258,7 +1692,12 @@ impl App {
         let _ = self.save_settings();
         self.locate_tools();
         logf!("HWiNFO location chosen: {path}");
-        self.effects.push(Effect::Ask(format!("The program will use HWiNFO from:\n{path}\n\nTest starting it now?"), "Choose HWiNFO".into(), MB_YESNO | MB_ICONINFORMATION, Then::TestHwinfo));
+        self.effects.push(Effect::Ask(
+            format!("The program will use HWiNFO from:\n{path}\n\nTest starting it now?"),
+            "Choose HWiNFO".into(),
+            MB_YESNO | MB_ICONINFORMATION,
+            Then::TestHwinfo,
+        ));
     }
 
     // ---------------------------------------------------------------- Check sensors
@@ -1328,10 +1767,19 @@ impl App {
         let body = c.dialog();
         let report = format!("\u{feff}{}", c.report());
         if let Err(e) = write_atomic(&path, report.as_bytes()) {
-            self.effects.push(Effect::Message(format!("{body}\n\nThe full report could not be saved: {}", io_text(&e)), "Check sensors".into(), MB_ICONWARNING));
+            self.effects.push(Effect::Message(
+                format!("{body}\n\nThe full report could not be saved: {}", io_text(&e)),
+                "Check sensors".into(),
+                MB_ICONWARNING,
+            ));
             return;
         }
-        self.effects.push(Effect::Ask(format!("{body}\n\nOpen the full report?"), "Check sensors".into(), MB_YESNO | if ok { MB_ICONINFORMATION } else { MB_ICONWARNING }, Then::OpenReport(path)));
+        self.effects.push(Effect::Ask(
+            format!("{body}\n\nOpen the full report?"),
+            "Check sensors".into(),
+            MB_YESNO | if ok { MB_ICONINFORMATION } else { MB_ICONWARNING },
+            Then::OpenReport(path),
+        ));
     }
 
     /// The answer to a question asked with Effect::Ask.
@@ -1342,6 +1790,16 @@ impl App {
         match then {
             Then::ResetGames => {
                 self.commit_games(DEFAULT_GAMES);
+            }
+            Then::RemoveGame(name) => {
+                if self.game_names.contains(&name) {
+                    self.change_games(&name, true);
+                }
+            }
+            Then::Profile(b, key, form) => {
+                if key == self.selection() && form == self.form {
+                    self.auto_profile_command(b);
+                }
             }
             Then::TestHwinfo => self.hwinfo_test_command(),
             Then::OpenReport(path) => {

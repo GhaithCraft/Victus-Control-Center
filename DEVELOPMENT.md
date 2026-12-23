@@ -1,11 +1,55 @@
 # Development
 
+## 15.2.0 build and checks
+
+15.2.0 was built on Windows with the `x86_64-pc-windows-gnu` toolchain and Python:
+`tools/build-windows.ps1` draws the icon, builds the program, uninstaller and installer, and
+puts the results in `dist`. Use a short folder path; a long one can stop cargo with "path not
+found".
+
+- `cargo test --locked` runs the portable and Windows tests.
+- `cargo run --locked --example tool_close -- <HWiNFO64.exe> <RTSS.exe> <MSIAfterburner.exe>` starts them,
+  times how long a window is visible, and closes them. It acts on the real tools.
+- Not checked yet: a full game session with the installed 15.2.0, and the installer itself.
+
+README and guide screenshots come from the native preview, with sample data:
+`cargo run --locked --example preview -- native:PAGE[:ar]:icons out.png 1.25`.
+The `icons` option reads the icons of games installed on the PC.
+
+## 15.0.0 verification
+
+Read [the build and acceptance notes](docs/V15-Validation.md). The release process is still
+`bash tools/release.sh`. A source-only tree has no prebuilt payload. Generate it with
+the release script before checking the setup feature. The new behavior lives in
+`src/policy/center`, `src/win/center`, `src/ui/center.rs`, and `src/win/guard_process.rs`.
+The ordinary window runs at the invoking user's integrity level. The automatic USB
+guard requests separate consent before a suspend cycle. The measurement-only
+entry point skips control startup, device changes, hotkeys and recovery.
+
+## 14.0.0 verification
+
+Run `cargo test --locked` for the policy and UI tests. The focused command is
+`cargo test --locked --test efficiency`. It exercises interrupted RTSS windows,
+changes of focus, thermal recovery, the time and load gates, rollback,
+a reversible preset and reconciliation of frame and hitch totals.
+`cargo run --locked --example check_history -- <data-folder> farcry5.exe`
+reads settings.json and session-reports.json. The preset round trip happens in
+memory. No power policy or user files are changed. Old aggregate reports
+cannot reconstruct an exact play trace.
+
+The source archive excludes generated payloads. Run `bash tools/release.sh`
+to produce the program, uninstaller and installer before checking the setup
+target. The executable name ends in V11 for compatibility.
+The desktop preview uses example data. Cross-compilation and policy tests
+do not exercise the live Windows APIs, hardware or RTSS installation.
+
+
 How the project is built, tested and published. What the program does is in
 [README.md](README.md); what each version changed is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Build (reproducible, from Linux)
 
-Toolchain used for 12.10.0 on Linux was Rust 1.97.0 with the official x86_64-pc-windows-gnu
+Toolchain used for 13.2.0 on Linux was Rust 1.97.0 with the official x86_64-pc-windows-gnu
 standard library for the same release, cargo-zigbuild 0.24.1 and ziglang 0.17.1.
 The earlier 12.8.0 build documented the following toolchain:
 
@@ -55,6 +99,7 @@ PAGE is one of overview, guard, games, profile, health, cpu, sensors, system, ev
 | `src/win/` | Windows only, all `unsafe` lives here |
 | `src/win/app.rs` | Program state and the guard orchestration (`ui.go`) |
 | `src/policy/game_tools.rs`, `src/win/game_tools.rs` | Companion session policy, Windows discovery, process ownership and close requests |
+| `src/policy/tray_start.rs`, `src/win/tray_start.rs` | Startup window eligibility, native minimize, taskbar fallback and explicit restore |
 | `src/win/auto.rs` | Auto CPU, sessions, adaptive engine, CPU profiles, HWiNFO, Check sensors |
 | `src/win/device.rs` | USB mice, the recovery journal and the recovery worker (`device.go`) |
 | `src/win/power.rs`, `hwinfo.rs`, `builtin.rs` | Power settings, HWiNFO access and start, performance counters and NVML |
@@ -67,6 +112,187 @@ PAGE is one of overview, guard, games, profile, health, cpu, sensors, system, ev
 | `PORT-PLAN.md` | The port's decisions and the inventory of the Go files |
 
 ## Tests
+
+### 13.3.0
+
+Run `cargo test --locked` for the policy and synthetic thermal images.
+The Windows worker reads HP UI Automation and the verified window's dark
+thermal layout. It rejects contradictory readings. A fan action needs two
+matching readings at least 400 ms apart and a fresh target check. Only
+Manual, a confirmed Off to On transition and Auto are supported. The
+16-second thermal step follows the power check. A pending recovery record
+survives unconfirmed Auto. An idle Check reads power only.
+
+On an HP laptop with OMEN installed, test on AC from Balanced and Auto.
+Keep the keyboard and mouse idle while testing. Check the two event lines
+`OMEN: Performance + Manual + Dynamic fan curve confirmed twice.` and
+`OMEN: Balanced + Auto confirmed twice.` Repeat with the saved curve
+enabled and disabled. Verify that points and Reference Temp stay the same.
+Test two overlapping games, disconnecting AC, interrupted setup, an obscured
+panel and an exit while Manual is selected. Verify the recovery marker and
+the retry after a failed restore. A screenshot replay checks recognition only.
+A physical HP device is still needed for live validation.
+
+### 13.2.2
+
+The OMEN worker now maps the saved OMENVisibleTap flag to normal foreground
+mouse input. An enabled worker prefers a verified click. A per-step attempt
+budget allows a background action if navigation does not advance. The
+existing no-input path remains for Check and opt-out. The worker logs mode
+observations separately from the submitted mouse actions. The two distinct
+mouse result codes are only returned after the requested state is confirmed.
+
+On Windows, test from Home, from Performance Control and with OMEN closed.
+Cover the target, move the mouse and interrupt a startup by closing the game.
+Confirm a blocked target never receives a desktop click. Test unplug and
+return to Balanced. Check overlay behavior on a scaled or secondary display.
+
+Afterburner starts minimized. A startup exit and its status are saved by the
+original handle owner for the next complete scan, even if the tray monitor
+noticed it first. An early exit can schedule one shell retry. A process seen
+by name alone suppresses that retry and is never adopted. Verify normal exit,
+an early process exit and a pre-existing user process in Windows.
+
+### 13.2.1
+
+`HubDeadline` uses elapsed monotonic time. First read must occur before
+40 seconds. The loop deadline then becomes the later of 25 seconds from
+startup or 15 seconds from that first read. Losing a mode or changing
+windows never restarts the deadline. The worker watchdog and parent
+timeouts are 62 and 64 seconds respectively. The worker still requires
+two consistent observations before sending a command and two to confirm it.
+
+The slow-start test simulates the first usable selection at 24.90 seconds and
+the second one at 25.45 seconds in each direction. Additional tests check the
+hard cutoff, transient reads and the fast path. For a hardware test, start a
+listed game on AC with OMEN closed. Check for Performance confirmation, then
+close the game and check for Balanced. Repeat with the game closed during
+startup to check cancellation.
+
+### 13.2.0
+
+The display layer in `src/arabic.rs` applies the embedded UTF-8 catalog in
+`src/arabic.txt` after constructing the scene. The mirrored rectangles also
+drive hit testing, list scrolling and placement of the native edit control.
+The Windows GDI+ renderer handles Arabic shaping and embedded Latin labels.
+The sample rendering in the README is a layout preview with simulated data.
+
+`src/win/language.rs` saves `ar` or `en` in
+`%LOCALAPPDATA%\VictusPointerGuardV11\ui-language.txt`. The default is Arabic
+regardless of the operating system language. Only display text goes through
+the translator. Keep process names, diagnostic events, reports, dropdown
+indices, power policy and external application integration independent of it.
+
+Run `cargo test --locked` for catalog coverage, mirrored hit tests on all
+twelve pages, the setup screens, names, diagnostic messages, language defaults
+and saved 120 FPS profiles. After building the release, run
+`cargo check --locked --target x86_64-pc-windows-gnu --all-targets --features setup`.
+On Windows, check both language switches and startup after a restart, the tray
+menu and a long executable name. Verify that the game selection and its FPS
+setting survive language changes. Windows rendering and a live install need
+a Windows host.
+
+### 13.1.1
+
+The cross-platform Probe in `src/policy/omen.rs` waits for two consecutive
+readings of the current selection before sending a request and two after the
+requested mode is observed. A missing observation breaks the streak. A
+visual-only first reading grants the provider 2.6 seconds to publish its
+controls. A new verified HP frame can replace a startup window before a
+dispatch. All observations and navigation state are reset when it changes.
+
+Try Invoke or Select on the fresh mode row before a package-scoped mouse
+message. Dispatched UI Automation actions are bounded to two distinct
+patterns per worker. If the image and provider conflict, wait for them to
+agree. If the target was briefly observed and reverted, stop retrying.
+A successful transport call alone cannot pass the test.
+
+`OMENVisibleTap` defaults to false. It allows a last-resort Windows touch
+contact after the app-local routes fail. This is desktop input. Check the
+HP window, input state, foreground, hit window and a fresh matching tile
+layout before the contact. Cancel on a change of focus during the contact.
+Windows may refuse the focus request. No hotkeys or cursor warping are used.
+The app never confirms dialogs. A manual check cannot dispatch this tap.
+
+Run `cargo test --locked --test omen` for the delayed provider, failed message,
+reverted selection, opt-in, restore wording, both 120 FPS profiles and
+previous scheduling tests. On the laptop, perform a cold-start test and a
+second test with Performance Control already open, starting in Balanced.
+Verify both confirmations in Events. Test the optional foreground path
+separately with the HP app visible. The Windows binaries were cross-built.
+Simulated readings and screenshot recognition cannot establish device behavior.
+
+### 13.1.0
+
+The shared five-second game scan feeds the separate state machine in
+`src/policy/omen.rs`. A failed scan cannot prove that a game has closed.
+`OMENWithGames` defaults to false. The worker runs only on transitions and
+on explicit checks, with an upper bound of 32 seconds. It verifies the
+Windows package of the target process, including UWP child windows. The COM
+client in `src/win/omen/automation.rs` uses UI Automation selection, invocation,
+toggle, expansion and legacy default-action patterns. All vtable indices include
+IUnknown. Compare them with the Windows SDK uiautomationclient.h before changes.
+
+The fallback in `src/policy/omen_tiles.rs` checks the highlighted border, three
+icons, labels of distinct lengths, contrast and spacing in an in-memory copy of
+the verified window. A window message is scoped only to the identified package.
+No desktop capture is stored. Readback is required twice. A crash-safe marker
+`omen-return-balanced.pending` lives beside settings and contains no executable
+arguments. If the application exits unexpectedly before verification, the next
+run reconciles that marker against the list of running games. A Windows shutdown
+is never held up to launch the vendor application.
+
+Run `cargo test --locked` for the schedule, UI actions, layout, compatibility
+and frame counter tests. Build using the command above. Run a target laptop
+test on AC starting with Balanced, then check cold launch, an already minimized
+hub, overlapping games, unplugging, disabling the switch and recovery. Verify
+the selected tile in the HP app and the two readbacks in Events. No live
+HP laptop was available for the cross-build. Do not infer live compatibility
+from the simulated UI tests.
+
+### 13.0.0
+
+Run `cargo test --locked`. The suite covers the original policies, CPU guard,
+new settings, display bounds, adaptive decisions, per-cap waits, VRAM, RTSS
+frame rings and limiter transactions. The limiter tests use a simulated SDK.
+Use `cargo check --locked --target x86_64-pc-windows-gnu --all-targets --features setup`
+after the release script builds the embedded payloads.
+
+On a Windows test laptop, check Measure only first. Record the existing profile
+limit and confirm the rate source and exact game. Close the game, wait through
+the configured delay, then repeat in RTSS per game. Compare the active profile
+and the restored value, including a fractional or stricter limit. Check a
+pre-existing RTSS instance, a new profile, recovery after interruption and a
+manual edit during a session. Check the frame count and coverage on a title
+that publishes the RTSS time ring. Repeat with frame statistics disabled. Only
+the window statistic should remain when the raw stream is absent. Verify tray
+restoration, battery transitions and a game switch. These live checks remain
+outstanding on the target hardware.
+
+The SDK layouts and entry points are external interfaces. Reference material
+includes [RTSSSharedMemory.h](https://github.com/jaxFF/RTSSTweaks/blob/master/thirdparty/rtss-sdk/Include/RTSSSharedMemory.h),
+[the SDK profile interface](https://github.com/xanderfrangos/rtss-cli/blob/main/RTSSInterface.cpp)
+and [fractional limiter examples](https://gist.github.com/MoreOrLessSoftware/7ab6eb4881059070b23a68fc58ca9dc2).
+No vendor DLL is shipped.
+
+### 12.10.1
+
+The portable suite includes 164 library tests and 25 integration tests. Run
+`cargo test --locked`. Eight tray startup cases cover the three tools, delayed panels,
+manual restores, a tray click during startup, skinned windows, prompts, process
+identity, timeouts and a taskbar fallback.
+
+Both CreateProcessW and ShellExecuteExW request SW_HIDE. A temporary out-of-context
+WinEvent subscription for the returned process observes top-level visibility changes.
+A bounded timer covers early and missed events. Victus verifies the original live
+handle and window PID before issuing a minimize or hide. The user can end the watch
+early with a Show command from the tray menu. The watch expires after 30 seconds (12 before 15.2.0).
+
+Native checks outstanding on Windows include a clean start of each helper, a
+delayed sensor panel, a first-run prompt, an independent open instance and a tray
+restore before and after the watch ends. Confirm both the native tray icons and
+Victus shortcuts keep working, and verify game exit after the configured delay.
+Windows-target compilation and the simulated suite do not run those vendor UIs.
 
 ### 12.10.0
 
@@ -442,17 +668,16 @@ the corresponding report counts, then the Health rows after the game exits.
 
 ## Install, update, uninstall (details)
 
-Run `VictusPointerGuardV12_10_0_Setup.exe`. It asks for administrator permission, as 11.x
+Run `VictusPointerGuardV15_0_0_Setup.exe`. It asks for administrator permission, as 11.x
 did. The sign-in task is registered for your account, so use the same account.
 
-- **Start automatically when I sign in** creates the task (highest privileges,
+- **Start automatically when I sign in** creates the task (user privileges,
   `--startup`). The program then starts in the notification area.
 - **If 11.x or 12.x is running**, setup offers *Close and continue*.
 - **If a mouse recovery or a CPU recovery is pending**, setup and the uninstaller refuse,
   as before.
 
-The Start menu folder *Victus Pointer Guard* has the program, **Emergency Restore** and the
-uninstaller.
+The Start menu folder *Victus Pointer Guard* has the main program, **Victus Monitor**, **Victus Safe Mode**, **Emergency Restore** and the uninstaller.
 
 To uninstall, use Installed apps or `Uninstall.exe`. It removes:
 

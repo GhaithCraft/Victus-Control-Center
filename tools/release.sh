@@ -13,7 +13,7 @@ mkdir -p dist payload "$R"
 zero() { python3 tools/pe_zero_timestamp.py "$1" > /dev/null; }
 
 # Icon file, then one resource per exe: icon, version information and the manifest
-# (asInvoker: each program asks for administrator rights itself, as 11.x did).
+# The standard UI runs as the invoking user. Setup and guard operations request elevation.
 cargo run -q --example preview -- ico assets/VictusPointerGuard.ico
 rc() { # name, description, original file name
   cat > "$R/$1.rc" <<RC
@@ -51,7 +51,7 @@ rc setup "Victus Pointer Guard Setup" "VictusPointerGuardV${N}_Setup.exe"
 
 build() { # bin, resource, extra cargo arguments...
   local bin=$1 res=$2; shift 2
-  RUSTFLAGS="-C link-arg=$R/$res.res" cargo zigbuild -q --release --target $T --bin "$bin" "$@"
+  RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo -C link-arg=$R/$res.res" cargo zigbuild -q --locked --release --target $T --bin "$bin" "$@"
 }
 # 1. The program. 2. The uninstaller. 3. The setup, which carries both.
 build victus-control-center program

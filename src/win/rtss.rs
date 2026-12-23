@@ -11,6 +11,16 @@ impl Drop for View {
 }
 
 pub fn fps(game: &str, pids: &[u32]) -> Option<f64> {
+    read(game, pids, |len, w, now| {
+        crate::policy::rtss::game_rate(len, w, game, pids, now)
+    })
+}
+pub fn frames(game: &str, pids: &[u32]) -> Option<crate::policy::frame_stream::Snapshot> {
+    read(game, pids, |len, w, now| {
+        crate::policy::frame_stream::snapshot(len, w, game, pids, now)
+    })
+}
+fn read<R>(game: &str, pids: &[u32], f: impl FnOnce(usize, &dyn Fn(usize) -> u32, u32) -> Option<R>) -> Option<R> {
     if pids.is_empty() || game.is_empty() {
         return None;
     }
@@ -40,5 +50,5 @@ pub fn fps(game: &str, pids: &[u32]) -> Option<f64> {
         // The view stays mapped and the start is page aligned until game_rate returns.
         unsafe { std::ptr::read_volatile(base.add(offset).cast::<u32>()) }
     };
-    crate::policy::rtss::game_rate(info.RegionSize, word, game, pids, unsafe { GetTickCount() })
+    f(info.RegionSize, &word, unsafe { GetTickCount() })
 }

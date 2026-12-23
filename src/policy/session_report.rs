@@ -114,6 +114,8 @@ pub struct Recorder {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Report {
+    #[serde(rename = "Insights", default, skip_serializing_if = "Option::is_none")]
+    pub insights: Option<super::tuning::Analysis>,
     #[serde(rename = "Game")]
     pub game: String,
     /// Start, Unix seconds.
@@ -363,7 +365,11 @@ fn percentile(v: &[f64], p: f64) -> f64 {
 
 impl Recorder {
     pub fn new(game: &str, start: i64) -> Recorder {
-        Recorder { game: game.to_string(), start, ..Default::default() }
+        Recorder {
+            game: game.to_string(),
+            start,
+            ..Default::default()
+        }
     }
 
     /// One reading (taken every 5 s). The FPS counts only when the source identifies
@@ -395,7 +401,16 @@ impl Recorder {
             (true, _) => Some(gpu_w),
         };
         let play = self.gpu_avg.is_none_or(|a| a >= GUARD_GPU_MIN);
-        let row = Row { cap, fps, load: ok(x.gpu_usage, 0.0, 100.0), cpu_w: ok(x.watts, 0.1, 300.0), cpu_t: ok(x.temp, 1.0, 125.0), gpu_w, thr: x.throttle, play };
+        let row = Row {
+            cap,
+            fps,
+            load: ok(x.gpu_usage, 0.0, 100.0),
+            cpu_w: ok(x.watts, 0.1, 300.0),
+            cpu_t: ok(x.temp, 1.0, 125.0),
+            gpu_w,
+            thr: x.throttle,
+            play,
+        };
         let put = |v: &mut Vec<f64>, x: f64| {
             if x.is_finite() {
                 v.push(x);
@@ -484,9 +499,19 @@ impl Recorder {
         if seconds < MIN_SECONDS || self.samples < MIN_SAMPLES {
             return None;
         }
-        let temps = |v: &[f64]| (v.len() >= MIN_SAMPLES).then(|| Temps { mean: mean(v), p95: percentile(v, 0.95), max: v.iter().cloned().fold(f64::MIN, f64::max) });
+        let temps = |v: &[f64]| {
+            (v.len() >= MIN_SAMPLES).then(|| Temps {
+                mean: mean(v),
+                p95: percentile(v, 0.95),
+                max: v.iter().cloned().fold(f64::MIN, f64::max),
+            })
+        };
         let avg = |v: &[f64]| (v.len() >= MIN_SAMPLES).then(|| mean(v));
-        let fps = (self.fps.len() >= MIN_SAMPLES).then(|| Fps { mean: mean(&self.fps), median: percentile(&self.fps, 0.5), lowest: self.fps.iter().cloned().fold(f64::MAX, f64::min) });
+        let fps = (self.fps.len() >= MIN_SAMPLES).then(|| Fps {
+            mean: mean(&self.fps),
+            median: percentile(&self.fps, 0.5),
+            lowest: self.fps.iter().cloned().fold(f64::MAX, f64::min),
+        });
         let share = |k: usize, n: usize| if n == 0 { 0.0 } else { k as f64 / n as f64 };
         let gpu_limits = (self.reasons.len() >= MIN_SAMPLES).then(|| {
             let n = self.reasons.len();
@@ -498,7 +523,11 @@ impl Recorder {
                 hardware: share(count(reasons::HW_SLOWDOWN | reasons::HW_POWER_BRAKE), n),
             }
         });
-        let vram = (self.vram_used.len() >= MIN_SAMPLES).then(|| Vram { peak: self.vram_used.iter().cloned().fold(0.0, f64::max), mean: mean(&self.vram_used), total: self.vram_total });
+        let vram = (self.vram_used.len() >= MIN_SAMPLES).then(|| Vram {
+            peak: self.vram_used.iter().cloned().fold(0.0, f64::max),
+            mean: mean(&self.vram_used),
+            total: self.vram_total,
+        });
         let battery = (self.battery.len() >= MIN_SAMPLES).then(|| BatteryUse {
             n: self.battery.len(),
             mean_pct: mean(&self.battery),
@@ -509,6 +538,7 @@ impl Recorder {
             full_wh: self.battery_full_wh,
         });
         let r = Report {
+            insights: None,
             game: self.game.clone(),
             start: self.start,
             seconds,
@@ -655,7 +685,7 @@ impl Report {
         if let Some(f) = self.fps {
             perf.push(format!("{:.0} FPS (lowest {:.0})", f.mean, f.lowest));
         } else if !self.fps_followed.is_empty() {
-            perf.push(format!("FPS unavailable (ignored {})",self.fps_followed));
+            perf.push(format!("FPS unavailable (ignored {})", self.fps_followed));
         } else if self.performance.is_some() {
             perf.push("FPS unavailable".into());
         }
@@ -681,9 +711,15 @@ impl Report {
 
     /// For the events log: one line with every number.
     pub fn log_line(&self) -> String {
-        let t = |x: Option<Temps>| x.map(|t| format!("mean {:.1} C, p95 {:.0} C, max {:.0} C", t.mean, t.p95, t.max)).unwrap_or_else(|| "not measured".into());
+        let t = |x: Option<Temps>| {
+            x.map(|t| format!("mean {:.1} C, p95 {:.0} C, max {:.0} C", t.mean, t.p95, t.max))
+                .unwrap_or_else(|| "not measured".into())
+        };
         let w = |x: Option<f64>| x.map(|w| format!("{w:.1} W")).unwrap_or_else(|| "not measured".into());
-        let fps = self.fps.map(|f| format!("mean {:.1}, median {:.0}, lowest reading {:.0}", f.mean, f.median, f.lowest)).unwrap_or_else(|| self.fps_missing());
+        let fps = self
+            .fps
+            .map(|f| format!("mean {:.1}, median {:.0}, lowest reading {:.0}", f.mean, f.median, f.lowest))
+            .unwrap_or_else(|| self.fps_missing());
         format!(
             "Session report {} ({}, {} readings): CPU {} | GPU {} | CPU package {} | GPU {} | FPS {} | FPS per W (CPU+GPU) {} | throttling {} | cap {} | limit {} | {}",
             self.game,
@@ -739,7 +775,13 @@ impl Report {
             parts.push(format!("by cap: {}", caps.join("; ")));
         }
         if let Some(l) = self.gpu_limits {
-            parts.push(format!("GPU held by power {:.0}%, heat {:.0}%, hardware {:.0}% of {} busy readings", l.power * 100.0, l.heat * 100.0, l.hardware * 100.0, l.n));
+            parts.push(format!(
+                "GPU held by power {:.0}%, heat {:.0}%, hardware {:.0}% of {} busy readings",
+                l.power * 100.0,
+                l.heat * 100.0,
+                l.hardware * 100.0,
+                l.n
+            ));
         }
         if let Some(v) = self.vram {
             parts.push(format!("video memory peak {:.1} of {:.1} GB, mean {:.1}", v.peak, v.total, v.mean));
@@ -751,7 +793,13 @@ impl Report {
             parts.push(format!("started at {t:.0} C"));
         }
         if let Some(b) = self.battery {
-            let mut s = format!("battery {:.0}% mean, full {:.0}%, plugged in {:.0}%, charging {:.0}%", b.mean_pct, b.full * 100.0, b.plugged * 100.0, b.charging * 100.0);
+            let mut s = format!(
+                "battery {:.0}% mean, full {:.0}%, plugged in {:.0}%, charging {:.0}%",
+                b.mean_pct,
+                b.full * 100.0,
+                b.plugged * 100.0,
+                b.charging * 100.0
+            );
             if let Some(t) = b.temp {
                 s += &format!(", {:.1} C mean, max {:.0} C", t.mean, t.max);
             }
@@ -821,18 +869,39 @@ mod tests {
     use super::*;
 
     fn sample(poll: i64, cpu: f64, gpu: f64, load: f64, fps: f64, game: &str) -> SensorSample {
-        SensorSample { poll, temp: cpu, gpu, gpu_usage: load, fps, fps_group: format!("presentmon [{game}]"), watts: 40.0, gpu_watts: 85.0, ..Default::default() }
+        SensorSample {
+            poll,
+            temp: cpu,
+            gpu,
+            gpu_usage: load,
+            fps,
+            fps_group: format!("presentmon [{game}]"),
+            watts: 40.0,
+            gpu_watts: 85.0,
+            ..Default::default()
+        }
     }
 
     #[test]
     fn the_gpu_strain_from_hwinfo() {
         // 12.3.1: what NVML gave every 30 s, from HWiNFO's readings instead.
-        let x = SensorSample { gpu_usage: 97.0, gpu_limit_power: Some(true), gpu_limit_heat: Some(false), vram_mb: Some(7_700.0), vram_pct: Some(94.0), ..Default::default() };
+        let x = SensorSample {
+            gpu_usage: 97.0,
+            gpu_limit_power: Some(true),
+            gpu_limit_heat: Some(false),
+            vram_mb: Some(7_700.0),
+            vram_pct: Some(94.0),
+            ..Default::default()
+        };
         let (r, v) = gpu_strain(&x);
         assert_eq!(r, Some(reasons::POWER_CAP));
         let (used, total) = v.unwrap();
         assert!(used == 7_700 << 20 && (total as f64 / (1u64 << 30) as f64 - 8.0).abs() < 0.01, "{used} {total}");
-        let idle = SensorSample { gpu_usage: 5.0, gpu_limit_heat: Some(true), ..Default::default() };
+        let idle = SensorSample {
+            gpu_usage: 5.0,
+            gpu_limit_heat: Some(true),
+            ..Default::default()
+        };
         assert_eq!(gpu_strain(&idle).0, Some(reasons::IDLE | reasons::SW_THERMAL));
         assert_eq!(gpu_strain(&SensorSample::default()), (None, None));
         // Through the recorder, as a session sums it up.
@@ -842,7 +911,15 @@ mod tests {
             let mb = 7_000.0 + i as f64 * 10.0;
             (s.gpu_limit_power, s.gpu_limit_heat, s.vram_mb, s.vram_pct) = (Some(i % 2 == 0), Some(i == 3), Some(mb), Some(mb / 8_192.0 * 100.0));
             let (gpu_reasons, vram) = gpu_strain(&s);
-            rec.add(&s, 3400, &Extras { gpu_reasons, vram, ..Default::default() });
+            rec.add(
+                &s,
+                3400,
+                &Extras {
+                    gpu_reasons,
+                    vram,
+                    ..Default::default()
+                },
+            );
         }
         let rep = rec.finish(600).unwrap();
         let l = rep.gpu_limits.unwrap();
@@ -859,8 +936,23 @@ mod tests {
         for i in 0..120 {
             let t = 5 * i;
             // 85 W, one throttled reading at 6 W at 300 s, a pause at 9 W from 400 s.
-            let gpu_watts = if t == 300 || t >= 400 { if t == 300 { 6.0 } else { 9.0 } } else { 85.0 };
-            let x = SensorSample { poll: 1_000 + t, temp: if t == 300 { 92.0 } else { 80.0 }, throttle: t == 300, watts: 20.0, gpu_watts, ..Default::default() };
+            let gpu_watts = if t == 300 || t >= 400 {
+                if t == 300 {
+                    6.0
+                } else {
+                    9.0
+                }
+            } else {
+                85.0
+            };
+            let x = SensorSample {
+                poll: 1_000 + t,
+                temp: if t == 300 { 92.0 } else { 80.0 },
+                throttle: t == 300,
+                watts: 20.0,
+                gpu_watts,
+                ..Default::default()
+            };
             r.add(&x, 3200, &Extras::default());
         }
         let rep = r.finish(1_600).unwrap();
@@ -871,7 +963,17 @@ mod tests {
         // Without the GPU's power, every reading counts, as for the engine's waits.
         let mut r = Recorder::new("rdr2.exe", 1_000);
         for i in 0..20 {
-            r.add(&SensorSample { poll: 1_000 + 5 * i, temp: 80.0, watts: 20.0, gpu_watts: f64::NAN, ..Default::default() }, 3200, &Extras::default());
+            r.add(
+                &SensorSample {
+                    poll: 1_000 + 5 * i,
+                    temp: 80.0,
+                    watts: 20.0,
+                    gpu_watts: f64::NAN,
+                    ..Default::default()
+                },
+                3200,
+                &Extras::default(),
+            );
         }
         assert_eq!(r.finish(1_100).unwrap().by_cap_play.unwrap()[0].n, 20);
     }
@@ -934,7 +1036,10 @@ mod tests {
         // The readings at each cap, highest first.
         let [hi, lo] = [rep.by_cap[0], rep.by_cap[1]];
         assert_eq!((rep.by_cap.len(), hi.cap, hi.n, lo.cap, lo.n), (2, 3400, 60, 3100, 60));
-        assert_eq!((hi.fps(), lo.fps(), hi.cpu_w(), lo.cpu_w(), lo.cpu_t()), (Some(92.0), Some(92.0), Some(44.0), Some(37.0), Some(74.0)));
+        assert_eq!(
+            (hi.fps(), lo.fps(), hi.cpu_w(), lo.cpu_w(), lo.cpu_t()),
+            (Some(92.0), Some(92.0), Some(44.0), Some(37.0), Some(74.0))
+        );
         assert_eq!(hi.gpu_bound(), Some(1.0));
         // Why the GPU held its clocks, of the 119 busy readings (one was idle).
         let l = rep.gpu_limits.unwrap();
@@ -947,20 +1052,38 @@ mod tests {
         assert_eq!(rep.start_temp, Some(50.0));
         // The battery: full and plugged in throughout, charging the first minute.
         let b = rep.battery.unwrap();
-        assert!((b.full, b.plugged, b.mean_pct, b.full_wh) == (1.0, 1.0, 100.0, Some(74.6)) && (b.charging - 0.1).abs() < 1e-9, "{b:?}");
+        assert!(
+            (b.full, b.plugged, b.mean_pct, b.full_wh) == (1.0, 1.0, 100.0, Some(74.6)) && (b.charging - 0.1).abs() < 1e-9,
+            "{b:?}"
+        );
         assert_eq!(b.temp.unwrap().max, 44.0);
         let log = rep.log_line();
-        assert!(log.contains("| by cap: 3.4 GHz n=60 92.0 FPS CPU 44.0 W 78.0 C max 78 C GPU 85.0 W GPU-bound 100%; 3.1 GHz n=60"), "{log}");
+        assert!(
+            log.contains("| by cap: 3.4 GHz n=60 92.0 FPS CPU 44.0 W 78.0 C max 78 C GPU 85.0 W GPU-bound 100%; 3.1 GHz n=60"),
+            "{log}"
+        );
         assert_eq!((hi.cpu_t_max, lo.cpu_t_max, hi.thr + lo.thr), (78.0, 74.0, 0));
-        assert!(log.contains("GPU held by power 50%, heat 10%, hardware 0% of 119 busy readings") && log.contains("video memory peak 6.8 of 8.0 GB"), "{log}");
-        assert!(log.contains("started at 50 C") && log.contains("battery 100% mean, full 100%, plugged in 100%, charging 10%, 42.0 C mean, max 44 C, full charge 74.6 Wh"), "{log}");
+        assert!(
+            log.contains("GPU held by power 50%, heat 10%, hardware 0% of 119 busy readings") && log.contains("video memory peak 6.8 of 8.0 GB"),
+            "{log}"
+        );
+        assert!(
+            log.contains("started at 50 C") && log.contains("battery 100% mean, full 100%, plugged in 100%, charging 10%, 42.0 C mean, max 44 C, full charge 74.6 Wh"),
+            "{log}"
+        );
         assert!((rep.own_cpu.unwrap() - 1_200.0 / (600_000.0 * 20.0)).abs() < 1e-12);
         assert!(log.ends_with("| this program used 0.01 % of the CPU"), "{log}");
         // A report of 12.1.0 still reads, without the new parts; a new one survives its file.
-        let old: Report = serde_json::from_str(r#"{"Game":"rdr2.exe","Start":1,"Seconds":600,"Samples":120,"Cpu":null,"Gpu":null,"CpuWatts":null,"GpuWatts":null,"Fps":null,"Throttling":0.0,"Cap":3400.0,"Limit":"GPU"}"#).unwrap();
+        let old: Report = serde_json::from_str(
+            r#"{"Game":"rdr2.exe","Start":1,"Seconds":600,"Samples":120,"Cpu":null,"Gpu":null,"CpuWatts":null,"GpuWatts":null,"Fps":null,"Throttling":0.0,"Cap":3400.0,"Limit":"GPU"}"#,
+        )
+        .unwrap();
         assert!(old.by_cap.is_empty() && old.battery.is_none() && old.start_temp.is_none() && old.game == "rdr2.exe");
         assert_eq!(serde_json::from_str::<Report>(&serde_json::to_string(&rep).unwrap()).unwrap(), rep);
-        assert_eq!((cap_text(3400), cap_text(3450), cap_text(0)), ("3.4 GHz".to_string(), "3.45 GHz".to_string(), "No cap".to_string()));
+        assert_eq!(
+            (cap_text(3400), cap_text(3450), cap_text(0)),
+            ("3.4 GHz".to_string(), "3.45 GHz".to_string(), "No cap".to_string())
+        );
     }
 
     #[test]
@@ -988,13 +1111,29 @@ mod tests {
         assert!(Recorder::new("x.exe", 0).finish(30).is_none());
         let mut blank = Recorder::new("x.exe", 0);
         for i in 0..20 {
-            blank.add(&SensorSample { poll: 5 * i, temp: f64::NAN, gpu: f64::NAN, fps: f64::NAN, ..Default::default() }, 0, &Extras::default());
+            blank.add(
+                &SensorSample {
+                    poll: 5 * i,
+                    temp: f64::NAN,
+                    gpu: f64::NAN,
+                    fps: f64::NAN,
+                    ..Default::default()
+                },
+                0,
+                &Extras::default(),
+            );
         }
         assert!(blank.finish(100).is_none());
         // Kept: the newest KEEP.
         let mut kept = Vec::new();
         for i in 0..(KEEP + 5) {
-            keep(&mut kept, Report { start: i as i64, ..Default::default() });
+            keep(
+                &mut kept,
+                Report {
+                    start: i as i64,
+                    ..Default::default()
+                },
+            );
         }
         assert_eq!(kept.len(), KEEP);
         assert_eq!(kept[0].start, 5);

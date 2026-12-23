@@ -149,6 +149,25 @@ impl App {
         self.setup.facts = facts;
         self.setup.checked = stamp(now_ms().div_euclid(1000), utc_offset_min());
         self.setup.checked_at = Some(now);
+        self.save_capabilities();
+        if let Some(live) = &mut self.tune.live {
+            if self
+                .setup
+                .facts
+                .iter()
+                .find(|f| f.key == "gpu.driver")
+                .and_then(|f| f.compared.as_ref())
+                .is_some_and(|v| *v != live.ctx.driver)
+            {
+                if self.saved.center.managed() {
+                    live.ctx.mixed = true;
+                }
+                if let Some(l) = &mut live.lab {
+                    l.reset();
+                    l.predictor.fit = Default::default();
+                }
+            }
+        }
         // The last note (saved, a problem with the file) is replaced by what this check found.
         self.setup.note.clear();
         if std::mem::take(&mut self.setup.save_when_done) {

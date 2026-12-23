@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Graphics::Gdi::HDC;
 use windows_sys::Win32::Graphics::GdiPlus::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
+use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, PrivateExtractIconsW, DI_NORMAL, HICON};
 
 /// GDI+ PixelFormat32bppARGB (not defined by windows-sys).
 const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026_200A;
@@ -17,10 +17,14 @@ pub struct Gdip {
     /// The family came from GdipCreateFontFamilyFromName and is ours to delete.
     family_owned: bool,
     format: *mut GpStringFormat,
+    line_flags: i32,
+    para_flags: i32,
     /// Wrapped text: top left, whole lines only.
     para: *mut GpStringFormat,
     /// Fonts by (pixel size bits, bold); cleared when it grows (window resized often).
     fonts: HashMap<(u32, bool), *mut GpFont>,
+    /// Program icons by (file, pixel size); null when the file has none.
+    icons: HashMap<(String, i32), HICON>,
 }
 
 fn argb(c: Color) -> u32 {
@@ -69,7 +73,7 @@ impl Gdip {
             GdipSetStringFormatLineAlign(para, StringAlignmentNear);
             GdipSetStringFormatAlign(para, StringAlignmentNear);
             GdipSetStringFormatTrimming(para, StringTrimmingWord);
-            Some(Gdip { token, family, family_owned, format, para, fonts: HashMap::new() })
+            Some(Gdip { token, family, family_owned, format, para, line_flags:flags|StringFormatFlagsNoWrap, para_flags:pflags|StringFormatFlagsLineLimit, fonts: HashMap::new(), icons: HashMap::new() })
         }
     }
 
@@ -88,6 +92,33 @@ impl Gdip {
         }
         self.fonts.insert(key, f);
         f
+    }
+
+    unsafe fn program_icon(&mut self, path: &str, px: i32) -> HICON {
+        let key = (path.to_string(), px);
+        if let Some(&icon) = self.icons.get(&key) {
+            return icon;
+        }
+        if self.icons.len() > 128 {
+            self.clear_icons();
+        }
+        let mut icon = null_mut();
+        let mut file = [0u16; 260];
+        let name = crate::win::sys::wide(path);
+        if name.len() <= file.len() {
+            file[..name.len()].copy_from_slice(&name);
+            PrivateExtractIconsW(file.as_ptr(), 0, px, px, &mut icon, null_mut(), 1, 0);
+        }
+        self.icons.insert(key, icon);
+        icon
+    }
+
+    unsafe fn clear_icons(&mut self) {
+        for (_, icon) in self.icons.drain() {
+            if !icon.is_null() {
+                DestroyIcon(icon);
+            }
+        }
     }
 
     unsafe fn clear_fonts(&mut self) {
@@ -204,10 +235,17 @@ impl Gdip {
                 if font.is_null() {
                     return;
                 }
-                let a = match align {
-                    Align::Left => StringAlignmentNear,
-                    Align::Center => StringAlignmentCenter,
-                    Align::Right => StringAlignmentFar,
+                let rtl = crate::arabic::contains_arabic(text);
+                let flags = if rtl {
+                    (self.line_flags | StringFormatFlagsDirectionRightToLeft) & !StringFormatFlagsNoFontFallback
+                } else {self.line_flags};
+                GdipSetStringFormatFlags(self.format,flags);
+                // Near is the physical right edge in RTL. Keep the logical
+                // string intact for shaping, including embedded Latin units.
+                let a = match (align,rtl) {
+                    (Align::Center,_)=>StringAlignmentCenter,
+                    (Align::Left,false)|(Align::Right,true)=>StringAlignmentNear,
+                    _=>StringAlignmentFar
                 };
                 GdipSetStringFormatAlign(self.format, a);
                 let w: Vec<u16> = text.encode_utf16().collect();
@@ -217,6 +255,10 @@ impl Gdip {
                 GdipDeleteBrush(b);
             }
             Cmd::Para { r, text, size, bold, color } => {
+                let flags=if crate::arabic::contains_arabic(text){
+                    (self.para_flags | StringFormatFlagsDirectionRightToLeft) & !StringFormatFlagsNoFontFallback
+                } else {self.para_flags};
+                GdipSetStringFormatFlags(self.para,flags);
                 let font = self.font(size * s, *bold);
                 if font.is_null() {
                     return;
@@ -239,6 +281,16 @@ impl Gdip {
                 }
                 GdipDeletePen(p);
             }
+            Cmd::Icon { r, path } => {
+                let q = sr(r);
+                let px = q.Width.round() as i32;
+                let icon = self.program_icon(path, px);
+                let mut hdc = null_mut();
+                if !icon.is_null() && GdipGetDC(g, &mut hdc) == Ok {
+                    DrawIconEx(hdc, q.X.round() as i32, q.Y.round() as i32, icon, px, px, 0, null_mut(), DI_NORMAL);
+                    GdipReleaseDC(g, hdc);
+                }
+            }
             _ => {}
         }
     }
@@ -248,6 +300,7 @@ impl Drop for Gdip {
     fn drop(&mut self) {
         unsafe {
             self.clear_fonts();
+            self.clear_icons();
             GdipDeleteStringFormat(self.format);
             GdipDeleteStringFormat(self.para);
             if self.family_owned {

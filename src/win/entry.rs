@@ -16,8 +16,8 @@ use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONINFORMATION, MB_ICONWARNING, SW_RESTORE, SW_SHOWNORMAL};
 
 fn alert(text: &str, flags: u32) {
-    let (t, c) = (wide(text), wide(TITLE));
-    unsafe { MessageBoxW(null_mut(), t.as_ptr(), c.as_ptr(), flags) };
+    let (t, c) = (wide(&super::language::display(text)), wide(TITLE));
+    unsafe { MessageBoxW(null_mut(), t.as_ptr(), c.as_ptr(), super::language::flags(flags)) };
 }
 
 pub fn main() {
@@ -30,13 +30,41 @@ pub fn main() {
     device::set_root(root.clone());
     sys::set_log(root.join("events.log"));
     let args: Vec<String> = std::env::args().collect();
+    crate::win::omen::worker_entry(&args);
     let auto_start = args.len() == 2 && args[1] == "--startup";
-    if args.len() == 5 && args[1] == "--worker" {
-        device::worker(&args[2], &args[3], &args[4]);
+    if args.len() == 4 && args[1] == "--sleep-guard" {
+        super::guard_process::serve(&args[2], &args[3]);
         return;
     }
+    if args.len() == 4 && args[1] == "--tool" {
+        super::hwinfo::tool_worker(&args[2], &args[3]);
+        return;
+    }
+    if args.len() == 5 && args[1] == "--worker" {
+        if super::guard_process::privileged() {
+            if let Some(path) = super::guard_process::cycle(&args[2], &args[3], &args[4]) {
+                if let Some(name) = path.to_str() {
+                    device::worker(name, &args[3], &args[4]);
+                }
+            } else {
+                logf!("Invalid or expired guard request rejected");
+            }
+        }
+        return;
+    }
+    if args.len() == 2 && args[1] == "--monitor" {
+        let mut saved = Settings::load(std::fs::read_to_string(root.join("settings.json")).ok().as_deref());
+        saved.center = Default::default();
+        let mut app = App::new(saved, CoreTypes::default());
+        app.center.readonly = true;
+        app.load_reports();
+        app.load_setup();
+        window::run(app, false);
+        return;
+    }
+    let safe = args.len() == 2 && args[1] == "--safe";
     let restore = args.len() == 2 && args[1] == "--restore";
-    if unsafe { IsUserAnAdmin() } == 0 {
+    if restore && unsafe { IsUserAnAdmin() } == 0 {
         let exe = match std::env::current_exe() {
             Ok(e) => e,
             Err(e) => {
@@ -44,7 +72,7 @@ pub fn main() {
                 return;
             }
         };
-        let pass = if restore { "--restore" } else if auto_start { "--startup" } else { "" };
+        let pass = "--restore";
         let (verb, file, params) = (wide("runas"), sys::wide_path(&exe), wide(pass));
         let r = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), SW_SHOWNORMAL) };
         if (r as isize) <= 32 {
@@ -98,6 +126,10 @@ pub fn main() {
     };
     logf!("Processor: {}", types.describe());
     let mut app = App::new(saved, types);
+    if safe {
+        app.saved.center.mode = crate::policy::center::Mode::Safe;
+        app.ui.page = Some(crate::ui::Page::Center);
+    }
     app.load_auto_session();
     app.load_reports();
     app.load_setup();

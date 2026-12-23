@@ -3,6 +3,7 @@
 //! window stays responsive while the program is being closed and files are copied.
 
 use super::gdip::Gdip;
+use super::language;
 use super::install::{self, Payload, Stop};
 use crate::win::sys::wide;
 use crate::draw::{palette, Rect};
@@ -61,8 +62,8 @@ fn with<R>(f: impl FnOnce(&mut Wizard) -> R) -> Option<R> {
 }
 
 fn message_box(text: &str) {
-    let (t, c) = (wide(text), wide(install::PRODUCT));
-    unsafe { MessageBoxW(null_mut(), t.as_ptr(), c.as_ptr(), MB_ICONERROR) };
+    let (t, c) = (wide(&language::display(text)), wide(install::PRODUCT));
+    unsafe { MessageBoxW(null_mut(), t.as_ptr(), c.as_ptr(), language::flags(MB_ICONERROR)) };
 }
 
 fn colorref(c: crate::draw::Color) -> u32 {
@@ -137,7 +138,7 @@ fn run(kind: Kind, payload: Option<Payload>, screen: Screen, startup: bool) {
                 done: None,
             })
         });
-        let t = wide(title);
+        let t = wide(&language::display(title));
         let hwnd = CreateWindowExW(0, class.as_ptr(), t.as_ptr(), STYLE, CW_USEDEFAULT, CW_USEDEFAULT, 640, 400, null_mut(), null_mut(), instance, null());
         if hwnd.is_null() {
             return;
@@ -310,6 +311,16 @@ enum Next {
 }
 
 unsafe fn act(hwnd: HWND, a: Action) {
+    if a==Action::Language {
+        let saved=language::toggle();
+        if let Some(k)=with(|w|{w.hover=None;w.kind}) {
+            let name=match k {Kind::Setup=>"Victus Pointer Guard - Setup",Kind::Uninstall=>"Uninstall Victus Pointer Guard"};
+            SetWindowTextW(hwnd,wide(&language::display(name)).as_ptr());
+        }
+        InvalidateRect(hwnd,null(),0);
+        if saved.is_err(){message_box("The language changed for this session only. Unable to save the preference.")}
+        return;
+    }
     let next = with(|w| match (&w.screen, a) {
         (Screen::Working { .. }, _) => Next::Nothing,
         (Screen::Ready { .. }, Action::ToggleStartup) => {
@@ -380,7 +391,7 @@ unsafe fn paint(hwnd: HWND) {
         let bmp = CreateCompatibleBitmap(hdc, w, h);
         let old = SelectObject(mem, bmp);
         with(|z| {
-            let ui = setup_scene::build(&View { screen: &z.screen, folder: &z.folder, startup: z.startup, hover: z.hover, pressed: z.pressed });
+            let ui = setup_scene::localized(&View { screen: &z.screen, folder: &z.folder, startup: z.startup, hover: z.hover, pressed: z.pressed },language::arabic());
             z.transform = z.gdip.draw_fit(mem, w, h, (setup_scene::WIDTH, setup_scene::HEIGHT), &ui.cmds);
             z.hot = ui.hot;
         });
