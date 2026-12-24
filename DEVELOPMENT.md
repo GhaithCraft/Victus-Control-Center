@@ -1,8 +1,8 @@
 # Development
 
-## 15.2.1 build and checks
+## 15.2.2 build and checks
 
-15.2.1 was built on Windows with the `x86_64-pc-windows-gnu` toolchain and Python:
+15.2.2 was built on Windows with the `x86_64-pc-windows-gnu` toolchain and Python:
 `tools/build-windows.ps1` draws the icon, builds the program, uninstaller and installer, and
 puts the results in `dist`. Use a short folder path; a long one can stop cargo with "path not
 found".
@@ -14,7 +14,10 @@ found".
   restores the limit of a made-up game and checks that the RTSS profile folder is unchanged.
   With an OpenGL test program under RTSS the measured rate followed limits of 20 and 10 FPS and
   went back after the profile was removed.
-- Not checked yet: a full game session with the installed 15.2.1, and the installer itself.
+- The new close rule was run against the real HWiNFO 8.60. Asked one second after its start, it
+  ignored the first request three times out of three and closed after the second, in about 5 s.
+- A 75-minute game session with the installed 15.2.1 set and restored the 120 FPS limit and closed
+  all three tools. Not checked yet: a game session with 15.2.2, and the installer itself.
 
 README and guide screenshots come from the native preview, with sample data:
 `cargo run --locked --example preview -- native:PAGE[:ar]:icons out.png 1.25`.

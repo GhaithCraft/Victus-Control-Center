@@ -156,9 +156,19 @@ pub enum CloseStep {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Closing {
     sent: Option<Ms>,
+    asks_left: u8,
 }
 
 impl Closing {
+    /// HWiNFO sometimes ignores a close request and is never ended by force, so ask it again.
+    pub fn new(t: Tool) -> Self {
+        Self { sent: None, asks_left: if t == Tool::Hwinfo { 3 } else { 0 } }
+    }
+
+    pub fn asked(&self) -> bool {
+        self.sent.is_some()
+    }
+
     pub fn deadline_reached(&self, now: Ms) -> bool {
         self.sent.is_some_and(|t| now.saturating_sub(t) >= 4 * SECOND)
     }
@@ -170,6 +180,11 @@ impl Closing {
         if self.sent.is_some() {
             if !self.deadline_reached(now) {
                 return CloseStep::Wait;
+            }
+            if self.asks_left > 0 {
+                self.asks_left -= 1;
+                self.sent = Some(now);
+                return CloseStep::Request;
             }
             if allow_end_hidden && hidden {
                 CloseStep::EndHidden

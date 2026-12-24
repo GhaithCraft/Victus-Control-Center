@@ -8,7 +8,7 @@ Guard* and works in Arabic and English.
 
 **[العربية](README.ar.md)** · [Download](https://github.com/GhaithCraft/Victus-Control-Center/releases) · [Detailed guide](docs/GUIDE.md) · [Changelog](CHANGELOG.md)
 
-![Version 15.2.1](https://img.shields.io/badge/version-15.2.1-22e3ff)
+![Version 15.2.2](https://img.shields.io/badge/version-15.2.2-22e3ff)
 ![Windows 10 and 11, 64-bit](https://img.shields.io/badge/Windows-10%20%7C%2011%20(64--bit)-0078D6)
 ![Written in Rust](https://img.shields.io/badge/written%20in-Rust-b7410e)
 ![Arabic and English](https://img.shields.io/badge/languages-Arabic%20%7C%20English-ff3da5)
@@ -104,7 +104,7 @@ More pages: [CPU power](docs/images/cpu-power.png) · [Game tuning](docs/images/
 
 ## Install
 
-1. Download `VictusPointerGuardV15_2_1_Setup.exe` from
+1. Download `VictusPointerGuardV15_2_2_Setup.exe` from
    [Releases](https://github.com/GhaithCraft/Victus-Control-Center/releases).
 2. Compare its SHA-256 with `SHA256SUMS.txt`. The installer is not signed, so Windows may warn
    about an unknown publisher.

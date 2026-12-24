@@ -527,7 +527,7 @@ impl App {
         let slot = &mut self.tools.slots[t.i()];
         slot.startup = None;
         if slot.owned.running() && slot.closing.is_none() {
-            slot.closing = Some(Closing::default());
+            slot.closing = Some(Closing::new(t));
         }
     }
 
@@ -543,9 +543,13 @@ impl App {
             let Some(close) = slot.closing.as_mut() else { continue };
             let alive = slot.owned.running();
             let allow = self.saved.end_hidden_tools && t != Hwinfo && close.deadline_reached(now);
+            let again = close.asked();
             let step = close.step(now, alive, defer, allow, allow && slot.owned.hidden());
             let done = match step {
                 CloseStep::Request => {
+                    if again {
+                        logf!("Game tools: {} is still open. Asking it to close again.", t.name());
+                    }
                     slot.owned.request_close();
                     continue;
                 }

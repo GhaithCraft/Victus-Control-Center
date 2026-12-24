@@ -3,6 +3,11 @@
 Every version of Victus Control Center, newest first. Each one installs over the one
 before it, keeping settings, game library and logs.
 
+## 15.2.2 • HWiNFO closes reliably
+
+- Ask HWiNFO to close again when it ignores the first request, up to four times, four seconds
+  apart. Victus used to ask once and leave it running. HWiNFO is still never ended by force.
+
 ## 15.2.1 • The frame limit works again
 
 - Apply and restore the RTSS limit of a game again, and the 30 FPS background limit with it.

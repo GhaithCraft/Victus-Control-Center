@@ -81,7 +81,7 @@
 
 ## التثبيت
 
-1. نزّل `VictusPointerGuardV15_2_1_Setup.exe` من [الإصدارات](https://github.com/GhaithCraft/Victus-Control-Center/releases).
+1. نزّل `VictusPointerGuardV15_2_2_Setup.exe` من [الإصدارات](https://github.com/GhaithCraft/Victus-Control-Center/releases).
 2. قارن بصمة SHA-256 بملف `SHA256SUMS.txt`. المثبّت غير موقّع رقميًا، وقد يحذرك Windows من ناشر غير معروف.
 3. شغّله ووافق على طلب Windows، ثم اختر هل يبدأ مع تسجيل الدخول.
 

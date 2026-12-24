@@ -123,6 +123,25 @@ fn closing_is_bounded_opt_in_and_only_for_a_hidden_owned_window() {
 }
 
 #[test]
+fn only_hwinfo_is_asked_again_and_never_forced() {
+    let mut c = Closing::new(Hwinfo);
+    for t in [0, 4000, 8000, 12_000] {
+        assert_eq!(c.step(t, true, false, true, true), Request);
+        assert_eq!(c.step(t + 3999, true, false, true, true), Wait);
+    }
+    assert_eq!(c.step(16_000, true, false, false, true), LeftOpen);
+    let mut c = Closing::new(Hwinfo);
+    assert_eq!(c.step(0, true, false, false, true), Request);
+    assert_eq!(c.step(4000, true, false, false, true), Request);
+    assert_eq!(c.step(5000, false, false, false, true), Finished);
+    for t in [Afterburner, Rtss] {
+        let mut c = Closing::new(t);
+        assert_eq!(c.step(0, true, false, false, true), Request);
+        assert_eq!(c.step(4000, true, false, false, true), LeftOpen);
+    }
+}
+
+#[test]
 fn strict_tool_identity_and_absolute_paths() {
     for (t, p) in [
         (Afterburner, r"C:\Program Files (x86)\MSI Afterburner\MSIAfterburner.exe"),

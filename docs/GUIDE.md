@@ -1,6 +1,6 @@
 # Detailed guide
 
-How each part of Victus Control Center 15.2.1 works, and the rules it follows. For a short
+How each part of Victus Control Center 15.2.2 works, and the rules it follows. For a short
 overview read the [README](../README.md); for what changed in each version read the
 [changelog](../CHANGELOG.md). An [Arabic guide](GUIDE-AR.md) covers the everyday steps.
 
@@ -297,7 +297,7 @@ for Victus at installation and switch off independent startup in each helper.
    program did not exit. If MSI or RTSS keeps hiding in the tray, an optional switch
    can end a managed process that remains hidden for four seconds after the request.
    This is off by default. Unsaved changes can be lost. HWiNFO only gets a normal
-   close request. If Victus crashes, earlier processes are treated as already open.
+   close request, repeated up to four times if it does not exit. If Victus crashes, earlier processes are treated as already open.
 
 Victus never selects, changes or restores an Afterburner profile. Afterburner may
 apply its own saved settings. Exiting it does not guarantee a GPU reset. The RTSS
