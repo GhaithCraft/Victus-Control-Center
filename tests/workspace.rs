@@ -92,13 +92,13 @@ mod windows {
 
 #[test]
 fn dormant_smart_controls_stay_out_of_the_way() {
-    use victus::policy::center::Action;
+    use victus::policy::center::{Action, Priority};
     let mut view = View::default();
     for mode in [Mode::Observe, Mode::Safe, Mode::Legacy, Mode::Managed] {
         view.center.options.mode = mode;
         view.control_mode = mode;
         let f = ui::build(&view, &Ui { page: Some(Page::Center), ..Ui::default() });
-        for a in [Action::Priority, Action::Work, Action::Background] {
+        for a in [Action::Priority(Priority::Both), Action::Work, Action::Background] {
             assert_eq!(f.hits.iter().any(|(_, act)| *act == Act::Btn(Btn::Center(a))), mode == Mode::Managed);
         }
     }

@@ -17,15 +17,15 @@ const PDH_NO_DATA: u32 = 0x8000_07D5;
 const PDH_ITEM_SIZE: usize = 24; // PDH_FMT_COUNTERVALUE_ITEM_W on x64: name pointer, status, padding, double
 
 /// A library loaded from an absolute path, freed on drop.
-struct Library(HMODULE);
+pub(super) struct Library(HMODULE);
 
 impl Library {
-    fn load(path: &Path) -> Option<Library> {
+    pub(super) fn load(path: &Path) -> Option<Library> {
         let p = wide_path(path);
         let h = unsafe { LoadLibraryExW(p.as_ptr(), std::ptr::null_mut(), 0) };
         (!h.is_null()).then_some(Library(h))
     }
-    fn proc(&self, name: &str) -> Option<unsafe extern "system" fn() -> isize> {
+    pub(super) fn proc(&self, name: &str) -> Option<unsafe extern "system" fn() -> isize> {
         let n: Vec<u8> = name.bytes().chain(Some(0)).collect();
         unsafe { GetProcAddress(self.0, n.as_ptr()) }
     }

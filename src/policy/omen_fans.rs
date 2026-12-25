@@ -83,6 +83,7 @@ pub fn decide(task: Task, power: Option<Mode>, read: Reading) -> Decision {
 
 /// Two matching, time-separated samples per step. Once dispatched a request
 /// only advances by observation. A delayed checkbox update cannot toggle twice.
+#[derive(Debug)]
 pub struct FanProbe {
     task: Task,
     prev: Option<(Reading, u64)>,

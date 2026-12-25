@@ -2,7 +2,7 @@
 //! adopted. All shutdown operations require a still-live original process handle.
 use crate::logf;
 use crate::policy::auto_profile::game_profile;
-use crate::policy::game_tools::{Action, CloseStep, Closing, Flags, MsiStart, Session, Tool, START, STOP};
+use crate::policy::game_tools::{afterburner_useful, Action, CloseStep, Closing, Flags, MsiStart, Session, Tool, START, STOP};
 use crate::policy::hwinfo_launch::{HWINFO_WITH_APP, HWINFO_WITH_GAMES};
 use crate::settings::Settings;
 use crate::win::app::{App, TIMER_TOOL_CLOSE, TIMER_TOOL_START};
@@ -77,6 +77,25 @@ fn locations(saved: &Settings) -> [String; 3] {
     paths
 }
 
+/// Read again when a game starts: the user may have changed them. Unreadable settings count as
+/// useful, so Afterburner still starts.
+fn afterburner_idle(exe: &str) -> bool {
+    let Some(dir) = Path::new(exe).parent().filter(|_| !exe.is_empty()) else { return false };
+    let read = || -> std::io::Result<Vec<String>> {
+        let mut texts = Vec::new();
+        for entry in std::fs::read_dir(dir.join("Profiles"))? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".cfg") && (name.starts_with("ven_") || name == "msiafterburner.cfg") {
+                texts.push(String::from_utf8_lossy(&std::fs::read(entry.path())?).into_owned());
+            }
+        }
+        Ok(texts)
+    };
+    // Without a GPU file and the general one there is nothing to judge.
+    read().is_ok_and(|t| t.len() >= 2 && !afterburner_useful(t.iter().map(String::as_str)))
+}
+
 #[derive(Default)]
 struct Slot {
     path: String,
@@ -91,6 +110,8 @@ struct Slot {
 pub(crate) struct GameTools {
     session: Session,
     msi: MsiStart,
+    /// Afterburner has nothing to do with its present settings.
+    pub(super) msi_idle: bool,
     slots: [Slot; 3],
     game: String,
     live_pids: Vec<u32>,
@@ -288,6 +309,7 @@ impl App {
         for (s, path) in self.tools.slots.iter_mut().zip(paths) {
             s.path = path;
         }
+        self.tools.msi_idle = afterburner_idle(self.tools.path(Afterburner));
     }
 
     pub(super) fn rescan_tools(&mut self) {
@@ -348,9 +370,12 @@ impl App {
         if let Some(&pid) = pids.first().filter(|_| !self.game_icons.contains_key(name)) {
             self.learn_game(&crate::win::hwinfo::process_path(pid));
         }
+        let was_active = self.tools.active();
+        if !was_active && !name.is_empty() {
+            self.tools.msi_idle = afterburner_idle(self.tools.path(Afterburner));
+        }
         let enabled = self.planned_tools(name);
         let now = mono_ms();
-        let was_active = self.tools.active();
         self.tools.scan_error = false;
         self.tools.scanned_at = now;
         self.tools.live_pids.clear();
@@ -434,6 +459,9 @@ impl App {
                 self.locate_tools();
             }
             logf!("Game tools: {} detected", name);
+            if self.saved.afterburner_games && !enabled[Afterburner.i()] && self.tools.msi_idle {
+                logf!("Game tools: MSI Afterburner not started. It has no GPU settings to apply.");
+            }
         }
         let actions = self.tools.session.reconcile(now, game, enabled, running, owned);
         name.clone_into(&mut self.tools.game);

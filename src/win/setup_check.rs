@@ -3,10 +3,11 @@
 //! compared with the setup you saved (policy::setup_check), and a change is reported, never
 //! undone.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, FILETIME, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayDevicesW, EnumDisplaySettingsW, DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_PRIMARY_DEVICE, ENUM_CURRENT_SETTINGS};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::System::Power::PowerGetActiveScheme;
@@ -18,6 +19,7 @@ use windows_sys::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUN
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::logf;
+use crate::policy::nvidia::Nvidia;
 use crate::policy::session_report::stamp;
 use crate::policy::setup_check::{
     battery, game_mode, hags, memory_compression, page_file, pcie, refresh, resizable_bar, resolution, scaling, trim, watched, windowed_games, Baseline, Fact, Verdict, Watch, CHECK_EVERY_MS, DEFER_MS,
@@ -39,8 +41,10 @@ const GIVE_UP_MS: Ms = 120_000;
 /// Opening the System page checks again when the last check is older than this.
 const FRESH_MS: Ms = 30_000;
 
-/// The facts read by the last check's thread, waiting for the window.
-static DONE: Mutex<Option<Vec<Fact>>> = Mutex::new(None);
+type NvidiaRead = Result<BTreeMap<String, Nvidia>, String>;
+/// The facts read by the last check's thread, waiting for the window, and NVIDIA App's settings
+/// for the listed games when no game was running.
+static DONE: Mutex<Option<(Vec<Fact>, Option<NvidiaRead>)>> = Mutex::new(None);
 
 /// The setup check's state in the program.
 #[derive(Debug, Default)]
@@ -58,6 +62,9 @@ pub struct SetupState {
     pub watch: Watch,
     /// The last thing to report on the page (saved, or a problem with the file).
     pub note: String,
+    /// What NVIDIA App sets for each listed game, and the last problem reading it.
+    pub nvidia: BTreeMap<String, Nvidia>,
+    pub nvidia_error: String,
 }
 
 impl App {
@@ -105,6 +112,13 @@ impl App {
         unsafe { SHQueryUserNotificationState(&mut q) == 0 && matches!(q, QUNS_NOT_PRESENT | QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE) }
     }
 
+    /// Opening Game tuning shows NVIDIA App's settings, unless a game is running.
+    pub fn check_nvidia_if_stale(&mut self) {
+        if !self.setup_busy() {
+            self.check_setup_if_stale();
+        }
+    }
+
     /// Opening the System page: check again unless the last check is recent.
     pub fn check_setup_if_stale(&mut self) {
         if self.setup.checked_at.is_none_or(|t| mono_ms() - t > FRESH_MS) {
@@ -120,9 +134,11 @@ impl App {
             return;
         }
         let hwnd = self.hwnd as usize;
+        let games = (self.auto_session.is_none() && !self.tools.active()).then(|| self.sorted_games());
         let spawned = std::thread::Builder::new().name("setup check".into()).spawn(move || {
             let facts = gather();
-            *DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some(facts);
+            let nvidia = games.map(|g| crate::win::nvidia::read(&g));
+            *DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some((facts, nvidia));
             unsafe { PostMessageW(hwnd as _, WM_SETUP_DONE, 0, 0) };
         });
         match spawned {
@@ -143,9 +159,25 @@ impl App {
     /// WM_SETUP_DONE: compares what was read with your setup, and tells you about a change
     /// once it has been seen twice. Nothing is changed back.
     pub fn setup_checked(&mut self) {
-        let Some(facts) = DONE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let Some((facts, nvidia)) = DONE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         let now = mono_ms();
         self.setup.running = None;
+        match nvidia {
+            Some(Ok(read)) => {
+                if read != self.setup.nvidia {
+                    let list: Vec<_> = read.iter().map(|(g, n)| format!("{g} {}", n.fps.map_or("no limit".into(), |f| format!("{f} FPS")))).collect();
+                    logf!("NVIDIA App settings read: {}.", list.join(", "));
+                }
+                (self.setup.nvidia, self.setup.nvidia_error) = (read, String::new());
+            }
+            // Old values could be wrong by now, so they are dropped.
+            Some(Err(e)) if e != self.setup.nvidia_error => {
+                logf!("NVIDIA App settings could not be read: {e}.");
+                self.setup.nvidia.clear();
+                self.setup.nvidia_error = e;
+            }
+            _ => {}
+        }
         self.setup.facts = facts;
         self.setup.checked = stamp(now_ms().div_euclid(1000), utc_offset_min());
         self.setup.checked_at = Some(now);
@@ -187,6 +219,10 @@ impl App {
                 };
             }
         } else if !self.setup.baseline.is_empty() {
+            if self.setup.baseline.correct_page_file(&self.setup.facts) {
+                logf!("Setup check: the saved page file setting was read wrongly before 15.5.0 and is corrected");
+                let _ = self.save_baseline();
+            }
             let seen = watched(&self.setup.facts, &self.setup.baseline);
             let mut told = self.setup.baseline.told.clone();
             match self.setup.watch.after_check(&seen, &mut told, now) {
@@ -242,7 +278,7 @@ pub fn gather() -> Vec<Fact> {
     f.push(Fact::same("windows.gamemode", "Game Mode", game_mode(reg_dword(HKEY_CURRENT_USER, r"Software\Microsoft\GameBar", "AutoGameModeEnabled"))));
     f.push(Fact::same("windows.windowed", "Optimizations for windowed games", windowed_games(reg_sz(HKEY_CURRENT_USER, r"Software\Microsoft\DirectX\UserGpuPreferences", "DirectXUserGlobalSettings").as_deref())));
     f.push(Fact::same("windows.memory", "Memory compression", memory_compression(memory_compression_seen())));
-    f.push(Fact::same("windows.pagefile", "Page file", page_file(&reg_multi(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "PagingFiles"))));
+    f.push(Fact::same("windows.pagefile", "Page file", reg_multi(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "PagingFiles").and_then(|e| page_file(&e))));
     f.push(Fact::same("windows.trim", "TRIM for the SSD", trim(reg_dword(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\FileSystem", "DisableDeleteNotification"))));
     f.push(Fact::same("windows.plan", "Power plan", power_plan()));
     f.push(Fact::info("battery", "Battery wear", battery_capacity()));
@@ -317,16 +353,20 @@ fn reg_sz(root: HKEY, path: &str, name: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buf))
 }
 
-fn reg_multi(root: HKEY, path: &str, name: &str) -> Vec<String> {
+/// Windows keeps some of these lists as plain text (REG_SZ) too. A missing value is an empty list.
+fn reg_multi(root: HKEY, path: &str, name: &str) -> Result<Vec<String>, String> {
     let (p, n) = (wide(path), wide(name));
     let mut buf = vec![0u16; 2048];
     let mut size = (buf.len() * 2) as u32;
-    let r = unsafe { RegGetValueW(root, p.as_ptr(), n.as_ptr(), RRF_RT_REG_MULTI_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as *mut _, &mut size) };
+    let r = unsafe { RegGetValueW(root, p.as_ptr(), n.as_ptr(), RRF_RT_REG_MULTI_SZ | RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as *mut _, &mut size) };
+    if r == ERROR_FILE_NOT_FOUND {
+        return Ok(Vec::new());
+    }
     if r != 0 {
-        return Vec::new();
+        return Err(format!("Windows did not report it (error {r})"));
     }
     buf.truncate(size as usize / 2);
-    buf.split(|&c| c == 0).map(String::from_utf16_lossy).filter(|s| !s.is_empty()).collect()
+    Ok(buf.split(|&c| c == 0).map(String::from_utf16_lossy).filter(|s| !s.is_empty()).collect())
 }
 
 /// Whether Windows runs its "Memory Compression" process. That process, like "Registry", is
@@ -447,5 +487,21 @@ fn fake_facts(f: &mut [Fact]) {
                 c => Some(c.to_string()),
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_are_read_from_both_registry_text_types() {
+        // ProductName is plain text (REG_SZ) on every Windows; BootExecute is a list (REG_MULTI_SZ).
+        let nt = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+        assert_eq!(reg_multi(HKEY_LOCAL_MACHINE, nt, "ProductName").unwrap().len(), 1);
+        assert!(reg_multi(HKEY_LOCAL_MACHINE, nt, "NoSuchValue").unwrap().is_empty());
+        assert!(!reg_multi(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager", "BootExecute").unwrap().is_empty());
+        let list = reg_multi(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "PagingFiles").unwrap();
+        println!("page file: {:?}", page_file(&list));
     }
 }

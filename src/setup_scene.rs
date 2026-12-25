@@ -56,11 +56,21 @@ pub fn hit(hot: &[(Rect, Action)], x: f32, y: f32) -> Option<Action> {
     hot.iter().find(|(r, _)| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h).map(|&(_, a)| a)
 }
 
+/// Whether installing this version would replace a newer one.
+pub fn downgrade(s: &Screen) -> bool {
+    let parts = |v: &str| v.split('.').map(|n| n.trim().parse::<u32>().ok()).collect::<Option<Vec<_>>>();
+    match s {
+        Screen::Ready { installed: Some(v) } => parts(v).zip(parts(VERSION)).is_some_and(|(old, new)| old > new),
+        _ => false,
+    }
+}
+
 /// What the primary button says on each screen (also what Enter does).
 pub fn primary_label(s: &Screen) -> Option<&'static str> {
     match s {
         Screen::Ready { installed: None } => Some("Install"),
         Screen::Ready { installed: Some(v) } if v == VERSION => Some("Reinstall"),
+        Screen::Ready { .. } if downgrade(s) => Some("Install older version"),
         Screen::Ready { installed: Some(_) } => Some("Update"),
         Screen::CloseApp { .. } => Some("Close and continue"),
         Screen::Working { .. } => None,
@@ -152,8 +162,19 @@ fn title_and_lines(v: &View) -> (String, Vec<String>) {
             let title = match installed {
                 None => "Install Victus Pointer Guard".to_string(),
                 Some(i) if i == VERSION => "Reinstall Victus Pointer Guard".to_string(),
+                Some(_) if downgrade(v.screen) => "A newer version is installed".to_string(),
                 Some(_) => "Update Victus Pointer Guard".to_string(),
             };
+            if let Some(i) = installed.as_ref().filter(|_| downgrade(v.screen)) {
+                return (
+                    title,
+                    vec![
+                        format!("Version {i} is installed. This setup is {VERSION}."),
+                        "Its newer features and fixes would be removed.".into(),
+                        "Select Cancel to keep the newer version.".into(),
+                    ],
+                );
+            }
             let mut l = lines(&[
                 "The USB mouse sleep guard with CPU profiles, the",
                 "adaptive thermal engine and your game library, in",
@@ -285,7 +306,7 @@ pub fn build(v: &View) -> Ui {
     }
 
     // Buttons: the primary on the right, the secondary to its left.
-    let destructive = matches!(v.screen, Screen::ConfirmUninstall);
+    let destructive = matches!(v.screen, Screen::ConfirmUninstall) || downgrade(v.screen);
     let primary = rect(456.0, 340.0, 160.0, 36.0);
     if let Some(label) = primary_label(v.screen) {
         let fill = if destructive { HOT } else { ACCENT };
@@ -334,6 +355,7 @@ mod tests {
             Screen::Ready { installed: None },
             Screen::Ready { installed: Some(VERSION.into()) },
             Screen::Ready { installed: Some("11.11.3".into()) },
+            Screen::Ready { installed: Some("99.0.0".into()) },
             Screen::CloseApp { uninstall: false },
             Screen::CloseApp { uninstall: true },
             Screen::Working { uninstall: false },
@@ -379,6 +401,10 @@ mod tests {
         assert_eq!(primary_label(&Screen::Ready { installed: Some(VERSION.into()) }), Some("Reinstall"));
         assert_eq!(primary_label(&Screen::Ready { installed: Some("11.11.3".into()) }), Some("Update"));
         assert_eq!(primary_label(&Screen::CloseApp { uninstall: false }), Some("Close and continue"));
+        assert_eq!(primary_label(&Screen::Ready { installed: Some("99.0.0".into()) }), Some("Install older version"));
+        for (v, older) in [("99.0.0", true), (VERSION, false), ("9.99.9", false), ("unknown", false)] {
+            assert_eq!(downgrade(&Screen::Ready { installed: Some(v.into()) }), older, "{v}");
+        }
     }
 
     #[test]

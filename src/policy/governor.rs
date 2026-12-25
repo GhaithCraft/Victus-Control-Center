@@ -101,6 +101,10 @@ struct Test {
 /// A minute of *elapsed*, fresh play. A 5 s timer typically gives 13 observations.
 const SETTLE: i64 = 60;
 const RETRY: i64 = 300;
+/// Calm play before a heat cut is handed back: after a short spike, and after sustained heat
+/// (RETRY). A cut that follows within RETRY doubles the wait, up to BACK_MAX.
+const BACK_SPIKE: i64 = 120;
+const BACK_MAX: i64 = 900;
 
 #[derive(Debug, Default, Clone)]
 pub struct Governor {
@@ -123,6 +127,11 @@ pub struct Governor {
     was_hot: bool,
     urgent: bool,
     last_fast: Option<i64>,
+    /// The cap before the heat cuts, the last hot reading or gap, the wait and the last return.
+    heat_from: Option<u32>,
+    last_warm: i64,
+    back_wait: i64,
+    last_back: Option<i64>,
 }
 impl Governor {
     /// Even the thermal recovery loop needs a measurable window to offer
@@ -172,6 +181,9 @@ impl Governor {
         self.time = x.poll;
         self.urgent = x.throttle || x.temp >= 90. || (continuous && self.was_hot && x.temp >= 87.);
         self.was_hot = x.temp >= 87.;
+        if self.urgent || !continuous {
+            self.last_warm = x.poll;
+        }
         if !continuous {
             self.reset_window();
         }
@@ -222,6 +234,37 @@ impl Governor {
         self.cancel();
         self.unverified_raise = None;
     }
+    fn cut_for_heat(&mut self, current: u32, wait: i64) {
+        self.heat_from = Some(self.heat_from.map_or(current, |v| v.max(current)));
+        self.last_warm = self.time;
+        self.back_wait = match self.last_back.take() {
+            Some(t) if self.time - t <= RETRY => (self.back_wait * 2).clamp(wait, BACK_MAX),
+            _ => self.back_wait.max(wait),
+        };
+    }
+    /// Calm counts from here: focus changed, so the readings before it say little.
+    pub(super) fn recount_calm(&mut self) {
+        self.last_warm = self.time;
+    }
+    /// Hands back 100 MHz of a heat cut once play stayed calm. Only the way back to the cap
+    /// before the cut, so it needs no FPS evidence: without this, a cut lasted for the whole
+    /// session whenever OMEN was unconfirmed or another program was busy (15.5.0). The caller
+    /// has the thermal controller's permission.
+    pub(super) fn give_back(&mut self, current: u32) -> bool {
+        let Some(from) = self.heat_from else { return false };
+        if current >= from {
+            self.heat_from = None;
+            self.back_wait = 0;
+            return false;
+        }
+        let since = self.last_warm.max(self.last_back.unwrap_or(0));
+        if self.test.is_some() || self.urgent || self.time - since < self.back_wait {
+            return false;
+        }
+        self.last_back = Some(self.time);
+        self.reason = "heat-passed";
+        true
+    }
     fn begin(&mut self, to: u32, mean: Mean) -> u32 {
         self.test = Some(Test {
             from: self.cap,
@@ -235,6 +278,7 @@ impl Governor {
             self.reason = "fps-test-up";
         } else {
             self.attempted = true;
+            self.heat_from = None; // a lower cap chosen on purpose
             self.outcomes.down_tests += 1;
             self.reason = "fps-test-down";
         }
@@ -317,12 +361,14 @@ impl Governor {
         // Thermal control is the only source of upward permission.
         if thermal < current {
             self.reject_heat(current);
+            self.cut_for_heat(current, RETRY);
             self.last_fast = Some(self.time);
             return thermal;
         }
         if self.urgent && current > floor && self.last_fast.is_none_or(|t| self.time - t >= 10) {
             self.last_fast = Some(self.time);
             self.reject_heat(current);
+            self.cut_for_heat(current, BACK_SPIKE);
             self.reason = "fast-heat";
             return current.saturating_sub(100).max(floor);
         }

@@ -437,6 +437,9 @@ fn act(app: &mut App, a: Act) {
                 Page::System => app.check_setup_if_stale(),
                 _ => {}
             }
+            if p == Page::Tuning {
+                app.check_nvidia_if_stale();
+            }
             if p == Page::Games {
                 app.reveal_selection();
             }
@@ -470,6 +473,7 @@ fn act(app: &mut App, a: Act) {
             Btn::ResetGames => app.reset_games(),
             Btn::AddGame => app.add_game_name(),
             Btn::FarCryPreset => app.toggle_fc5(),
+            Btn::Suggest => app.apply_suggestion(),
             Btn::Center(a) => app.center_action(a),
             Btn::EditGame | Btn::SaveGlobal | Btn::LoadGlobal | Btn::LoadGame | Btn::SaveGame | Btn::ClearGame => {
                 app.profile_action(b)
@@ -500,6 +504,8 @@ fn act(app: &mut App, a: Act) {
                 app.authorize_standby();
             }
             Tog::Omen => app.toggle_omen(),
+            Tog::OmenGame => app.toggle_omen_game(),
+            Tog::OmenAuto => app.toggle_omen_auto(),
             Tog::OmenTap => app.toggle_omen_tap(),
             Tog::AutoCpu => app.toggle_auto_cpu(),
             Tog::Afterburner => app.toggle_companion(Tool::Afterburner),
@@ -653,7 +659,11 @@ fn view_of(a: &App) -> View {
         hotkeys_ok: a.hot_ok,
         auto_cpu: a.saved.auto_cpu,
         omen_games: a.saved.omen_games,
+        omen_only: a.saved.omen_only.as_ref().map(|only| only.iter().cloned().collect::<Vec<_>>().join(", ")),
+        omen_this: selected.is_some_and(|g| a.saved.use_omen_for(g)),
         omen_tap: a.saved.omen_tap,
+        omen_auto: a.saved.omen_auto,
+        omen_why: if a.saved.omen_auto { a.omen.why().into() } else { String::new() },
         omen_game: a.omen.game.clone(),
         omen_note: a.omen.note.clone(),
         omen_last: a.omen.last.clone(),
@@ -708,6 +718,11 @@ fn view_of(a: &App) -> View {
         } else {
             String::new()
         },
+        suggest: match selected {
+            Some(g) if a.ui.page() == Page::Tuning => a.suggestion(g),
+            _ => Default::default(),
+        },
+        nvidia: selected.and_then(|g| a.setup.nvidia.get(g).copied()),
         review: if a.ui.page() == Page::Review {
             crate::policy::tuning::review(&a.reports, selected.map(|s| s.as_str()).unwrap_or(""), crate::win::sys::utc_offset_min())
         } else {
@@ -723,18 +738,23 @@ fn view_of(a: &App) -> View {
 fn tool_off(a: &App) -> [String; 3] {
     let game = a.tools.game().to_string();
     let global = a.saved.game_tools();
+    let mut off: [String; 3] = Default::default();
+    let msi = Tool::Afterburner.i();
+    let tools = a.active_preferences(&game).tools;
+    if global[msi] && a.tools.msi_idle && (game.is_empty() || tools == 0) {
+        off[msi] = "Not needed: it has no GPU settings to apply.".into();
+    }
     if game.is_empty() {
-        return Default::default();
+        return off;
     }
     let planned = a.planned_tools(&game);
     let policy = a.active_preferences(&game).label(crate::policy::tuning::Key::Tools);
-    crate::policy::game_tools::START.map(|t| {
-        if global[t.i()] && !planned[t.i()] {
-            format!("Off for {game}: Companion policy is {policy}.")
-        } else {
-            String::new()
+    for t in crate::policy::game_tools::START {
+        if global[t.i()] && !planned[t.i()] && off[t.i()].is_empty() {
+            off[t.i()] = format!("Off for {game}: Companion policy is {policy}.");
         }
-    })
+    }
+    off
 }
 
 /// The Health page for the selected game, else the game of the last session; worked out only

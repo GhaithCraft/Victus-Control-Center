@@ -16,6 +16,33 @@ pub const START: [Tool; 3] = [Hwinfo, Rtss, Afterburner];
 pub const STOP: [Tool; 3] = [Afterburner, Rtss, Hwinfo];
 pub type Flags = [bool; 3];
 
+/// Whether Afterburner would do anything by itself with these settings files: apply GPU values
+/// at its start, switch profiles, run its fan curve, draw an overlay, log, or answer a hotkey.
+/// Saved profiles that nothing loads do not count.
+pub fn afterburner_useful<'a>(files: impl IntoIterator<Item = &'a str>) -> bool {
+    files.into_iter().any(|text| {
+        let mut startup = false;
+        text.lines().any(|line| {
+            let line = line.trim();
+            if line.starts_with('[') {
+                startup = line.eq_ignore_ascii_case("[Startup]");
+                return false;
+            }
+            let Some((key, value)) = line.split_once('=') else { return false };
+            let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
+            let set = value.trim_end_matches(['h', 'H']).chars().any(|c| c != '0');
+            if startup {
+                return key != "format" && set;
+            }
+            match key.as_str() {
+                "profile2d" | "profile3d" => value.parse::<i32>().is_ok_and(|n| n >= 0),
+                "swautofancontrol" | "enablelog" | "showosdtime" | "showinosd" => set,
+                _ => key.ends_with("hotkey") && set,
+            }
+        })
+    })
+}
+
 impl Tool {
     pub const fn i(self) -> usize {
         self as usize

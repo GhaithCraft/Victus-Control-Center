@@ -48,17 +48,23 @@ pub(super) fn draw(p: &mut P, view: &View) {
         "Read only"
     } else {
         match c.options.mode {
-            Mode::Observe => "Recommendations only. Existing V14 rules stay active.",
+            Mode::Observe => "Recording only. Your game settings still apply.",
             Mode::Managed => "Smart control on AC. Manual changes take priority.",
-            Mode::Legacy => "V15 monitoring is off. Existing V14 rules stay active.",
+            Mode::Legacy => "Recording is off. Your game settings still apply.",
             Mode::Safe => "Automatic profiles, workload controls and new monitoring are off.",
         }
     };
-    label(p, X0 + 5., 670., CW - 10., foot, 12., if c.note.is_empty() { MUTED } else { WARM });
+    // The modes explain themselves on the first tab.
+    let y = match c.tab {
+        1..=3 => 670.,
+        _ if c.note.is_empty() && !c.readonly => return,
+        _ => 693.,
+    };
+    label(p, X0 + 5., y, CW - 10., foot, 12., if c.note.is_empty() { MUTED } else { WARM });
 }
 fn activity(p: &mut P, c: &Panel) {
     let s = &c.latest;
-    p.card(rect(X0, 136., CW, 117.), "NOW");
+    p.card(rect(X0, 126., CW, 100.), "NOW");
     let state = if !c.options.collecting() {
         "Monitoring off"
     } else if c.stale {
@@ -66,20 +72,26 @@ fn activity(p: &mut P, c: &Panel) {
     } else {
         s.task.label()
     };
-    data(p, 256., 172., 237., "Main task", state, TEXT);
+    data(p, 256., 162., 237., "Main task", state, TEXT);
     data(
         p,
         499.,
-        172.,
+        162.,
         267.,
         "Other activity",
-        if s.game.is_none() && s.renderer.is_some() { "Render workload" } else { s.load.label() },
+        if c.stale || !c.options.collecting() {
+            "—"
+        } else if s.game.is_none() && s.renderer.is_some() {
+            "Render workload"
+        } else {
+            s.load.label()
+        },
         if s.load.external() { WARM } else { ACCENT },
     );
     data(
         p,
         776.,
-        172.,
+        162.,
         168.,
         "Power supply",
         match s.ac {
@@ -89,91 +101,94 @@ fn activity(p: &mut P, c: &Panel) {
         },
         TEXT,
     );
-    data(p, 960., 172., 155., "In this state", format!("{:02}:{:02}", c.elapsed / 60, c.elapsed % 60), TEXT);
-    p.card(rect(X0, 265., 443., 153.), "OTHER PROCESSES");
-    label(p, 256., 303., 58., "CPU", 12., MUTED);
-    label(p, 320., 303., 339., percent(s.cpu.as_ref(), false), 14., TEXT);
-    label(p, 256., 331., 58., "GPU", 12., MUTED);
-    label(p, 320., 331., 339., percent(s.gpu.as_ref(), true), 14., TEXT);
-    let line = if c.stale {
-        "Coverage incomplete".into()
-    } else if let Some(g) = &s.gpu {
-        format!("{}  ·  {}", g.engine, g.adapter)
-    } else {
-        s.game.as_ref().map(|x| x.name.clone()).unwrap_or_default()
-    };
-    label(p, 256., 369., 398., line, 11., MUTED);
-    p.card(rect(691., 265., 449., 153.), "LATEST CPU DECISION");
+    data(p, 960., 162., 155., "In this state", format!("{:02}:{:02}", c.elapsed / 60, c.elapsed % 60), TEXT);
+    p.card(rect(X0, 236., 443., 130.), "OTHER PROCESSES");
+    label(p, 256., 276., 58., "CPU", 12., MUTED);
+    label(p, 320., 276., 339., percent(s.cpu.as_ref(), false), 14., TEXT);
+    label(p, 256., 304., 58., "GPU", 12., MUTED);
+    label(p, 320., 304., 339., percent(s.gpu.as_ref(), true), 14., TEXT);
+    if c.stale {
+        label(p, 256., 334., 398., "Coverage incomplete", 11., MUTED);
+    }
+    p.card(rect(691., 236., 449., 130.), "LATEST CPU DECISION");
     if let Some(d) = &c.decision {
-        label(p, 711., 300., 401., &d.reason, 15., ACCENT);
+        label(p, 711., 270., 401., &d.reason, 15., ACCENT);
         for (i, (k, n)) in [("Proposed", d.proposed), ("Requested", d.requested), ("Last verified", d.verified.unwrap_or_default())]
             .into_iter()
             .enumerate()
         {
-            data(p, 711. + i as f32 * 137., 337., 132., k, mhz(n), TEXT);
+            data(p, 711. + i as f32 * 137., 306., 132., k, mhz(n), TEXT);
         }
     } else {
-        p.para(rect(711., 310., 397., 77.), "Decisions appear during an adaptive game session.", 13., MUTED);
+        p.para(rect(711., 274., 397., 77.), "Decisions appear during an adaptive game session.", 13., MUTED);
     }
     if c.readonly {
-        p.card(rect(X0, 430., CW, 220.), "OBSERVED WORKLOADS");
-        jobs(p, c, 475.);
+        p.card(rect(X0, 376., CW, 220.), "OBSERVED WORKLOADS");
+        jobs(p, c, 421.);
         p.para(
-            rect(256., 571., 850., 56.),
+            rect(256., 517., 850., 56.),
             "These durations describe detected activity. They do not measure render progress.",
             13.,
             MUTED,
         );
         return;
     }
-    p.card(rect(X0, 430., CW, 229.), "CONTROL MODE");
-    for (i, (mode, a)) in [(Mode::Observe, A::Observe), (Mode::Managed, A::Managed), (Mode::Legacy, A::Legacy), (Mode::Safe, A::Safe)]
-        .into_iter()
-        .enumerate()
+    controls(p, c);
+}
+/// The mode first, each with what it does. Below it, the options that only Smart control has.
+fn controls(p: &mut P, c: &Panel) {
+    use crate::policy::center::{Priority, BACKGROUND_FPS};
+    const LEFT: f32 = 256.;
+    const RIGHT: f32 = 700.;
+    let explain = |p: &mut P, x: f32, y: f32, s: &str, tint| p.para(rect(x, y, 420., 34.), s, 11.5, tint);
+    p.card(rect(X0, 376., CW, 314.), "CONTROL MODE");
+    for (i, (mode, a, does)) in [
+        (Mode::Managed, A::Managed, "Applies your game settings and adds the options below. Works on AC power."),
+        (Mode::Observe, A::Observe, "Applies your game settings. Only records what Smart control would do."),
+        (Mode::Legacy, A::Legacy, "Applies your game settings without recording activity."),
+        (Mode::Safe, A::Safe, "Turns off everything automatic, including sleep protection."),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        btn(p, 256. + i as f32 * 218., 472., 210., mode.label(), mode == c.options.mode, a);
+        let (x, on) = (LEFT + i as f32 * 218., mode == c.options.mode);
+        btn(p, x, 416., 210., mode.label(), on, a);
+        p.para(rect(x + 2., 457., 206., 46.), does, 11.5, if on { TEXT } else { MUTED });
+    }
+    p.fill(rect(LEFT, 508., 864., 1.), 0., LINE);
+    label(p, LEFT, 514., 420., "Smart control options", 12., ACCENT);
+    if c.options.collecting() {
+        let y = if c.options.managed() { 610. } else { 540. };
+        p.toggle(rect(RIGHT, y, 420., 28.), "A render is running now", c.marked, Act::Btn(Btn::Center(A::Mark)));
+        explain(p, RIGHT, y + 31., "Only if Victus did not notice it. A render is a video or 3D export, as in Blender.", MUTED);
     }
     if !c.options.managed() {
-        let note = match c.options.mode {
-            Mode::Observe => "Observe records recommendations. Existing CPU, RTSS and OMEN rules can still run. Choose Smart control to adjust workload priority and background FPS.",
-            Mode::Safe => "Safe mode pauses automatic profiles, smart monitoring and automatic sleep protection.",
-            _ => "V14 rules still apply. Choose Smart control for workload priority, background FPS and render sleep settings.",
-        };
-        p.para(rect(256., 539., 613., 92.), note, 13., BODY);
-        if c.options.collecting() {
-            btn(p, 910., 537., 210., if c.marked { "Clear render marker" } else { "Mark active render" }, c.marked, A::Mark);
-        }
+        explain(p, LEFT, 544., "Choose Smart control to limit the game in the background, stay awake during a render and set a priority.", BODY);
         return;
     }
-    btn(p, 256., 524., 210., c.options.priority.label(), false, A::Priority);
-    btn(
-        p,
-        474.,
-        524.,
-        210.,
-        if c.options.background_limit { "Background cap on" } else { "Background cap off" },
-        c.options.background_limit,
-        A::Background,
-    );
-    btn(
-        p,
-        692.,
-        524.,
-        210.,
-        if c.options.keep_render_awake { "Stay awake during render" } else { "Allow normal sleep" },
-        c.options.keep_render_awake,
-        A::Work,
-    );
-    btn(p, 910., 524., 210., if c.marked { "Clear render marker" } else { "Mark active render" }, c.marked, A::Mark);
-    use crate::policy::center::BACKGROUND_FPS;
+    p.toggle(rect(LEFT, 540., 420., 28.), "Lower FPS in the background", c.options.background_limit, Act::Btn(Btn::Center(A::Background)));
     let (msg, tone) = match (c.active, c.background_remaining_secs) {
         _ if c.note == "FPS recovery pending" => ("FPS recovery pending".into(), WARM),
         (Some(BACKGROUND_FPS), _) => ("Background limit active at 30 FPS. Returning to the game restores your session limit.".into(), COOL),
         (_, Some(0)) => ("Checking the game and RTSS before applying the background limit.".into(), BODY),
         (_, Some(left)) => (format!("Background limit in {:02}:{:02} · Return to the game to cancel.", left / 60, left % 60), ACCENT),
-        _ => ("After 5 minutes away, limit the game to 30 FPS until you return. Render priority can cap play at 60 FPS. Requires AC, Auto CPU and a verified RTSS profile.".into(), BODY),
+        _ => ("After 5 minutes away from the game, 30 FPS until you return. Needs Auto CPU and RTSS.".into(), MUTED),
     };
-    p.para(rect(256., 580., 858., 60.), msg, 12.5, tone);
+    let msg: String = msg;
+    explain(p, LEFT, 571., &msg, tone);
+    p.toggle(rect(RIGHT, 540., 420., 28.), "Stay awake during a render", c.options.keep_render_awake, Act::Btn(Btn::Center(A::Work)));
+    explain(p, RIGHT, 571., "Windows does not sleep while a render runs on AC power.", MUTED);
+    label(p, LEFT, 606., 420., "Priority while playing", 13., TEXT);
+    for (i, k) in [Priority::Game, Priority::Both, Priority::Render].into_iter().enumerate() {
+        let kind = if k == c.options.priority { Kind::Accent } else { Kind::Normal };
+        p.button(rect(LEFT + i as f32 * 142., 633., 136., 28.), k.label(), kind, Act::Btn(Btn::Center(A::Priority(k))));
+    }
+    let does = match c.options.priority {
+        Priority::Game => "No tests of a lower CPU speed while you play.",
+        Priority::Both => "Tests a lower CPU speed when play is smooth, to cut heat.",
+        Priority::Render => "Like Balance, and caps play at 60 FPS while a render runs.",
+    };
+    label(p, LEFT, 664., 424., does, 11.5, MUTED);
 }
 fn device(p: &mut P, c: &Panel) {
     p.card(rect(X0, 136., CW, 523.), "CONTROL AND VERIFICATION");

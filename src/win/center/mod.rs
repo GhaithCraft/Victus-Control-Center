@@ -389,7 +389,7 @@ impl App {
         }
         c.decisions.push_back(d);
     }
-    pub(super) fn decision(&mut self, x: &SensorSample, old: u32, next: u32, _reason: &str) {
+    pub(super) fn decision(&mut self, x: &SensorSample, old: u32, next: u32, reason: &str) {
         if !self.saved.center.collecting() {
             return;
         }
@@ -401,6 +401,8 @@ impl App {
         let ok = s.fresh(now);
         let why = if next < old && !lab.in_trial() {
             "Heat protection"
+        } else if reason == "heat-passed" {
+            "Heat passed"
         } else if !ok || !lab.eligible {
             if live.workload.external() {
                 "External workload"
@@ -545,7 +547,7 @@ impl App {
             Managed => next.mode = Mode::Managed,
             Legacy => next.mode = Mode::Legacy,
             Safe => next.mode = Mode::Safe,
-            Priority => next.priority = old.priority.next(),
+            Priority(p) => next.priority = p,
             Background => next.background_limit = !old.background_limit,
             Work => next.keep_render_awake = !old.keep_render_awake,
             Privacy => next.private_export_names = !old.private_export_names,
@@ -734,7 +736,13 @@ impl App {
         row(
             "OMEN",
             "HP",
-            if !self.omen.game.is_empty() { "Performance".into() } else { "Manual".into() },
+            if self.omen.requested() {
+                "Performance".into()
+            } else if self.omen.why().is_empty() {
+                "Manual".into()
+            } else {
+                "Balanced".into()
+            },
             if verified { v } else { "Unconfirmed".into() },
             verified,
             verified,

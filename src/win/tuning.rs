@@ -120,6 +120,38 @@ impl App {
             self.sync_tool_settings();
         }
     }
+    /// The game's settings for play. Frames that NVIDIA App stops are no reason for more CPU speed
+    /// or OMEN Performance, so its stricter limit becomes the goal.
+    pub(super) fn play_prefs(&self, game: &str) -> Preferences {
+        let mut p = self.saved.prefs(game);
+        if let Some(f) = self.setup.nvidia.get(game).and_then(|n| n.fps).filter(|_| p.multiple() == 1) {
+            p.fps = p.fps.min(f);
+        }
+        p
+    }
+    pub(super) fn suggestion(&self, game: &str) -> crate::policy::suggest::Verdict {
+        crate::policy::suggest::suggest(&self.reports, game, self.saved.prefs(game), self.setup.nvidia.get(game).copied())
+    }
+    /// The last game played, when its goal has a better one.
+    pub(super) fn better_goal(&self) -> Option<String> {
+        use crate::policy::suggest::Verdict;
+        let g = &self.reports.last()?.game;
+        let p = self.saved.prefs(g);
+        let found = self.saved.rtss_games && !p.monitor_only && matches!(self.suggestion(g), Verdict::Set { .. });
+        (found && self.sorted_games().contains(g)).then(|| g.clone())
+    }
+    /// The goal suggested for the selected game, saved like a pick from the list.
+    pub(super) fn apply_suggestion(&mut self) {
+        use crate::policy::suggest::Verdict;
+        let Some(game) = self.selected_game.and_then(|id| self.sorted_games().get(id).cloned()) else {
+            return;
+        };
+        let mut p = self.saved.prefs(&game);
+        let Verdict::Set { fps, why } = self.suggestion(&game) else { return };
+        logf!("Suggestion applied: {game} · {} to {fps} FPS · {why}", p.fps);
+        p.fps = fps;
+        self.tuning_pick(Key::Goal, p.index(Key::Goal));
+    }
     pub(super) fn restore_limit(&mut self) {
         if !self.undo_scene_limit() {
             self.tune.pending = true;
@@ -144,7 +176,11 @@ impl App {
     }
     pub(super) fn planned_tools(&self, name: &str) -> Flags {
         let fallback = self.tune.fallback && (self.tune.game == name || name.is_empty());
-        self.active_preferences(name).flags(self.saved.game_tools(), fallback)
+        let prefs = self.active_preferences(name);
+        let mut flags = prefs.flags(self.saved.game_tools(), fallback);
+        // Eco + MSI names Afterburner for this game, so it starts whatever its settings are.
+        flags[Tool::Afterburner.i()] &= prefs.tools == 3 || !self.tools.msi_idle;
+        flags
     }
     /// Called before issuing close requests or starting a different game.
     pub(super) fn sync_limit(&mut self, name: &str, enabled: Flags, ending: bool) {
@@ -166,7 +202,10 @@ impl App {
         if name != self.tune.game {
             self.tune.game = name.into();
             self.tune.status_game = name.into();
-            self.tune.prefs = self.saved.prefs(name);
+            self.tune.prefs = self.play_prefs(name);
+            if self.tune.prefs.fps < self.saved.prefs(name).fps {
+                logf!("FPS control: {name} follows NVIDIA App's limit of {} FPS.", self.tune.prefs.fps);
+            }
             self.tune.missing = 0;
             self.tune.fallback = false;
         } else if self.tune.status != WAIT_FOR_RTSS || !enabled[Tool::Rtss.i()] || !self.tools.rtss_ready() {
@@ -215,7 +254,7 @@ impl App {
             display: mode(),
             driver,
             plan: "Balanced AC".into(),
-            omen: if self.saved.use_omen_for(game) { self.omen.session_label() } else { String::new() },
+            omen: self.omen_label(game),
             cpu,
             limit,
             mixed: false,
@@ -282,10 +321,12 @@ impl App {
         if let Some(live) = &mut self.tune.live {
             let now = mono_ms();
             live.workload = self.center.input(now);
+            live.rival = self.center.latest.rival();
             if sample.temp.is_finite() && sample.temp > 0. {
                 self.center.last_sensor = now;
             }
-            live.observe_focus(sample, game, cap, in_front(&self.tune.pids));
+            let focus = in_front(&self.tune.pids);
+            live.observe_focus(sample, game, cap, focus);
             if !self.tune.fallback && live.ctx.prefs.tools != 0 && live.ctx.prefs.polls_only && live.ctx.prefs.monitor_only {
                 if sample.game_fps(game).is_some() {
                     self.tune.missing = 0;
@@ -297,6 +338,7 @@ impl App {
                     logf!("Eco: enabling RTSS fallback after six missing game FPS readings.");
                 }
             }
+            self.omen_measure(game, sample, focus);
         }
     }
     pub(super) fn write_review(&self, game: &str) {
@@ -304,6 +346,9 @@ impl App {
         if let Err(e) = crate::store::write_atomic(&root().join("last-session.txt"), v.text(game).as_bytes()) {
             logf!("Session text could not be saved ({e})");
         }
-        logf!("Session review: {} | {} | {} | {} | {}", v.frames, v.hitches, v.memory, v.vs, v.advice);
+        if let crate::policy::suggest::Verdict::Set { fps, why } = self.suggestion(game) {
+            logf!("Suggestion for {game}: {fps} FPS. {why}");
+        }
+        logf!("Session review: {} | {} | {} | {} | {}", v.frames, v.hitches, v.memory, v.vs, v.advice.replace('\n', " "));
     }
 }

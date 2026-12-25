@@ -236,7 +236,11 @@ pub fn role(name: &str, id: &str) -> Option<Role> {
             "manualfanmode" | "fanmanual" | "thermalmanual" => Some(Fan(Setting::Manual)),
             "autofanmode" | "fanauto" | "thermalauto" => Some(Fan(Setting::Auto)),
             "maxfanmode" | "fanmax" | "thermalmax" => Some(Fan(Setting::Max)),
-            "dynamicfancurve" | "dynamicfancurvecheckbox" | "fancurvecheckbox" => Some(Curve),
+            // Gaming Hub 1101.2612 publishes this checkbox without a name.
+            "dynamicfancurve"
+            | "dynamicfancurvecheckbox"
+            | "fancurvecheckbox"
+            | "performancecontrolthermalfancurvecheckbox" => Some(Curve),
             "powermode" | "powermodetitle" => Some(Power),
             "balancedmode" | "balancedbutton" | "powermodebalanced" => Some(Tile(Balanced)),
             "performancemode" | "performancebutton" | "powermodeperformance" => Some(Tile(Performance)),
@@ -319,6 +323,8 @@ pub fn selection(states: [Option<bool>; 3]) -> Option<Mode> {
 /// starts the observation timer. Only fresh, concordant readings count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
+    /// A key press on the hidden desktop.
+    Key,
     Invoke,
     Select,
     Toggle,

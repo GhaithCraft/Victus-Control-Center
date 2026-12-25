@@ -1,6 +1,6 @@
 # Detailed guide
 
-How each part of Victus Control Center 15.2.2 works, and the rules it follows. For a short
+How each part of Victus Control Center 15.7.1 works, and the rules it follows. For a short
 overview read the [README](../README.md); for what changed in each version read the
 [changelog](../CHANGELOG.md). An [Arabic guide](GUIDE-AR.md) covers the everyday steps.
 
@@ -190,7 +190,7 @@ where the balance lies, from your own sessions:
   temperature where the battery reports it, and its capacity over the months.
 
 After a session, what is worth a look also comes as a notification without sound, once until
-it clears: the cooling warming per watt, the GPU slowing from heat, nearly full video memory,
+it clears: the cooling warming per watt, the GPU slowing from heat, hitches at full video memory or while one program was busy,
 a wide hot spot gap, or CPU throttling. Never during a game.
 
 The page suggests and never applies. A profile's cap is changed only by you, in Game
@@ -232,6 +232,27 @@ the laptop to Hybrid graphics, Game Mode off. The System page tells you when tha
 - The **Events** page shows everything the app did (`events.log`).
 - The installer updates in place, and closes a running copy for you. Uninstalling keeps
   your settings and logs.
+
+## Suggested FPS goals
+
+**Game tuning** compares a game's goal with its last three sessions of at least 24 readings of
+play, and needs 60 readings in total. It leaves out sessions whose conditions changed, whose FPS
+counters disagree, or whose frame generation or graphics labels differ from the present ones.
+
+- **Goal met in at least half of play:** the goal stays, and the page shows the share.
+- **Graphics card full in at least half of play:** the suggested goal is the highest one the game
+  holds in three quarters of those readings.
+- **FPS steady below the goal, with a third of play under 90% GPU load:** a limit in the game is
+  likely, and the suggested goal matches it.
+
+Victus also reads the driver profile that **NVIDIA App** uses for each listed game, or the global
+one: Max Frame Rate, VSync and power mode. It reads them about a minute after it starts, with every
+setup check, and when you open Game tuning, but not while a listed game runs. If Max Frame Rate is
+below the goal, Victus uses it as the goal of the session and suggests a matching one. Other NVIDIA
+settings, such as Smooth Motion and DLSS overrides, are not read.
+
+The button saves the goal for the next session. Victus never changes it, or a game's own graphics
+settings, by itself. It does not suggest higher goals, or goals with a base FPS factor.
 
 ## CPU strategies
 
@@ -298,6 +319,11 @@ for Victus at installation and switch off independent startup in each helper.
    can end a managed process that remains hidden for four seconds after the request.
    This is off by default. Unsaved changes can be lost. HWiNFO only gets a normal
    close request, repeated up to four times if it does not exit. If Victus crashes, earlier processes are treated as already open.
+
+Victus starts Afterburner only if its own settings files give it something to do: values applied
+at its start, an automatic 2D or 3D profile, its fan curve, a hotkey, an overlay or a log. A saved
+profile that nothing loads does not count. The files are read again when a game starts. If they
+cannot be read, Afterburner starts. **Eco + MSI** in Game tuning starts it for that game regardless.
 
 Victus never selects, changes or restores an Afterburner profile. Afterburner may
 apply its own saved settings. Exiting it does not guarantee a GPU reset. The RTSS
@@ -401,6 +427,11 @@ Older data can contribute aggregate comparisons when context matches. It cannot 
   more, or a throttle flag can prompt a faster cut. The original safety checks
   and the configured minimum still apply. These thresholds guide the CPU cap
   and do not guarantee a particular temperature.
+- A heat cut is handed back only when speed could help: of the last 24 readings of play, at least
+  three missed the goal with GPU load under 95%, or had hitches. Without FPS it is always handed
+  back. It returns 100 MHz at a time, up to the cap before it: after two calm minutes
+  for a spike, five for sustained heat. The 20-second average must be below the target and the
+  game in front. Heat within five minutes of a return doubles the wait, up to 15 minutes.
 - Comparisons pair adjacent caps in the same session, FPS and low sources,
   5 W GPU power groups and ten-point load groups. A candidate needs at least
   60 matched samples in two runs. At least 90% of the paired weight must
@@ -450,17 +481,42 @@ Performance Control** page, including Power Mode and Thermal Control. The illust
    Balanced with Auto. A pass requires two readings of each combination.
    Starting in Performance prompts a second test from Balanced. A failed
    request keeps its explanation even after Balanced has been confirmed.
-3. Enable **Switch OMEN with games**. The first listed game on AC requests
-   Performance with the saved curve. The first successful process scan with no listed games requests
+3. For some games only, open **My games > Game tuning**, choose the game and enable
+   **OMEN Performance and fan curve**. For every listed game, enable
+   **Switch OMEN with games** here. The first listed game on AC requests
+   Performance with the saved curve, by default only when it needs it (see below). The first successful process scan with no listed games requests
    Balanced with Auto independently of the delay for other tools. The regular scan runs
    about every five seconds. A second open game keeps Performance active.
    Unplugging, disabling the rule during a managed game, or using Exit completely
-   also requests Balanced with Auto. The rule works when Auto CPU is off.
+   also requests Balanced with Auto. The rule works when Auto CPU is off, unless it is automatic.
 4. If a selection is unconfirmed, open the HP app on the page shown above,
    dismiss any setup prompt and try again. **Sync now** repeats the pending
    action. Events records which controls were found and how the mode was read.
    A pending Balanced request is tried again once after a short delay, on
    charger reconnection or at the next start. Leave the recovery marker in place.
+
+### Only when the game needs it
+
+This switch is on by default and applies to the games you allow OMEN for. Victus decides from
+readings of play in front, about one every five seconds, so it needs Auto CPU, HWiNFO and the
+game's FPS. Without them OMEN stays in Balanced, or returns to it after three minutes. Hitches
+while another program was busy are not counted.
+
+- **Start.** Over two minutes, the GPU was at 90% load or more, at its power limit and below 95%
+  of the FPS goal in at least half of the readings, with averages up to 78 °C (GPU) and 85 °C (CPU).
+- **Keep.** After five minutes of play the game must reach its FPS goal, or the GPU must draw 4 W
+  more with its clock and the FPS both at least 3% above the Balanced play just before. A session
+  that starts in Performance is not compared by FPS, because the scenes differ.
+- **Stop.** It is not faster, it averages over 83 °C (GPU) or 90 °C (CPU) for two minutes, or it
+  stayed within the Balanced power for nine of ten readings over ten minutes. It also stops when
+  the last five minutes hold over 1.5 times the hitches of Balanced plus five, or three throttled
+  CPU readings and twice the Balanced share. Hitches need RTSS frames in **Frame detail**.
+
+The answer is kept per game and FPS goal. Where Performance helped, the next session starts with
+it. Where it did not, or ran hot, the game is measured again after a week. A session starts
+Performance twice at most. A session that switches during play is left out of comparisons.
+The reason for the present mode is under OMEN status and in Events. Switch the option off to hold
+Performance for the whole game.
 
 **Allow mouse clicks in OMEN** uses the same saved permission as the old visible tap.
 It is off on new installations. Enable it for a hands-free test from Balanced with
@@ -476,6 +532,14 @@ Events shows the dispatch method. **Check mode** never uses desktop clicks.
 
 The status chip on this page follows **Switch OMEN with games**. Auto CPU is
 a separate setting. Neither OMEN switch changes a saved game FPS target.
+
+Without mouse clicks, and always with **Quiet start** when a game starts or ends, Victus runs
+OMEN on a separate Windows desktop that is never shown. It opens Performance Control through
+HP's own link, presses the buttons there and closes OMEN. It then opens a second, new OMEN
+the same way to read the mode HP stored. This takes about 25 seconds. OMEN allows one
+instance, so an open OMEN window is closed first. If you open OMEN during those seconds, it
+closes too; open it again afterwards. HP's background service keeps the mode and the fan
+curve running without the window. If the worker stops early, Windows ends the hidden OMEN.
 
 HP's installed app must expose its controls to Windows UI Automation or match
 the supported three-tile layout. The application can become visible during a

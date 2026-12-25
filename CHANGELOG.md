@@ -3,6 +3,99 @@
 Every version of Victus Control Center, newest first. Each one installs over the one
 before it, keeping settings, game library and logs.
 
+## 15.7.1 • Control modes that explain themselves
+
+- Activity shows the control modes from the most automatic to off, each with what it does. "V14
+  mode" is now called **Basic**: your game settings apply and nothing is recorded.
+- The options of Smart control have their own section with switches and one line each. The three
+  priorities are separate buttons instead of one button that changed on every press.
+
+## 15.7.0 • Suggested FPS goals
+
+- Game tuning suggests a better FPS goal from the game's own sessions, says why, and sets it with
+  one button. Two reasons count: a full graphics card that cannot hold the goal, and a limit
+  inside the game. Otherwise the page says how often the goal was met.
+- Victus reads what NVIDIA App sets for each listed game: Max Frame Rate, forced VSync and maximum
+  performance. The stricter FPS limit wins, so Victus does not add CPU speed or OMEN Performance
+  for frames that NVIDIA stops. It reads between games and never changes NVIDIA's settings.
+- After a game with a better goal, Home points to it. Nothing changes until you press the button.
+
+## 15.6.3 • Rules that agree with each other
+
+- Automatic OMEN returns to Balanced after three minutes without readings, and does not start
+  from memory while Auto CPU is off. It could hold Performance with nothing watching the heat.
+- Hitches while another program was busy no longer count against Performance.
+- Texts match the rules: the Balanced and Efficiency hints when Activity gives the game priority,
+  the review note after an automatic switch, and the tools listed as starting with games.
+
+## 15.6.2 • Nothing extra while the goal is met
+
+- CPU speed taken by heat returns only if more of it could help: frames below the goal with GPU
+  load to spare, or hitches. Since 15.5.0 it also returned while the game met its goal.
+- A session that starts in Performance from memory returns to Balanced after five minutes if the
+  game meets its goal within the Balanced power. Before, that took ten.
+- Automatic OMEN starts Performance below 95% of the goal instead of 97%, and at most twice a
+  session.
+
+## 15.6.1 • Performance must be faster and as smooth
+
+- Automatic OMEN compares five minutes in Performance with the play before it. It stays only if
+  the game reaches its FPS goal, or if GPU power, clock and FPS all rise, the last two by 3%.
+- Return to Balanced when hitches increase or the CPU starts to throttle, also later in the
+  session. Before, 4 W more GPU power was enough to stay.
+
+## 15.6.0 • OMEN Performance and Afterburner only when they help
+
+- **Only when the game needs it**, on the OMEN page, decides Performance from the game's readings.
+  It starts when the GPU sits at its power limit below your FPS goal for two minutes and is cool
+  enough. It stays while the GPU really draws more power. It returns to Balanced when that adds
+  nothing, when Balanced would do for ten minutes, or when the GPU or CPU runs hot.
+- Remember the answer per game and FPS goal. A game it helped starts in Performance next time. A
+  game it did not help is measured again after a week. This is on by default for the games
+  you allow OMEN for; switch it off to keep Performance for the whole game as before.
+- Do not start MSI Afterburner when its own settings give it nothing to do: no values applied at
+  its start, no automatic profile or fan curve, no hotkey, overlay or log. **Eco + MSI** still
+  starts it for one game.
+
+## 15.5.0 • Speed comes back after a heat spike
+
+- Hand back the CPU speed a heat spike took. The cap used to stay down for the rest of the
+  session whenever the OMEN mode was unconfirmed or another program was busy. It now returns
+  100 MHz after two calm minutes, or five after sustained heat. If the heat comes back within
+  five minutes, the wait doubles, up to 15 minutes. Every heat cut works as before.
+- Name the program that was busy when hitches came at least twice as often as in solo play.
+- Suggest lower Textures only when hitches gather at full video memory. Full memory alone no
+  longer sends a notice.
+- Show each session suggestion on its own line, in Arabic too.
+- Read a page file setting that Windows keeps as plain text. It was shown as "None".
+- Setup warns before it replaces a newer version. Enter does not confirm it.
+
+## 15.4.0 • OMEN switches out of sight
+
+- Victus runs OMEN on a hidden Windows desktop for the seconds a switch takes, then closes it.
+  Nothing appears on screen or in the taskbar, and the game keeps the keyboard. OMEN no longer
+  has to be open. If its window is open, Victus closes it first.
+- Really switch to Performance. Without mouse clicks, earlier versions only recolored the tile
+  inside OMEN: the fans changed, the power mode did not, and Victus reported success. It now
+  presses the real button.
+- Confirm the result in a second, new OMEN window, which loads the mode HP stored.
+- **Allow mouse clicks in OMEN** still uses the visible window, for manual tests and for games
+  when Quiet start is off.
+
+## 15.3.1 • OMEN opens by itself
+
+- With Quiet start, open OMEN on Performance Control behind the game. Replaced by 15.4.0.
+
+## 15.3.0 • OMEN Performance for the games you choose
+
+- **Game tuning** has a new switch per game, **OMEN Performance and fan curve**. Victus switches
+  OMEN to Performance with your fan curve for those games only, then back to Balanced with Auto
+  fans. Earlier settings keep switching for every listed game until you take one out.
+- Confirm the fan curve in Gaming Hub 1101.2612 again. HP renamed its checkbox, so Victus could
+  not read it and returned to Balanced during the game.
+- With Quiet start, OMEN has to be open on Performance Control and not minimized. It can stay
+  behind the game. This Gaming Hub version no longer opens that page from background controls.
+
 ## 15.2.2 • HWiNFO closes reliably
 
 - Ask HWiNFO to close again when it ignores the first request, up to four times, four seconds

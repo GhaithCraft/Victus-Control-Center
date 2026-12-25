@@ -86,6 +86,19 @@ pub struct Baseline {
 }
 
 impl Baseline {
+    /// Before 15.5.0 a page file list kept as plain text was saved as "None". Takes over what
+    /// Windows reports now; true if it changed something.
+    pub fn correct_page_file(&mut self, facts: &[Fact]) -> bool {
+        const KEY: &str = "windows.pagefile";
+        let now = facts.iter().find(|f| f.key == KEY).and_then(|f| f.compared.as_ref());
+        match (self.facts.get_mut(KEY), now) {
+            (Some(old), Some(now)) if old == "None" && now != "None" => {
+                *old = now.clone();
+                true
+            }
+            _ => false,
+        }
+    }
     /// Your setup as it is now: every compared fact that could be read.
     pub fn from_facts(facts: &[Fact], saved: &str) -> Baseline {
         let facts = facts.iter().filter(|f| f.shown.is_ok()).filter_map(|f| f.compared.clone().map(|c| (f.key.to_string(), c))).collect();
@@ -416,6 +429,16 @@ mod tests {
             Fact::info("battery", "Battery", battery(83_000, 58_200, 312)),
             Fact::same("gpu.driver", "NVIDIA driver", Err("the NVIDIA driver library was not found".into())),
         ]
+    }
+
+    #[test]
+    fn a_page_file_saved_wrongly_is_corrected_once() {
+        let fact = |v: &str| [Fact::same("windows.pagefile", "Page file", Ok(v.into()))];
+        let mut b = Baseline::from_facts(&fact("None"), "23/12 20:09");
+        assert!(!b.correct_page_file(&fact("None")) && !b.correct_page_file(&[]));
+        assert!(b.correct_page_file(&fact("System managed (all drives)")));
+        assert_eq!(status(&fact("System managed (all drives)")[0], &b), Status::Same);
+        assert!(!b.correct_page_file(&fact("4096 to 8192 MB on C:")));
     }
 
     #[test]

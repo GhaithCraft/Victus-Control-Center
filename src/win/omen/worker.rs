@@ -48,9 +48,9 @@ pub fn result(code: i32) -> Result<Mode, &'static str> {
         10 => Ok(Mode::Eco),
         11 | MOUSE_BALANCED => Ok(Mode::Balanced),
         12 | ALREADY_ON | MOUSE_PERFORMANCE => Ok(Mode::Performance),
-        quiet::WINDOW => Err("Quiet mode needs an open OMEN window. Open Performance Control and select Sync now."),
+        quiet::WINDOW => Err("OMEN closed or changed while Victus was using it. Select Sync now."),
         quiet::CONTROLS => {
-            Err("Quiet mode could not verify the background controls. Open Performance Control and select Sync now.")
+            Err("The OMEN mode is not confirmed. Check Performance Control, then select Sync now.")
         }
         CONFLICT => Err("The control and tile disagree. Check Performance Control."),
         CHANGED => Err("OMEN changed modes again. Check its automatic rules."),
@@ -90,16 +90,11 @@ fn worker(t: Task, allow_mouse: bool) -> Result<(Mode, Option<Route>), i32> {
     );
     let first = Hub::find();
     let minimize = first.as_ref().is_none_or(|w| w.minimized());
-    if let Some(w) = &first {
-        if w.minimized() {
-            w.restore();
-            wait(450)
-        }
-    } else {
-        if !hub::launch() {
+    if !first.as_ref().is_some_and(|w| !w.minimized() && quiet::on_page(w)) {
+        if !hub::open_page() {
             return Err(NA);
         }
-        logf!("OMEN: launched HP Gaming Hub via its registered Windows application ID.");
+        logf!("OMEN: opened Performance Control with HP's own link.");
         wait(650)
     }
     let mut used = None;
@@ -486,9 +481,8 @@ pub(super) fn run(task: Task, access: Access) -> i32 {
         let com = CoInitializeEx(null_mut(), COINIT_MULTITHREADED as u32);
         let r = if com >= 0 {
             let res = match access {
-                Access::Quiet => quiet::run(task),
                 Access::VisibleTap => worker(task, task != Task::Check),
-                Access::Normal => worker(task, false),
+                Access::Quiet | Access::Normal => quiet::run(task),
             };
             CoUninitialize();
             res

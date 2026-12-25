@@ -1112,8 +1112,11 @@ pub fn alerts(reports: &[Report], game: &str, offset_min: i32) -> Vec<Alert> {
         }
     }
     if let Some(a) = &last.insights {
-        if a.vram.warn() {
-            add("vram", format!("Video memory pressure. {}", a.vram.text()));
+        if a.vram.linked(a.frames.matched) {
+            add("vram", super::tuning::LOWER_TEXTURES.into());
+        }
+        if let Some(s) = a.center.as_ref().and_then(|c| c.impact.culprit_text()) {
+            add("program", s);
         }
         if a.disagreement() {
             add(

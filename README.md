@@ -8,7 +8,7 @@ Guard* and works in Arabic and English.
 
 **[العربية](README.ar.md)** · [Download](https://github.com/GhaithCraft/Victus-Control-Center/releases) · [Detailed guide](docs/GUIDE.md) · [Changelog](CHANGELOG.md)
 
-![Version 15.2.2](https://img.shields.io/badge/version-15.2.2-22e3ff)
+![Version 15.7.1](https://img.shields.io/badge/version-15.7.1-22e3ff)
 ![Windows 10 and 11, 64-bit](https://img.shields.io/badge/Windows-10%20%7C%2011%20(64--bit)-0078D6)
 ![Written in Rust](https://img.shields.io/badge/written%20in-Rust-b7410e)
 ![Arabic and English](https://img.shields.io/badge/languages-Arabic%20%7C%20English-ff3da5)
@@ -66,8 +66,9 @@ Closing and hiding the tools, and the frame limit, need Windows to elevate your 
 
 - It tells play in the foreground from play in the background, and shows which other programs
   load the CPU and GPU.
-- **Observe** only records suggestions; your existing rules keep running. **Smart control**
-  acts on them, if you choose it. **Safe mode** stops the automation.
+- Four control modes. **Smart control** applies your game settings and adds a background FPS limit,
+  render and priority options. **Observe** applies your settings and only records what Smart control
+  would do. **Basic** applies them without recording. **Safe mode** turns everything automatic off.
 
 ![Smart center](docs/images/center.png)
 
@@ -88,7 +89,7 @@ Closing and hiding the tools, and the frame limit, need Windows to elevate your 
 - **System**: 15 facts such as refresh rate, Resizable BAR and Game Mode. You are told once
   when one changes; nothing is changed back.
 - **OMEN Gaming Hub** (experimental, off by default): asks HP's app for Performance with your
-  fan curve during a game, and Balanced after it.
+  fan curve while a game needs it, and Balanced otherwise.
 
 | Sensors and tools | System |
 |---|---|
@@ -104,7 +105,7 @@ More pages: [CPU power](docs/images/cpu-power.png) · [Game tuning](docs/images/
 
 ## Install
 
-1. Download `VictusPointerGuardV15_2_2_Setup.exe` from
+1. Download `VictusPointerGuardV15_7_1_Setup.exe` from
    [Releases](https://github.com/GhaithCraft/Victus-Control-Center/releases).
 2. Compare its SHA-256 with `SHA256SUMS.txt`. The installer is not signed, so Windows may warn
    about an unknown publisher.

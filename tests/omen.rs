@@ -23,6 +23,32 @@ fn upgrade_defaults_off_and_keeps_profiles() {
     assert_eq!(again.prefs("rdr2.exe").fps, 120);
 }
 #[test]
+fn each_game_chooses_its_own_omen_switch() {
+    let listed: Vec<String> = ["farcry5.exe", "ghostoftsushima.exe", "rdr2.exe"].map(String::from).into();
+    let on = |s: &Settings| listed.iter().map(|g| s.use_omen_for(g)).collect::<Vec<_>>();
+    // From off, the first choice turns switching on for that game alone.
+    let mut s = Settings::default();
+    s.toggle_omen_for("ghostoftsushima.exe", &listed);
+    assert_eq!(on(&s), [false, true, false]);
+    let mut s = Settings::load(Some(&s.to_json()));
+    assert!(!s.use_omen_for("added-later.exe"));
+    s.toggle_omen_for("rdr2.exe", &listed);
+    assert_eq!(on(&s), [false, true, true]);
+    // The main switch off keeps the choice for the next time.
+    s.omen_games = false;
+    assert_eq!(on(&s), [false; 3]);
+    s.omen_games = true;
+    assert_eq!(on(&s), [false, true, true]);
+    s.toggle_omen_for("rdr2.exe", &listed);
+    s.toggle_omen_for("ghostoftsushima.exe", &listed);
+    assert!(!s.omen_games && s.omen_only.is_none());
+    // Settings of earlier versions: every listed game, until one is taken out.
+    let mut s = Settings::load(Some(r#"{"OMENWithGames":true}"#));
+    assert_eq!(on(&s), [true; 3]);
+    s.toggle_omen_for("rdr2.exe", &listed);
+    assert_eq!(on(&s), [true, true, false]);
+}
+#[test]
 fn never_controls_an_idle_unowned_hub() {
     for (enabled, playing, ac) in [
         (false, true, true),
@@ -623,4 +649,30 @@ fn blocked_navigation_can_recover_if_focus_becomes_available() {
     let mut blocked = MouseWait::default();
     assert!(blocked.waiting(26_523));
     assert!(!blocked.waiting(30_000));
+}
+
+/// The controls of Gaming Hub 1101.2612.3.0, as read on a Victus 16 on 2026-12-24.
+#[test]
+fn unnamed_fan_curve_checkbox_is_found_by_its_id() {
+    use victus::policy::omen_fans::{Anchor, Fan, Group};
+    let mut nodes: Vec<Node> = Vec::new();
+    for (name, id, x, y, w, h) in [
+        ("Power Mode", "PerformancecontrolPower", 494, 153, 115, 28),
+        ("ECO", "PerformancecontrolPowerEcoButton", 796, 201, 206, 110),
+        ("Balanced", "PerformancecontrolPowerBalancedButton", 1032, 201, 206, 110),
+        ("Performance", "PerformancecontrolPowerPerformanceButton", 1267, 201, 206, 110),
+        ("MAX", "PerformancecontrolThermalMaxButton", 1051, 471, 51, 17),
+        ("AUTO", "PerformancecontrolThermalAutoButton", 1104, 471, 51, 17),
+        ("MANUAL", "PerformancecontrolThermalManualButton", 1158, 471, 61, 17),
+        ("", "PerformancecontrolThermalFancurveCheckbox", 842, 613, 14, 15),
+        ("Reset to default", "PerformancecontrolThermalFancurveResetButton", 885, 738, 149, 37),
+    ] {
+        if let Some(role) = role(name, id) {
+            nodes.push(Node { role, x, y, w, h });
+        }
+    }
+    let row = row(&nodes).unwrap();
+    let group = Group::find(Anchor::from_row(&nodes, row), &nodes).unwrap();
+    assert_eq!(nodes[group.buttons[2]].role, Role::Fan(Fan::Manual));
+    assert_eq!(nodes[group.curve.unwrap()].x, 842);
 }

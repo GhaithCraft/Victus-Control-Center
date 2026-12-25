@@ -28,7 +28,7 @@ use Key::*;
 pub const KEYS: [Key; 10] = [
     Goal, Limit, Generation, Learn, Resolution, Quality, Scaling, Power, Tools, Capture,
 ];
-const GOALS: [u32; 21] = [
+pub(super) const GOALS: [u32; 21] = [
     30, 40, 45, 48, 50, 60, 72, 75, 80, 85, 90, 95, 100, 110, 120, 138, 144, 160, 165, 180, 240,
 ];
 impl Key {
@@ -266,6 +266,13 @@ impl Vram {
     pub fn warn(&self) -> bool {
         self.longest >= 6 || self.near_stalls >= 2 || (self.rising && self.peak >= 95.)
     }
+    /// Whether hitches gathered in the readings with full memory: at least three, and twice the
+    /// share chance alone would put there. `hitches`: all hitches matched to a reading.
+    pub fn linked(&self, hitches: u64) -> bool {
+        self.near_stalls >= 3
+            && self.high > 0
+            && self.near_stalls as f64 * self.polls as f64 >= 2. * self.high as f64 * hitches as f64
+    }
     pub fn text(&self) -> String {
         if self.polls == 0 {
             return "No VRAM samples".into();
@@ -359,6 +366,8 @@ impl Analysis {
 pub struct Live {
     pub ctx: Context,
     pub stream: Stream,
+    /// Hitches between the last two readings.
+    pub hitches: u64,
     pub learned: Option<u32>,
     data: Analysis,
     groups: BTreeMap<(u32, u32, u32, bool, bool), Bucket>,
@@ -371,10 +380,14 @@ pub struct Live {
     pub governor: Governor,
     pub lab: Option<super::center::Lab>,
     pub workload: super::center::Load,
+    /// The program behind an external workload.
+    pub rival: Option<String>,
     prev_vram: Option<bool>,
     candidate: Option<(u32, u32)>,
     last_focus: Option<bool>,
     switched: bool,
+    /// The last two minutes of play: whether more CPU speed could have helped each reading.
+    wanting: std::collections::VecDeque<bool>,
 }
 impl Live {
     pub fn new(ctx: Context, learned: Option<u32>) -> Self {
@@ -395,6 +408,7 @@ impl Live {
             self.stream.activity.interrupt();
             self.candidate = None;
             self.governor.reset_window();
+            self.governor.recount_calm();
         }
         self.last_focus = focus;
     }
@@ -419,6 +433,7 @@ impl Live {
         self.prev_vram = mem;
         if let Some(lab) = &mut self.lab {
             lab.load = self.workload;
+            lab.tracker.program = self.rival.clone();
             lab.eligible = false;
             let a = &mut lab.tracker.impact;
             if self.workload == super::center::Load::Unknown {
@@ -460,6 +475,7 @@ impl Live {
             lab.tracker.low(self.workload, n);
         }
         let stalls = self.stream.associate(x, cap, continuous);
+        self.hitches = stalls;
         let d = &mut self.data;
         if !continuous {
             self.streak = 0;
@@ -502,6 +518,11 @@ impl Live {
         d.play += 1;
         d.measured += fps;
         let reached = fps >= goal * 0.97;
+        // A GPU at full load sets the pace itself. A hitch may be the CPU's.
+        self.wanting.push_back(!reached && !(x.gpu_usage >= 95.) || stalls > 0);
+        if self.wanting.len() > 24 {
+            self.wanting.pop_front();
+        }
         d.reached += reached as u32;
         if fps > goal * 1.05 {
             self.over += 1;
@@ -662,6 +683,14 @@ impl Live {
         }
         next
     }
+    /// While the game meets its goal smoothly, or the GPU sets the pace, speed taken by heat
+    /// stays off: it would only bring the heat back. Without FPS there is nothing to judge.
+    fn wants_speed(&self) -> bool {
+        self.wanting.is_empty() || self.wanting.iter().filter(|w| **w).count() >= 3
+    }
+    pub(super) fn give_back(&mut self, current: u32) -> bool {
+        self.wants_speed() && self.last_focus == Some(true) && !self.lab.as_ref().is_some_and(|l| l.in_trial()) && self.governor.give_back(current)
+    }
     pub fn finish(&self) -> Analysis {
         let mut d = self.data.clone();
         d.context = self.ctx.clone();
@@ -810,6 +839,7 @@ pub struct Review {
 fn shown(x: Option<f64>) -> String {
     x.map(|v| format!("{v:.1}")).unwrap_or_else(|| "—".into())
 }
+pub const LOWER_TEXTURES: &str = "Video memory was full and hitches gathered there. Lower Textures one step in the game.";
 pub fn review(reports: &[Report], game: &str, offset: i32) -> Review {
     let mut history = reports.iter().rev().filter(|r| r.game == game);
     let Some(r) = history.next() else {
@@ -992,7 +1022,7 @@ pub fn review(reports: &[Report], game: &str, offset: i32) -> Review {
     };
     let mut notes = Vec::new();
     if ctx.mixed {
-        notes.push("Session conditions changed. Keep settings fixed for the next run.".into())
+        notes.push("Conditions changed during the session, by you or by automatic OMEN. Not compared.".into())
     }
     if a.disagreement() {
         let n = a.paired_windows as f64;
@@ -1005,19 +1035,23 @@ pub fn review(reports: &[Report], game: &str, offset: i32) -> Review {
     if let Some(n) = lower {
         notes.push(format!("Possible {} FPS limit. Check the game, driver and RTSS before lowering graphics.", n));
     }
+    let textures = lower.is_none() && a.vram.linked(a.frames.matched);
+    if textures {
+        notes.push(LOWER_TEXTURES.into());
+    }
     if let Some(v) = &a.center {
-        if v.impact.competing.observed_ms >= 10000 {
+        if let Some(s) = v.impact.culprit_text() {
+            notes.push(s);
+        } else if v.impact.competing.observed_ms >= 10000 {
             notes.push("Compare the same scene without the background workload.".into());
-        } else if v.impact.vram_evidence() && lower.is_none() {
+        } else if !textures && v.impact.vram_evidence() && lower.is_none() {
             notes.push("Repeated slowdowns during high VRAM use. Compare one texture setting.".into());
         } else if v.impact.missing > v.impact.sampled {
             notes.push("Partial process coverage. Check the Windows counters.".into());
         }
-    } else if a.vram.near_stalls >= 2 && lower.is_none() {
-        notes.push("Hitches coincided with full VRAM. Test one lower texture preset.".into())
-    } else if a.vram.warn() {
+    } else if !textures && a.vram.warn() {
         notes.push("Memory pressure detected. Watch frame times before reducing textures.".into())
-    } else if a.vram.high > 0 {
+    } else if !textures && a.vram.high > 0 {
         notes.push("Brief VRAM peak. Keep textures unchanged for now.".into())
     }
     let learned = if let Some(v) = a.center.as_ref().filter(|v| v.mode == super::center::Mode::Managed) {
@@ -1114,7 +1148,7 @@ pub fn review(reports: &[Report], game: &str, offset: i32) -> Review {
         }
         v.detail.push_str(&more);
     }
-    v.advice = notes.into_iter().take(3).collect::<Vec<_>>().join(" ");
+    v.advice = notes.into_iter().take(3).collect::<Vec<_>>().join("\n");
     v
 }
 impl Review {

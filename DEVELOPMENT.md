@@ -1,8 +1,8 @@
 # Development
 
-## 15.2.2 build and checks
+## 15.7.1 build and checks
 
-15.2.2 was built on Windows with the `x86_64-pc-windows-gnu` toolchain and Python:
+15.7.1 was built on Windows with the `x86_64-pc-windows-gnu` toolchain and Python:
 `tools/build-windows.ps1` draws the icon, builds the program, uninstaller and installer, and
 puts the results in `dist`. Use a short folder path; a long one can stop cargo with "path not
 found".
@@ -17,7 +17,24 @@ found".
 - The new close rule was run against the real HWiNFO 8.60. Asked one second after its start, it
   ignored the first request three times out of three and closed after the second, in about 5 s.
 - A 75-minute game session with the installed 15.2.1 set and restored the 120 FPS limit and closed
-  all three tools. Not checked yet: a game session with 15.2.2, and the installer itself.
+  all three tools.
+- UI Automation's Select on OMEN's power tiles recolors them without running their command.
+  Earlier checks trusted the tile, so their "confirmed" results were wrong. Check a switch in HP's
+  own log instead: `HPOMENBG_<date>.log` under the Gaming Hub package's `LocalCache\Local\HPOMEN`
+  writes `BroadcastCurrentMode - mode=L5, basicMode=Performance`, or `L2` and `Default` for Balanced.
+- 15.4.0 switched to Performance with Manual and back to Balanced with Auto against Gaming Hub
+  1101.2612.3.0, each confirmed in that log, in 23 to 28 s. A full-screen window stood in for a game:
+  0 of 2598 screen samples changed and it never lost the keyboard.
+- Killing the worker while OMEN was starting ended the hidden OMEN and left HP's background program
+  running. OMEN then opened normally. With OMEN already open, its window was closed and the switch worked.
+- The key press on the Dynamic fan curve box was not run, because the box was already checked.
+- The return after a heat cut was tested on simulated sessions only, one with the four spikes of a
+  recorded session. The heat a higher cap adds in a real game is not measured yet.
+- Automatic OMEN switching and the Afterburner check run on simulated readings and settings files.
+  The 78/85 °C start and 83/90 °C stop limits (GPU/CPU), the 4 W and 3% gains and the hitch and
+  throttling margins are chosen, not measured. In recorded Red Dead sessions Performance gave 7 to
+  10 W and 2 to 6% more clock, and the CPU throttled in two of four sessions against one of ten.
+- Not checked yet: a game session with 15.7.1, a hitch from a switch during play, and the installer.
 
 README and guide screenshots come from the native preview, with sample data:
 `cargo run --locked --example preview -- native:PAGE[:ar]:icons out.png 1.25`.

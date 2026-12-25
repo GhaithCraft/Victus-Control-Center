@@ -152,11 +152,17 @@ fn vram_alarms_reject_isolated_peaks() {
             3100,
         )
     }
-    let a = l.finish();
+    let mut a = l.finish();
     assert_eq!(a.vram.longest, 6);
-    assert!(health::alerts(&[report(a, 2)], GAME, 0)
-        .iter()
-        .any(|v| v.key.ends_with("|vram")));
+    // Full memory alone needs no action. It does once hitches gather there: 6 of 36 readings
+    // were full, so 1 hitch in 6 falls there by chance.
+    let told = |a: &Analysis| health::alerts(&[report(a.clone(), 2)], GAME, 0).iter().any(|v| v.key.ends_with("|vram"));
+    assert!(!told(&a));
+    a.frames.matched = 40;
+    for (near, linked) in [(7, false), (13, false), (14, true)] {
+        a.vram.near_stalls = near;
+        assert_eq!((told(&a), review(&[report(a.clone(), 2)], GAME, 0).advice.contains("Lower Textures")), (linked, linked), "{near}");
+    }
 }
 #[test]
 fn vram_rise_needs_four_increasing_windows() {

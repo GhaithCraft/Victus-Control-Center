@@ -167,7 +167,7 @@ pub enum Action {
     Managed,
     Legacy,
     Safe,
-    Priority,
+    Priority(Priority),
     Background,
     Mark,
     Privacy,
@@ -186,23 +186,16 @@ impl Mode {
             Self::Observe => "Observe",
             Self::Managed => "Smart control",
             Self::Safe => "Safe mode",
-            Self::Legacy => "V14 mode",
+            Self::Legacy => "Basic",
         }
     }
 }
 impl Priority {
-    pub fn next(self) -> Self {
-        match self {
-            Self::Both => Self::Game,
-            Self::Game => Self::Render,
-            Self::Render => Self::Both,
-        }
-    }
     pub fn label(self) -> &'static str {
         match self {
-            Self::Both => "Keep both running",
-            Self::Game => "Prefer the game",
-            Self::Render => "Prefer the render",
+            Self::Both => "Balance",
+            Self::Game => "The game",
+            Self::Render => "The render",
         }
     }
 }
@@ -259,6 +252,9 @@ impl Record {
         self.capabilities.clear();
         if !names {
             self.game.clear();
+            if let Some(s) = &mut self.summary {
+                s.impact.programs.clear();
+            }
         }
         for s in &mut self.windows {
             s.front = None;
@@ -307,6 +303,7 @@ pub const REASONS: &[&str] = &[
     "Measured CPU demand",
     "Collecting evidence",
     "Heat protection",
+    "Heat passed",
     "Manual FPS change kept",
     "Temporary FPS limit verified",
     "FPS recovery pending",

@@ -7,7 +7,7 @@ use crate::policy::auto_profile::{default_auto_profile, AutoProfileConfig};
 use crate::policy::builtin_sensors::SensorCalibration;
 use crate::policy::hwinfo_launch::{valid_hwinfo_start, HWINFO_MANUAL, HWINFO_WITH_GAMES};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const FC5: &str = "farcry5.exe";
 
@@ -31,6 +31,14 @@ pub struct Settings {
     pub quiet_start: bool,
     #[serde(rename = "OMENWithGames")]
     pub omen_games: bool,
+    /// The games OMEN switches for. Absent: every listed game.
+    #[serde(rename = "OMENOnlyGames", skip_serializing_if = "Option::is_none")]
+    pub omen_only: Option<BTreeSet<String>>,
+    /// Performance only while the game's readings call for it (omen_auto).
+    #[serde(rename = "OMENAutomatic")]
+    pub omen_auto: bool,
+    #[serde(rename = "OMENMemory", skip_serializing_if = "BTreeMap::is_empty")]
+    pub omen_memory: BTreeMap<String, crate::policy::omen_auto::Memory>,
     #[serde(rename = "OMENVisibleTap", skip_serializing_if = "std::ops::Not::not")]
     pub omen_tap: bool,
     #[serde(rename = "GameTuning", skip_serializing_if = "BTreeMap::is_empty")]
@@ -86,6 +94,9 @@ impl Default for Settings {
             fc5_backup: None,
             quiet_start: true,
             omen_games: false,
+            omen_only: None,
+            omen_auto: true,
+            omen_memory: BTreeMap::new(),
             omen_tap: false,
             tuning: BTreeMap::new(),
             keep_awake: true,
@@ -134,7 +145,27 @@ impl Settings {
     }
 
     pub fn use_omen_for(&self, game: &str) -> bool {
-        self.omen_games && !(game == FC5 && self.fc5_backup.is_some())
+        self.omen_games
+            && !(game == FC5 && self.fc5_backup.is_some())
+            && self.omen_only.as_ref().map_or(true, |only| only.contains(game))
+    }
+
+    /// Turns OMEN switching on or off for one game. The first choice made while switching is
+    /// off selects that game alone; without any game left, switching itself goes off.
+    pub fn toggle_omen_for(&mut self, game: &str, listed: &[String]) {
+        let on = self.use_omen_for(game);
+        let mut only = match (&self.omen_only, self.omen_games) {
+            (Some(only), true) => only.clone(),
+            (None, true) => listed.iter().cloned().collect(),
+            (_, false) => BTreeSet::new(),
+        };
+        if on {
+            only.remove(game);
+        } else {
+            only.insert(game.into());
+        }
+        self.omen_games = !only.is_empty();
+        self.omen_only = self.omen_games.then_some(only);
     }
 
     /// This is an explicit, reversible action, never a settings migration.

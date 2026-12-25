@@ -289,35 +289,29 @@ impl Automation {
         }
         omen::selection(states)
     }
-    /// Only a named mode's own selectable control is eligible. Do not issue
-    /// Invoke, default actions, navigation requests or simulated input.
-    pub fn quiet_select(&self, hub: &Hub, tree: &Tree, i: usize, mode: Mode) -> Result<Route, i32> {
-        use super::{quiet::CONTROLS, worker};
-        if tree.nodes[i].role != Role::Tile(mode) || !self.actionable(hub, tree, i) {
+    /// Press a mode tile, fan button or the curve checkbox that is clearly off.
+    /// `arm` runs last, right before the key, and can still refuse.
+    pub fn press_off(&self, hub: &Hub, tree: &Tree, i: usize, arm: impl FnOnce() -> Result<(), i32>) -> Result<(), i32> {
+        use super::quiet::CONTROLS;
+        if !matches!(tree.nodes[i].role, Role::Tile(_) | Role::Fan(_) | Role::Curve) || !self.actionable(hub, tree, i) {
             return Err(CONTROLS);
         }
+        let mut arm = Some(arm);
         self.visit(hub, tree, i, |item| unsafe {
-            let (p, slot, route) = if let Some(p) = item.pattern(UIA_SelectionItemPatternId) {
-                (p, 6, Route::Select)
+            let off = if let Some(p) = item.pattern(UIA_SelectionItemPatternId) {
+                p.int(6) == Some(0)
             } else {
-                (item.pattern(UIA_TogglePatternId)?, 4, Route::Toggle)
+                item.pattern(UIA_TogglePatternId)?.int(4) == Some(ToggleState_Off)
             };
-            if p.int(slot) != Some(0) || !hub.quiet_ready() {
+            if !off || !hub.quiet_ready() {
                 return Some(Err(CONTROLS));
             }
-            if mode == Mode::Performance {
-                if !crate::win::power::on_ac() {
-                    return Some(Err(worker::AC));
-                }
-                if let Err(e) = worker::mark() {
-                    return Some(Err(e));
-                }
+            if let Err(e) = arm.take()?() {
+                return Some(Err(e));
             }
-            Some(if hub.quiet_ready() && p.action() {
-                Ok(route)
-            } else {
-                Err(CONTROLS)
-            })
+            // IUIAutomationElement::SetFocus, then CurrentHasKeyboardFocus.
+            let pressed = hub.press_space(|| item.action() && item.int(26) == Some(1));
+            Some(if pressed { Ok(()) } else { Err(CONTROLS) })
         })
         .unwrap_or(Err(CONTROLS))
     }

@@ -75,6 +75,14 @@ impl Exposure {
         (self.polls > 0).then(|| self.fps_sum / self.polls as f64)
     }
 }
+/// One program that was busy during play, and the slowdowns that started then.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Program {
+    pub name: String,
+    pub observed_ms: u64,
+    pub episodes: u32,
+}
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Impact {
@@ -95,8 +103,29 @@ pub struct Impact {
     pub excluded: u32,
     pub eligible: u32,
     pub throttled: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<Program>,
 }
 impl Impact {
+    /// The program with the most slowdowns, if they came at least twice as often as when the
+    /// game ran alone, and how many times as often (None: there were none alone). A minute of
+    /// each is needed. It is an association, not proof.
+    pub fn culprit(&self) -> Option<(&str, Option<f64>)> {
+        let alone = self.alone.rate()?;
+        let p = self
+            .programs
+            .iter()
+            .filter(|p| p.observed_ms >= 60000 && p.episodes >= 3)
+            .max_by_key(|p| p.episodes)?;
+        let rate = p.episodes as f64 * 60000. / p.observed_ms as f64;
+        (rate >= 2. * alone && rate - alone >= 0.5).then(|| (p.name.as_str(), (alone > 0.).then(|| rate / alone)))
+    }
+    pub fn culprit_text(&self) -> Option<String> {
+        self.culprit().map(|(name, times)| match times {
+            Some(n) => format!("Hitches came {n:.1} times as often while {name} was busy. Close it and compare."),
+            None => format!("Hitches came only while {name} was busy. Close it and compare."),
+        })
+    }
     pub fn vram_evidence(&self) -> bool {
         !self.partial
             && self.vram_high.episodes >= 3
@@ -198,6 +227,8 @@ impl Flight {
 #[derive(Default, Clone, Debug)]
 pub struct Tracker {
     pub impact: Impact,
+    /// The program behind the current external load.
+    pub program: Option<String>,
     last: usize,
     previous: Option<(Episode, Load, Option<bool>)>,
 }
@@ -233,6 +264,7 @@ impl Tracker {
         goal: f64,
     ) {
         let stats = &mut self.impact;
+        let before = stats.competing.episodes;
         stats.gap_ms = 1500;
         let add = |x: &mut Exposure| {
             x.observed_ms += duration;
@@ -273,6 +305,14 @@ impl Tracker {
             ));
         }
         self.last = events.len();
+        if let Some(name) = self.program.as_ref().filter(|_| load.external()) {
+            let i = stats.programs.iter().position(|p| p.name == *name).unwrap_or_else(|| {
+                stats.programs.push(Program { name: name.clone(), ..Default::default() });
+                stats.programs.len() - 1
+            });
+            stats.programs[i].observed_ms += duration;
+            stats.programs[i].episodes += stats.competing.episodes - before;
+        }
     }
     pub fn finish(&self, events: &[Hitch], omitted: u64) -> Impact {
         let mut a = self.impact.clone();

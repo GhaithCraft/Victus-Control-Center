@@ -22,83 +22,23 @@ use windows_sys::Win32::{
 
 const FAMILY: &str = "AD2F1837.OMENCommandCenter_v10z8vjag6ke6";
 
-fn ids() -> Vec<String> {
-    let mut ids = Vec::new();
+/// HP's own link to the page with the power modes and the fan curve.
+pub(super) const PAGE: &str = "omencommandcenter:performancecontrol";
+
+fn installed() -> bool {
+    let (mut count, mut n) = (0, 0);
+    let family = wide(FAMILY);
     unsafe {
-        let (mut count, mut n) = (0, 0);
-        let family = wide(FAMILY);
         GetPackagesByPackageFamily(family.as_ptr(), &mut count, null_mut(), &mut n, null_mut());
-        if !(1..=64).contains(&count) || !(1..=65536).contains(&n) {
-            return ids;
-        }
-        let mut names = vec![null_mut(); count as usize];
-        let mut buf = vec![0u16; n as usize];
-        if GetPackagesByPackageFamily(family.as_ptr(), &mut count, names.as_mut_ptr(), &mut n, buf.as_mut_ptr()) != 0 {
-            return ids;
-        }
-        for pkg in names.into_iter().take(count as usize) {
-            if pkg.is_null() {
-                continue;
-            }
-            let mut info = null_mut();
-            if OpenPackageInfoByFullName(pkg, 0, &mut info) != 0 || info.is_null() {
-                continue;
-            }
-            let (mut bytes, mut apps) = (0, 0);
-            GetPackageApplicationIds(info, &mut bytes, null_mut(), &mut apps);
-            if (8..=262144).contains(&bytes) {
-                // An array of pointers followed by the UTF-16 IDs in the same buffer.
-                let mut raw = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
-                if GetPackageApplicationIds(info, &mut bytes, raw.as_mut_ptr().cast(), &mut apps) == 0 {
-                    let base = raw.as_ptr() as usize;
-                    let end = base + raw.len() * size_of::<usize>();
-                    for &p in raw.iter().take((apps as usize).min(128)) {
-                        if p < base || p >= end || p % 2 != 0 {
-                            continue;
-                        }
-                        let value = from_wide(std::slice::from_raw_parts(p as *const u16, (end - p) / 2));
-                        let suffix = if let Some((prefix, s)) = value.split_once('!') {
-                            if !prefix.eq_ignore_ascii_case(FAMILY) {
-                                continue;
-                            }
-                            s
-                        } else {
-                            &value
-                        };
-                        if !suffix.is_empty()
-                            && suffix.len() <= 96
-                            && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-                        {
-                            ids.push(suffix.to_owned());
-                        }
-                    }
-                }
-            }
-            ClosePackageInfo(info);
-        }
     }
-    ids.sort();
-    ids.dedup();
-    ids
+    count > 0
 }
-pub(super) fn launch() -> bool {
-    let ids = ids();
-    let allowed = [
-        "AD2F1837.OMENCommandCenter",
-        "App",
-        "OMENCommandCenter",
-        "OMENGamingHub",
-        "HP.Omen.OmenCommandCenter.App",
-        "HP.Omen.OmenCommandCenter",
-    ];
-    let chosen = allowed
-        .iter()
-        .find_map(|a| ids.iter().find(|x| x.eq_ignore_ascii_case(a)))
-        .or_else(|| {
-            ids.first()
-                .filter(|s| ids.len() == 1 && !s.to_ascii_lowercase().contains("background"))
-        });
-    let Some(suffix) = chosen else { return false };
+/// Starts OMEN when it is closed, restores a minimized window and changes the
+/// page of an open one. Hub::find still authenticates the window that appears.
+pub(super) fn open_page() -> bool {
+    if !installed() {
+        return false;
+    }
     let mut path = [0u16; 1024];
     let len = unsafe { GetSystemWindowsDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
     if len == 0 || len >= path.len() {
@@ -106,7 +46,7 @@ pub(super) fn launch() -> bool {
     }
     // Delegate packaged app activation to the Windows shell, without cmd.exe.
     Command::new(PathBuf::from(from_wide(&path)).join("explorer.exe"))
-        .arg(format!(r"shell:AppsFolder\{FAMILY}!{suffix}"))
+        .arg(PAGE)
         .spawn()
         .is_ok()
 }
@@ -225,6 +165,39 @@ impl Hub {
         if self.valid() {
             unsafe {
                 ShowWindowAsync(self.top, SW_SHOWMINNOACTIVE);
+            }
+        }
+    }
+    /// Press the space bar on the control that `focus` selects. OMEN then runs
+    /// the button's own command. Selecting it through UI Automation only
+    /// recolors the tile. For the hidden desktop only: it moves the focus.
+    pub(super) fn press_space(&self, focus: impl FnOnce() -> bool) -> bool {
+        const DOWN: isize = 0x0039_0001;
+        const UP: isize = 0xC039_0001;
+        unsafe {
+            // AttachThreadInput needs a thread with a message queue. This makes one.
+            let mut message: MSG = zeroed();
+            PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
+            let (me, omen) = (GetCurrentThreadId(), GetWindowThreadProcessId(self.top, null_mut()));
+            if !self.valid() || AttachThreadInput(me, omen, 1) == 0 {
+                return false;
+            }
+            SetForegroundWindow(self.top);
+            SetFocus(self.top);
+            let sent = focus() && self.valid() && PostMessageW(self.top, WM_KEYDOWN, VK_SPACE as usize, DOWN) != 0;
+            if sent {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                PostMessageW(self.top, WM_KEYUP, VK_SPACE as usize, UP);
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            AttachThreadInput(me, omen, 0);
+            sent
+        }
+    }
+    pub(super) fn close(&self) {
+        if self.valid() {
+            unsafe {
+                PostMessageW(self.top, WM_CLOSE, 0, 0);
             }
         }
     }

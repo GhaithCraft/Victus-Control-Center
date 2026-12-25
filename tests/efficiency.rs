@@ -595,8 +595,11 @@ fn thermal_envelope_survives_long_mixed_sessions() {
             assert!(d.fresh && (2800..=3100).contains(&d.cap) && d.cap % 100 == 0);
             assert!(d.cap <= cap + 100);
             if d.cap > cap {
-                assert!(s.temp < 78. && !s.throttle && s.fps.is_finite() && focus == Some(true));
-                assert!(matches!(d.reason, "fps-test-up" | "fps-restore"));
+                assert!(s.temp < 87. && !s.throttle && focus == Some(true));
+                assert!(matches!(d.reason, "fps-test-up" | "fps-restore" | "heat-passed"));
+                if d.reason != "heat-passed" {
+                    assert!(s.temp < 78. && s.fps.is_finite());
+                }
                 if d.reason == "fps-test-up" {
                     assert!(s.gpu_usage < 95.);
                 }
@@ -631,4 +634,92 @@ fn timeline_is_bounded_and_counts_still_include_omitted_events() {
     assert_eq!(trace["Phases"]["Unknown"]["Hitches"], 17000);
     assert_eq!(trace["Hitches"][1]["OffsetMs"], 80);
     assert!(trace["Hitches"][1]["Before"].is_null());
+}
+
+/// One session at 3.5 GHz with an unconfirmed OMEN mode; `temp` gives each 5-second reading.
+/// Returns the cap after each reading.
+fn heat_session(n: i64, managed: bool, temp: impl Fn(i64) -> f64) -> Vec<u32> {
+    heat_play(n, managed, slow, temp)
+}
+fn heat_play(n: i64, managed: bool, play: impl Fn(i64) -> SensorSample, temp: impl Fn(i64) -> f64) -> Vec<u32> {
+    use victus::policy::center::{Lab, Load, Mode as Center, Options};
+    let cfg = ControlConfig { target: 78., upper: 3500, floor: 2800 };
+    let mut l = live(0);
+    l.ctx.cpu.cap = 3500;
+    l.ctx.omen = "Unconfirmed".into();
+    if managed {
+        l.lab = Some(Lab::new(Options { mode: Center::Managed, ..Default::default() }, Default::default(), None));
+        l.workload = Load::Gpu;
+    }
+    let (mut t, mut cap) = (ThermalController::default(), 3500);
+    (1..=n)
+        .map(|k| {
+            let s = SensorSample { temp: temp(k), ..play(k) };
+            l.observe(&s, FC5, cap);
+            cap = t.step_for_game(s.poll * 1000, &s, cap, &cfg, &mut l).cap;
+            cap
+        })
+        .collect()
+}
+#[test]
+fn a_short_spike_no_longer_lowers_the_cap_for_the_whole_session() {
+    for managed in [false, true] {
+        // The four spikes of the 24/12 session, on its 74 °C average.
+        let spikes = [(77, 91.), (169, 94.), (208, 96.), (322, 94.)];
+        let caps = heat_session(356, managed, |k| spikes.iter().find(|s| s.0 == k).map_or(74., |s| s.1));
+        assert_eq!(caps[76], 3400, "the cut itself is unchanged");
+        assert_eq!(caps[76 + 23], 3400, "two calm minutes come first");
+        assert_eq!(caps[76 + 26], 3500, "managed={managed}");
+        assert!(caps.iter().all(|c| *c >= 3300) && *caps.last().unwrap() >= 3400, "{caps:?}");
+    }
+}
+#[test]
+fn speed_taken_by_heat_stays_off_while_it_would_not_help() {
+    let spike = |k| if k == 50 { 92. } else { 72. };
+    for managed in [false, true] {
+        // The goal is met, or the GPU is what holds the game back.
+        for play in [x as fn(i64) -> SensorSample, |k| SensorSample { gpu_usage: 98., ..slow(k) }] {
+            let caps = heat_play(400, managed, play, spike);
+            assert!(caps[50..].iter().all(|c| *c <= 3400), "{caps:?}");
+        }
+        // A harder part gets the speed back.
+        let caps = heat_play(300, managed, |k| if k < 200 { x(k) } else { slow(k) }, spike);
+        assert!(caps[50..199].iter().all(|c| *c <= 3400) && *caps.last().unwrap() == 3500, "{caps:?}");
+    }
+}
+#[test]
+fn heat_that_keeps_returning_waits_longer_each_time() {
+    // Every return to 3.5 GHz brings a spike 30 s later.
+    let cfg = ControlConfig { target: 78., upper: 3500, floor: 2800 };
+    let (mut l, mut t, mut cap) = (live(0), ThermalController::default(), 3500);
+    l.ctx.cpu.cap = 3500;
+    l.ctx.omen = "Unconfirmed".into();
+    let (mut at_top, mut returns) = (0, Vec::new());
+    for k in 1..=800 {
+        at_top = if cap == 3500 { at_top + 1 } else { 0 };
+        let s = SensorSample { temp: if at_top == 6 { 92. } else { 74. }, ..slow(k) };
+        l.observe(&s, FC5, cap);
+        let d = t.step_for_game(s.poll * 1000, &s, cap, &cfg, &mut l);
+        if d.cap > cap {
+            returns.push(k * 5);
+        }
+        cap = d.cap;
+    }
+    let gaps: Vec<_> = returns.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.len() >= 3 && gaps[0] >= 240 && gaps[1] >= 480 && gaps[2] >= 900, "{gaps:?}");
+}
+#[test]
+fn sustained_heat_and_lost_focus_keep_the_cut() {
+    // At the target or above it nothing comes back.
+    let caps = heat_session(400, false, |k| if k == 20 { 92. } else { 79. });
+    assert!(caps[20..].iter().all(|c| *c <= 3400));
+    let cfg = ControlConfig { target: 78., upper: 3500, floor: 2800 };
+    let (mut l, mut t, mut cap) = (live(0), ThermalController::default(), 3500);
+    l.ctx.cpu.cap = 3500;
+    for k in 1..=200 {
+        let s = SensorSample { temp: if k == 20 { 92. } else { 60. }, ..slow(k) };
+        l.observe_focus(&s, FC5, cap, Some(k <= 20));
+        cap = t.step_for_game(s.poll * 1000, &s, cap, &cfg, &mut l).cap;
+    }
+    assert_eq!(cap, 3400);
 }

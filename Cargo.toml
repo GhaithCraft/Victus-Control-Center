@@ -1,6 +1,6 @@
 [package]
 name = "victus-control-center"
-version = "15.2.2"
+version = "15.7.1"
 edition = "2021"
 description = "Victus Pointer Guard / Control Center: USB mouse sleep guard and CPU thermal control for the HP Victus 16"
 license = "MIT"
@@ -48,6 +48,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_GdiPlus",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Power",

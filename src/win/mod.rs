@@ -19,6 +19,7 @@ pub mod input_lock;
 pub mod install;
 pub(crate) mod language;
 pub mod limiter;
+pub mod nvidia;
 pub(crate) mod omen;
 pub mod power;
 pub(crate) mod rtss;

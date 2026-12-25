@@ -9,7 +9,7 @@ pub enum Mode {
     Managed,
     Safe,
 }
-#[derive(Default, Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Default, Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum Priority {
     #[default]
     Both,
@@ -223,6 +223,16 @@ impl Snapshot {
         {
             p.hide();
         }
+    }
+    /// The program behind the external load, by its executable's name.
+    pub fn rival(&self) -> Option<String> {
+        let p = match self.load {
+            Load::Cpu => self.cpu.as_ref(),
+            Load::Gpu | Load::Both => self.gpu.as_ref(),
+            Load::Marked => self.renderer.as_ref(),
+            Load::Clear | Load::Unknown => None,
+        }?;
+        (!p.name.is_empty()).then(|| p.name.clone())
     }
     pub fn fresh(&self, now: i64) -> bool {
         self.seq != 0 && !self.gap && (0..=2600).contains(&(now - self.at))

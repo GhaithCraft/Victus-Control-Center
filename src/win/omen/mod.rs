@@ -2,6 +2,7 @@
 //! Only transition workers touch OMEN. The UI thread just polls a process handle.
 mod automation;
 mod fans;
+mod hidden;
 mod hub;
 mod quiet;
 mod worker;
@@ -12,7 +13,12 @@ use super::{
 };
 use crate::{
     logf,
-    policy::omen::{Mode, Schedule, Task, PARENT_TIMEOUT_MS},
+    policy::{
+        activity::{classify, Phase},
+        omen::{Mode, Schedule, Task, PARENT_TIMEOUT_MS},
+        omen_auto::{Need, Reading, Why},
+        sample::SensorSample,
+    },
 };
 use hub::Hub;
 use std::{
@@ -20,6 +26,11 @@ use std::{
     process::{Child, Command},
 };
 pub(super) const TIMER: usize = 13;
+/// Automatic Performance ends after this long without a reading. HWiNFO needs half a minute to start.
+const BLIND_MS: i64 = 180_000;
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
 fn journal() -> PathBuf {
     root().join("omen-return-balanced.pending")
 }
@@ -88,6 +99,10 @@ pub(super) struct Runtime {
     cycle_error: Option<&'static str>,
     already_on: bool,
     clicked_performance: bool,
+    need: Need,
+    need_poll: i64,
+    /// When the game was last measured on AC.
+    need_seen: i64,
 }
 impl Default for Runtime {
     fn default() -> Self {
@@ -107,10 +122,24 @@ impl Default for Runtime {
             cycle_error: None,
             already_on: false,
             clicked_performance: false,
+            need: Need::default(),
+            need_poll: 0,
+            need_seen: 0,
         }
     }
 }
 impl Runtime {
+    pub(super) fn requested(&self) -> bool {
+        self.plan.requested()
+    }
+    /// Why automatic switching chose the present mode.
+    pub(super) fn why(&self) -> &'static str {
+        if self.game.is_empty() || self.need.game() != self.game {
+            ""
+        } else {
+            self.need.why().text()
+        }
+    }
     pub(super) fn sync_button(&self) -> bool {
         self.plan.pending || self.plan.requested()
     }
@@ -154,10 +183,94 @@ impl App {
         }
         logf!("OMEN: mouse clicks enabled={}.", self.saved.omen_tap);
     }
+    /// The mode a session is compared under. Victus never asked for Performance: no label, as
+    /// for a game without OMEN switching.
+    pub(super) fn omen_label(&self, game: &str) -> String {
+        if !self.saved.use_omen_for(game)
+            || self.saved.omen_auto && !self.omen.requested() && !self.omen.monitoring()
+        {
+            String::new()
+        } else {
+            self.omen.session_label()
+        }
+    }
+    pub(super) fn toggle_omen_auto(&mut self) {
+        let before = self.saved.clone();
+        self.saved.omen_auto ^= true;
+        self.omen.need = Need::default();
+        logf!("OMEN: automatic by readings enabled={}.", self.saved.omen_auto);
+        self.omen_switched(before)
+    }
+    /// One reading of the running game, for automatic switching.
+    pub(super) fn omen_measure(&mut self, game: &str, x: &SensorSample, focus: Option<bool>) {
+        if !self.saved.omen_auto || self.omen.game != game || self.omen.need.game() != game || x.poll <= self.omen.need_poll {
+            return;
+        }
+        self.omen.need_poll = x.poll;
+        self.omen.need_seen = mono_ms();
+        if classify(x, game, focus) != Phase::Play {
+            return;
+        }
+        let o = &mut self.omen;
+        let mode = if !o.plugged || o.plan.running.is_some() {
+            None
+        } else if o.plan.requested() {
+            (o.plan.verified == Some(Mode::Performance)).then_some(true)
+        } else {
+            (!o.plan.pending).then_some(false)
+        };
+        let reading = Reading {
+            usage: x.gpu_usage,
+            watts: x.gpu_watts,
+            limited: x.gpu_limit_power,
+            gpu: x.gpu,
+            cpu: x.temp,
+            fps: x.fps,
+            clock: x.gpu_effective_mhz,
+            throttle: x.throttle,
+            // Another busy program explains its hitches better than the OMEN mode does.
+            hitches: self.tune.live.as_ref().filter(|l| l.rival.is_none()).map_or(0, |l| l.hitches),
+        };
+        let was = o.need.on();
+        if !o.need.add(reading, mode) {
+            return;
+        }
+        let (on, why, memory) = (o.need.on(), o.need.why(), o.need.memory(unix_now()));
+        logf!("OMEN automatic: {game} · {} · {}.", if on { "Performance" } else { "Balanced" }, why.text());
+        // Limited is only the start of a trial, so it says nothing about the game yet.
+        if why != Why::Limited {
+            match memory {
+                Some(m) => self.saved.omen_memory.insert(game.into(), m),
+                None => self.saved.omen_memory.remove(game),
+            };
+            if let Err(e) = self.save_settings() {
+                logf!("OMEN automatic: could not remember {game}. {e}");
+            }
+        }
+        if on != was {
+            if let Some(l) = &mut self.tune.live {
+                l.ctx.mixed = true;
+            }
+            self.sync_omen(Some(game));
+        }
+    }
     pub(super) fn toggle_omen(&mut self) {
+        let before = self.saved.clone();
         self.saved.omen_games ^= true;
+        self.omen_switched(before)
+    }
+    /// The switch of the game selected in Game tuning.
+    pub(super) fn toggle_omen_game(&mut self) {
+        let listed = self.sorted_games();
+        let Some(game) = self.selected_game.and_then(|i| listed.get(i).cloned()) else { return };
+        let before = self.saved.clone();
+        self.saved.toggle_omen_for(&game, &listed);
+        logf!("OMEN: switching for {game} enabled={}.", self.saved.use_omen_for(&game));
+        self.omen_switched(before)
+    }
+    fn omen_switched(&mut self, before: crate::settings::Settings) {
         if let Err(e) = self.save_settings() {
-            self.saved.omen_games ^= true;
+            self.saved = before;
             self.alert(format!("Could not save OMEN automation. {e}"));
             return;
         }
@@ -166,7 +279,11 @@ impl App {
         }
         self.omen.report(
             if self.saved.omen_games {
-                "Enabled. Waiting for a listed game on AC."
+                if self.saved.omen_only.is_some() {
+                    "Enabled. Waiting for a selected game on AC."
+                } else {
+                    "Enabled. Waiting for a listed game on AC."
+                }
             } else {
                 "Automatic switching off."
             },
@@ -196,15 +313,36 @@ impl App {
                 ""
             }
         });
+        let auto = self.saved.omen_auto;
+        let goal = game.map_or(0, |g| self.play_prefs(g).target());
         let o = &mut self.omen;
         if let Some(g) = game {
-            g.clone_into(&mut o.game)
+            g.clone_into(&mut o.game);
+            if !auto || g.is_empty() {
+                o.need = Need::default();
+            } else if o.need.game() != g {
+                // Without Auto CPU nothing measures the game, so what helped before is not enough.
+                let memory = self.saved.omen_memory.get(g).copied().filter(|_| self.saved.auto_cpu);
+                o.need.begin(g, goal, memory, unix_now());
+                o.need_seen = mono_ms();
+                logf!("OMEN automatic: {g} · {}.", o.need.why().text());
+            }
         }
         if !self.saved.omen_games {
             o.game.clear()
         }
         o.plugged = on_ac();
-        o.plan.update(self.saved.omen_games, game.map(|n| !n.is_empty()), o.plugged);
+        if !o.plugged {
+            o.need_seen = mono_ms();
+        } else if o.need.on() && mono_ms() - o.need_seen > BLIND_MS {
+            o.need.lose();
+            logf!("OMEN automatic: {} · Balanced · {}.", o.need.game(), o.need.why().text());
+            if let Some(l) = &mut self.tune.live {
+                l.ctx.mixed = true;
+            }
+        }
+        let need = o.need.on();
+        o.plan.update(self.saved.omen_games, game.map(|n| !n.is_empty() && (!auto || need)), o.plugged);
         // An operation that went stale during a slow OMEN launch must never
         // select Performance after the game ended, or Balanced after a restart.
         let stale = match o.plan.running {

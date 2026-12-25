@@ -255,7 +255,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_KEYDOWN => {
             let key = wp as u16;
             let action = with(|w| match key {
-                VK_RETURN if setup_scene::primary_label(&w.screen).is_some() => Some(Action::Primary),
+                VK_RETURN if setup_scene::primary_label(&w.screen).is_some() && !setup_scene::downgrade(&w.screen) => Some(Action::Primary),
                 VK_ESCAPE if setup_scene::secondary_label(&w.screen).is_some() => Some(Action::Secondary),
                 VK_ESCAPE if matches!(w.screen, Screen::Removed { .. }) => Some(Action::Primary), // its only button: Close
                 VK_SPACE if matches!(w.screen, Screen::Ready { .. }) => Some(Action::ToggleStartup),

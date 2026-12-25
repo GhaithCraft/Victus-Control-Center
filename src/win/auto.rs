@@ -311,7 +311,7 @@ impl App {
                 Ok(()) => {
                     let mut still: Vec<&str> = crate::policy::game_tools::START
                         .into_iter()
-                        .filter(|t| self.saved.game_tools()[t.i()])
+                        .filter(|t| self.planned_tools("")[t.i()])
                         .map(|t| t.name())
                         .collect();
                     if self.saved.omen_games {
@@ -460,7 +460,10 @@ impl App {
                     Some(g) => self.auto_message(format!(
                         "Auto ready: no listed game. {g} filled the screen with the GPU busy: if it is a game, its name is in the box above; press Add name."
                     )),
-                    None => self.auto_message("Auto ready: no listed game. No settings changed."),
+                    None => match self.better_goal() {
+                        Some(g) => self.auto_message(format!("{g}: a better FPS goal is suggested in Game tuning.")),
+                        None => self.auto_message("Auto ready: no listed game. No settings changed."),
+                    },
                 }
                 return;
             };

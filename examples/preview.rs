@@ -298,6 +298,7 @@ fn setup_screen(name: &str) -> Screen {
     match name {
         "ready" => Screen::Ready { installed: None },
         "update" => Screen::Ready { installed: Some("11.11.3".into()) },
+        "downgrade" => Screen::Ready { installed: Some("99.0.0".into()) },
         "closeapp" => Screen::CloseApp { uninstall: false },
         "working" => Screen::Working { uninstall: false },
         "installed" => Screen::Installed,
@@ -458,12 +459,14 @@ fn demo_view(page: Page, csv: Option<&str>) -> ui::View {
         setup_drift: false,
         own_use: own_use(41_000, 11_520_000, 20, 9_017_000),
         own_note: "Running for 3 h 12 min. As Windows measures this program's own process, across all 20 processor threads. The setup check above only reads: it never changes a setting.".into(),
-        omen_games:true, omen_tap:false, omen_note:"Performance, Manual and Dynamic fan curve confirmed.".into(),
+        omen_games:true, omen_only:Some("ghostoftsushima.exe, rdr2.exe".into()), omen_this:true, omen_tap:false, omen_auto:true, omen_why:"Performance is faster and as smooth".into(), omen_note:"Performance, Manual and Dynamic fan curve confirmed.".into(),
         omen_game:"rdr2.exe".into(),omen_last:"Performance".into(),
         omen_warning:false,omen_sync:true,omen_busy:false,
         tuning: victus::policy::tuning::Preferences{ fps:100,..Default::default() },
         fc5_backup:false,
         tune_status:"RTSS profile verified at 100 FPS".into(),
+        nvidia:None,
+        suggest:victus::policy::suggest::Verdict::Set { fps:90, why:"Play stays near 90 FPS with GPU load to spare, so a limit in the game probably holds it. A goal of 90 matches it. To go higher, lift the limit in the game first.".into() },
         review:victus::policy::tuning::Review{
           detail:String::new(),
           headline:"Example run · 1 h 12 min · 856 readings".into(),workload:"Active 89.6 FPS · 96% near or above 90 · 3 polls over +5%".into(),
@@ -671,6 +674,7 @@ fn native_preview(spec: &str, path: &str, scale: f32) {
         view.thermal_text = "Reading CPU settings...".into();
         view.tuning = Default::default();
         view.tune_status.clear();
+        view.suggest = Default::default();
         view.review = victus::policy::tuning::review(&[], "", 180);
         view.health = victus::policy::health::health(&[], "", 180);
         view.omen_game.clear();
@@ -684,8 +688,20 @@ fn native_preview(spec: &str, path: &str, scale: f32) {
         view.selected_game = Some(2);
         view.tuning.fps = 90;
         view.tune_status = "RTSS profile verified at 90 FPS".into();
+        view.suggest = if page == Page::Tuning {
+            victus::policy::suggest::Verdict::Set { fps: 75, why: "With the graphics card full, the game holds about 74 FPS. A goal of 75 gives steadier frames. To aim for 90, lower shadows, volumetrics or water in the game.".into() }
+        } else {
+            victus::policy::suggest::Verdict::Fits(92)
+        };
+        view.nvidia = Some(victus::policy::nvidia::Nvidia::new(Some(120), None, None));
         if page == Page::Center {
             view.center = demo_center(tab);
+            if !view.center.readonly && tab == 0 && !readonly {
+                view.center.options.mode = victus::policy::center::Mode::Managed;
+                view.center.options.priority = victus::policy::center::Priority::Game;
+                view.center.options.background_limit = true;
+                view.control_mode = view.center.options.mode;
+            }
         }
     }
     if icons {

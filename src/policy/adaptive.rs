@@ -306,7 +306,10 @@ impl ThermalController {
         }
         let offer = d.cap;
         let allowed = if live.governor.timing_available() { offer } else { offer.min(cur) };
-        let next = live.guide(cur, allowed, cfg.floor);
+        let mut next = live.guide(cur, allowed, cfg.floor);
+        if next == cur && offer > cur && self.ema < cfg.target && live.give_back(cur) {
+            next = offer.min(cur + 100);
+        }
         if next > cur {
             d.reason = live.governor.reason;
         }

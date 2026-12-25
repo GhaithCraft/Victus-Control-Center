@@ -107,6 +107,7 @@ pub enum Btn {
     SaveGame,
     ClearGame,
     FarCryPreset,
+    Suggest,
     Preset(u8),
     ThermalRefresh,
     ChooseHwinfo,
@@ -130,6 +131,8 @@ pub enum Tog {
     AutoCpu,
     Omen,
     OmenTap,
+    OmenAuto,
+    OmenGame,
     Afterburner,
     Rtss,
     EndHidden,
@@ -266,7 +269,14 @@ pub struct View {
     // Games and Auto
     pub auto_cpu: bool,
     pub omen_games: bool,
+    /// The games chosen for OMEN switching, or None for every listed game.
+    pub omen_only: Option<String>,
+    /// OMEN switches for the game selected in Game tuning.
+    pub omen_this: bool,
     pub omen_tap: bool,
+    /// Performance only while the game needs it, and the reason for the present mode.
+    pub omen_auto: bool,
+    pub omen_why: String,
     pub omen_note: String,
     pub omen_last: String,
     pub omen_warning: bool,
@@ -328,6 +338,9 @@ pub struct View {
     pub health: Health,
     pub tuning: crate::policy::tuning::Preferences,
     pub tune_status: String,
+    pub suggest: crate::policy::suggest::Verdict,
+    /// What NVIDIA App sets for the selected game. None until it was read.
+    pub nvidia: Option<crate::policy::nvidia::Nvidia>,
     pub fc5_backup: bool,
     pub review: crate::policy::tuning::Review,
     // Overview and events
@@ -1381,13 +1394,18 @@ fn tuning_title(p: &mut P, v: &View, label: &str) {
 }
 fn tuning(p: &mut P, v: &View) {
     use crate::policy::tuning::Key::*;
+    use crate::policy::suggest::Verdict;
+    let fits;
     tuning_title(
         p,
         v,
-        if v.selected_game.is_some() {
-            "Per game   ·   Saved automatically for the next session"
-        } else {
-            "Add a game in My games > Library to start."
+        match &v.suggest {
+            _ if v.selected_game.is_none() => "Add a game in My games > Library to start.",
+            Verdict::Fits(met) => {
+                fits = format!("This goal suits the game. Met in {met}% of recent play.");
+                &fits
+            }
+            _ => "Per game   ·   Saved automatically for the next session",
         },
     );
     if v.selected_game.is_none() {
@@ -1424,10 +1442,22 @@ fn tuning(p: &mut P, v: &View) {
             if fc5 && v.fc5_backup {
                 "OMEN switching is skipped for Far Cry 5. Start in Balanced. Graphics labels are for comparisons only.".into()
             } else {
-                "For comparison only. To switch power automatically, open Performance > OMEN Gaming Hub.".into()
+                if v.omen_auto {
+                    "Automatic: on only while this game's readings need it."
+                } else if v.quiet_start {
+                    "Victus switches OMEN out of sight."
+                } else {
+                    "Balanced and Auto fans return after the game."
+                }
+                .into()
             }
         };
-        p.para(rect(x + 20., 344., 404., 56.), note, 12., BODY);
+        if i == 1 && !(fc5 && v.fc5_backup) {
+            p.toggle(rect(x + 20., 338., 404., 32.), "OMEN Performance and fan curve", v.omen_this, Act::Toggle(Tog::OmenGame));
+            p.text(rect(x + 20., 374., 404., 22.), note, 11.5, false, BODY, Align::Left);
+        } else {
+            p.para(rect(x + 20., 344., 404., 56.), note, 12., BODY);
+        }
     }
     let c = rect(X0, 424., CW, 137.);
     p.card(c, "GAME TOOLS");
@@ -1436,7 +1466,7 @@ fn tuning(p: &mut P, v: &View) {
         p.dropdown(rect(X0 + 20. + j as f32 * 209., 490., 195., 36.), k.title(), drop_value(v, d), d)
     }
     let msg = match pref.tools {
-        0 => "Start the tools enabled in Sensors. Tools already open stay under your control.",
+        0 => "Start the tools enabled in Sensors, Afterburner only if it has settings to apply. Open tools stay yours.",
         1 => "Use HWiNFO. Add RTSS for limiting, raw frames or missing FPS. Leave Afterburner closed.",
         2 => "Also start RTSS for its overlay. Keep your current overlay settings.",
         _ => "Keep Afterburner for GPU profiles. RTSS starts on demand. Afterburner may also launch it.",
@@ -1444,6 +1474,14 @@ fn tuning(p: &mut P, v: &View) {
     p.para(rect(X0 + 462., 466., 416., 68.), msg, 12.5, BODY);
     p.text(rect(X0 + 462., 527., 416., 22.), "Sensors switches have priority in every mode.", 11., false, MUTED, Align::Left);
     let c = rect(X0, 575., CW, 125.);
+    // Without RTSS or with Measure only the goal limits nothing.
+    if let (Verdict::Set { fps, why }, true, false) = (&v.suggest, v.rtss_games, pref.monitor_only) {
+        p.card(c, "SUGGESTED FOR THIS GAME");
+        p.para(rect(X0 + 20., 613., 611., 76.), why.clone(), 12.5, TEXT);
+        p.button(rect(X0 + 645., 589., 239., 39.), &format!("Set {fps} FPS"), Kind::Accent, Act::Btn(Btn::Suggest));
+        p.button(rect(X0 + 645., 643., 239., 39.), "Session review", Kind::Normal, Act::Nav(Page::Review));
+        return;
+    }
     p.card(c, "RTSS STATUS");
     let policy_rtss = v.tuning.flags([true; 3], false)[crate::policy::game_tools::Tool::Rtss.i()];
     let note = if !v.rtss_games {
@@ -1457,6 +1495,11 @@ fn tuning(p: &mut P, v: &View) {
     };
     let hint = if !v.auto_cpu {
         "Auto CPU is off. The CPU strategy needs Auto and an adaptive profile."
+    } else if v.center.options.managed()
+        && v.center.options.priority == crate::policy::center::Priority::Game
+        && matches!(pref.mode(), crate::policy::governor::Mode::Efficiency | crate::policy::governor::Mode::Balanced)
+    {
+        "Activity gives the game priority, so lower caps are not tested. CPU only."
     } else {
         use crate::policy::governor::Mode;
         match pref.mode() {
@@ -1466,7 +1509,14 @@ fn tuning(p: &mut P, v: &View) {
             Mode::HeatOnly => "Heat only follows the thermal controller without FPS tests.",
         }
     };
-    p.para(rect(X0 + 20., 613., 611., 40.), note, 12., if v.rtss_games { BODY } else { WARM });
+    let color = if v.rtss_games { BODY } else { WARM };
+    if let Some(n) = v.nvidia {
+        let (text, against) = n.note(pref.target());
+        p.text(rect(X0 + 20., 611., 611., 20.), note, 12., false, color, Align::Left);
+        p.text(rect(X0 + 20., 632., 611., 20.), text, 12., false, if against { WARM } else { BODY }, Align::Left);
+    } else {
+        p.para(rect(X0 + 20., 613., 611., 40.), note, 12., color);
+    }
     p.para(rect(X0 + 20., 655., 611., 38.), hint, 11.5, MUTED);
     if fc5 {
         let label = if v.fc5_backup { "Undo Far Cry 5 preset" } else { "Apply 90 FPS · 2.8–3.1 GHz" };
@@ -1478,13 +1528,16 @@ fn tuning(p: &mut P, v: &View) {
 }
 fn omen_page(p: &mut P, v: &View) {
     let a = rect(X0, 84., CW, 122.);
-    p.card(a, "AUTOMATION   /   ALL LISTED GAMES");
+    p.card(a, if v.omen_only.is_some() { "AUTOMATION   /   SELECTED GAMES" } else { "AUTOMATION   /   ALL LISTED GAMES" });
     p.toggle(rect(X0 + 20., 122., 280., 36.), "Switch OMEN with games", v.omen_games, Act::Toggle(Tog::Omen));
     p.toggle(rect(X0 + 323., 122., 330., 36.), "Allow mouse clicks in OMEN", v.omen_tap, Act::Toggle(Tog::OmenTap));
+    p.toggle(rect(X0 + 20., 160., 280., 36.), "Only when the game needs it", v.omen_auto, Act::Toggle(Tog::OmenAuto));
     p.text(
-        rect(X0 + 20., 164., 665., 24.),
-        if v.quiet_start {
-            "Quiet start uses an open OMEN window without mouse clicks. Manual tests can show OMEN."
+        rect(X0 + 323., 166., 561., 24.),
+        if v.omen_auto && !v.auto_cpu {
+            "Auto CPU is off, so Victus cannot measure the game. OMEN stays in Balanced."
+        } else if v.quiet_start {
+            "Victus switches OMEN out of sight. If its window is open, it closes first."
         } else {
             "When enabled, Victus can bring OMEN forward and move the pointer to click its controls."
         },
@@ -1498,7 +1551,11 @@ fn omen_page(p: &mut P, v: &View) {
         (
             "WHILE PLAYING ON AC",
             "Performance",
-            "Start the first listed game to use Manual and your saved Dynamic fan curve. Points stay unchanged.",
+            if v.omen_auto {
+                "On while the GPU needs more power than Balanced allows, with your fan curve. Off if it is not faster, hitches or runs hot."
+            } else {
+                "Start the first listed game to use Manual and your saved Dynamic fan curve. Points stay unchanged."
+            },
         ),
         ("AFTER PLAYING", "Balanced", "Restore Auto fans when the last game closes, you unplug or you turn switching off."),
     ]
@@ -1560,8 +1617,12 @@ fn omen_page(p: &mut P, v: &View) {
         "Switching is off. Use Check mode to read the selected tile."
     };
     p.para(rect(X0 + 271., 420., 596., 55.), msg, 13., TEXT);
-    let status = if v.omen_games && !v.omen_game.is_empty() {
+    let status = if v.omen_games && !v.omen_game.is_empty() && !v.omen_why.is_empty() {
+        format!("{}   ·   {}", v.omen_game, v.omen_why)
+    } else if v.omen_games && !v.omen_game.is_empty() {
         format!("Game   ·   {}", v.omen_game)
+    } else if let (true, Some(only)) = (v.omen_games, &v.omen_only) {
+        format!("Only for   ·   {only}")
     } else if v.omen_games {
         "No listed game running".into()
     } else {
@@ -1908,6 +1969,7 @@ pub mod tests {
             Act::Toggle(Tog::EndHidden),
             Act::Toggle(Tog::Omen),
             Act::Toggle(Tog::OmenTap),
+            Act::Toggle(Tog::OmenGame),
             Act::Btn(Btn::CheckOmen),
             Act::Btn(Btn::TestOmen),
             Act::Btn(Btn::CheckSensors),

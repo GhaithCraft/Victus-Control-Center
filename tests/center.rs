@@ -694,3 +694,47 @@ fn missing_data_cannot_poison_the_thermal_model() {
     assert_eq!(l.predictor.fit.seen, 0);
     assert!(!l.eligible);
 }
+
+#[test]
+fn hitches_are_matched_to_the_program_that_was_busy() {
+    let hitch = |s: i64| Hitch { segment: 1, offset_ms: s * 1000, phase: Phase::Play, span_us: 40000, worst_frame_us: 40000, before: None, after: None };
+    let mut t = Tracker::default();
+    let mut events = Vec::new();
+    // Two minutes alone with one hitch, two with chrome.exe and six, two with a quiet program.
+    for (k, (load, name, every)) in
+        [(Load::Clear, None, 24), (Load::Gpu, Some("chrome.exe"), 4), (Load::Cpu, Some("steam.exe"), 24)].into_iter().enumerate()
+    {
+        t.program = name.map(String::from);
+        for w in 0..24 {
+            if w % every == 0 {
+                events.push(hitch((k as i64 * 24 + w) * 5));
+            }
+            t.window(&events, load, None, 5000, 450, None, 90.);
+        }
+    }
+    let mut a = t.finish(&events, 0);
+    assert_eq!(a.programs.iter().map(|p| (p.name.as_str(), p.observed_ms, p.episodes)).collect::<Vec<_>>(), [("chrome.exe", 120000, 6), ("steam.exe", 120000, 1)]);
+    let text = a.culprit_text().unwrap();
+    assert_eq!(text, "Hitches came 6.0 times as often while chrome.exe was busy. Close it and compare.");
+    let ar = victus::arabic::tr(&text);
+    assert!(ar.contains("chrome.exe") && !ar.contains("Hitches"), "{ar}");
+    // Exports hide the names unless you chose to include them.
+    let record = Record { summary: Some(Study { impact: a.clone(), ..Default::default() }), ..Default::default() };
+    for names in [false, true] {
+        let mut r = record.clone();
+        r.sanitize(names);
+        assert_eq!(serde_json::to_string(&r).unwrap().contains("chrome.exe"), names);
+    }
+    // As many hitches alone: no program is named.
+    a.alone.episodes = 6;
+    assert_eq!(a.culprit(), None);
+}
+#[test]
+fn the_program_behind_a_load_is_named() {
+    let mut s = snap(0);
+    attribute(&mut s, 7, &[proc(7, FC5, 25.), proc(8, "chrome.exe", 1.), proc(9, "steam.exe", 9.)], &[e(7, 1, 1, 80.), e(8, 1, 2, 18.)]);
+    for (load, name) in [(Load::Gpu, Some("chrome.exe")), (Load::Both, Some("chrome.exe")), (Load::Cpu, Some("steam.exe")), (Load::Clear, None)] {
+        s.load = load;
+        assert_eq!(s.rival().as_deref(), name);
+    }
+}
