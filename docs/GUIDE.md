@@ -1,6 +1,6 @@
 # Detailed guide
 
-How each part of Victus Control Center 15.7.1 works, and the rules it follows. For a short
+How each part of Victus Control Center 15.11.2 works, and the rules it follows. For a short
 overview read the [README](../README.md); for what changed in each version read the
 [changelog](../CHANGELOG.md). An [Arabic guide](GUIDE-AR.md) covers the everyday steps.
 
@@ -20,6 +20,9 @@ Downloads, renders, music and game servers keep running.
 
 - **No sleep in between.**
   - Windows is kept awake while the screen is off.
+  - It does not ask for sign-in afterwards (new in 15.7.2). Your sign-in setting comes back
+    when the guard ends, and a real sleep still locks the PC. To lock it yourself, press Win+L.
+    With **Keep PC awake while display is off** switched off, Windows follows its own setting.
   - On Modern Standby laptops such as the Victus 16, the usual way of turning the screen
     off puts the PC to sleep. The guard uses Windows' own display timeout instead.
 - **Nothing turns it back on by accident.**
@@ -56,6 +59,40 @@ Downloads, renders, music and game servers keep running.
 
 ![The Sleep guard page](images/sleep-guard.png)
 
+### Screen off while you are away (new in 15.11.0)
+
+**Turn the screen off by itself** is separate from the display guard above. After 15 minutes without mouse
+or keyboard, or the time you set from 1 to 120 minutes, the screen goes off. Renders and downloads go on.
+
+- Touching the mouse, touchpad or keyboard wakes it. The charger and devices being connected or removed
+  do not: if Windows lights the screen for them, it shows black and goes off again.
+- No mouse is switched off, no administrator permission is needed, and Windows does not ask for sign-in.
+- It waits while a program asks Windows to keep the screen on, such as a video, or a listed game is in
+  front, as with a controller.
+- While the switch is on, the PC stays awake and Windows' own screen and sleep times do not apply, on
+  battery too. Sleep from the Start menu, the power button or the lid works as usual.
+- The lock screen ends it, because no program sees your keys there.
+- If the program is ended by force while the screen is off, the screen can go off after 1 second without
+  input until Victus starts again and puts the time back.
+
+### Graphics card stuck after plugging in the charger
+
+After a replug the graphics card can stay at its lowest speed (210 MHz) and report far more power
+than it uses, so games are very slow. Victus (new in 15.9.0) reads the card every five seconds for
+five minutes after the charger is plugged in, after a resume and at its start. After four such
+readings in a row a notification asks whether to fix it. Click it, or open Victus, to choose **hibernate**; save
+your work first and keep the charger plugged in. When the PC is off, press the power button. If the
+card is stuck again, restart the PC. Nothing is changed or hibernated without your answer.
+
+### WhatsApp on a busy PC
+
+**Keep WhatsApp fast** on the System page (new in 15.8.0, on by default) looks after WhatsApp and
+its web pages every five seconds. It raises them to above normal priority and turns Windows'
+efficiency mode off for them. While a listed game runs they stay at normal priority. It works
+while Victus runs, also from the notification area. If the log says WhatsApp "was lowered again",
+WhatsApp or another program changes the priority back, and Victus raises it again. It cannot speed
+up a slow connection or WhatsApp's own servers.
+
 ### Games and automatic CPU profiles
 
 - **Game library.** Add a game by picking its EXE, or by typing its name. Each game shows
@@ -90,6 +127,22 @@ Downloads, renders, music and game servers keep running.
   RivaTuner Statistics Server (RTSS) when it is monitoring the game.
 
 ![The Games page](images/games.png)
+
+### A cooler CPU while a render runs (new in 15.11.0)
+
+With Auto CPU and **Smart control** on, **Keep a render cool and awake** (Overview, Activity) holds the
+CPU at 3 GHz while Blender, Cycles, V-Ray or FFmpeg renders, or at your global cap if that is lower. It also
+keeps Windows awake.
+
+- A render behind the window you use is cooled within about 10 seconds. In the window you work in, and
+  for FFmpeg, it starts after 10 seconds of steady work, so moving a scene around does not count. It ends at least
+  20 seconds after the render does, and your earlier CPU settings return, also after a crash.
+- A listed game comes first and keeps its own settings.
+- The cap holds for the whole CPU, so other programs slow down too. Nothing changes on battery.
+- A render on the CPU gets slower: about 15% in a short test, with CPU power down from 48 W to 36 W.
+  Rendering on the graphics card (Cycles, OptiX) is much faster.
+- It works with the screen off too. If the render ends in the dark, your CPU settings return after the
+  screen is on again.
 
 ### Adaptive thermal engine (opt-in)
 
@@ -247,8 +300,9 @@ counters disagree, or whose frame generation or graphics labels differ from the 
 
 Victus also reads the driver profile that **NVIDIA App** uses for each listed game, or the global
 one: Max Frame Rate, VSync and power mode. It reads them about a minute after it starts, with every
-setup check, and when you open Game tuning, but not while a listed game runs. If Max Frame Rate is
-below the goal, Victus uses it as the goal of the session and suggests a matching one. Other NVIDIA
+setup check, when you add a game or plug in the charger, and when you open Game tuning, but not while a
+listed game runs. A game without a goal of its own follows Max Frame Rate, or 120 FPS without one. If
+Max Frame Rate is below the goal you chose, Victus uses it as the goal of the session and suggests a matching one. Other NVIDIA
 settings, such as Smooth Motion and DLSS overrides, are not read.
 
 The button saves the goal for the next session. Victus never changes it, or a game's own graphics

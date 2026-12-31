@@ -10,7 +10,7 @@ use crate::policy::adaptive::{
     CTL_SAFE_MARGIN, GUARD_MARGIN, SOURCE_HWINFO, SOURCE_WINDOWS,
 };
 use crate::policy::auto_cpu::{change_game, parse_games, AutoCpuState, AutoNoticeState, DEFAULT_GAMES};
-use crate::policy::auto_profile::{choose_game, game_profile, new_auto_session, AutoProfileConfig, AutoProfileSession, ProfileStore};
+use crate::policy::auto_profile::{choose_game, game_profile, new_auto_session, render_profile, AutoProfileConfig, AutoProfileSession, ProfileStore};
 use crate::policy::builtin_sensors::{
     effective_target, hwinfo_starting, merge_calibration, pick_source, wait_reason, Calibrator, HWINFO_STARTING, SOURCE_NONE,
 };
@@ -229,6 +229,9 @@ impl App {
                     let key = name.trim().to_lowercase();
                     self.selected_game = self.game_names.iter().position(|n| *n == key);
                     self.reveal_selection();
+                    // The new game can have its own profile in NVIDIA App.
+                    self.setup.checked_at = None;
+                    self.check_nvidia_if_stale();
                 }
                 true
             }
@@ -398,8 +401,10 @@ impl App {
             }
             self.tune.game.clear();
         }
-        if self.active || self.releasing || (self.display_known && self.display_off) || self.cpu_paused_until.is_some_and(|t| now < t)
-        {
+        // In the dark only a render is looked after: it may start then, and go on.
+        let dark = self.active || self.releasing || (self.display_known && self.display_off);
+        let cool = !self.releasing && !self.protected_sleep && (self.auto_session.is_none() || self.center.cooling) && self.render_to_cool().is_some();
+        if (dark && !cool) || self.cpu_paused_until.is_some_and(|t| now < t) {
             self.cpu_state = AutoCpuState::default();
             return;
         }
@@ -452,6 +457,12 @@ impl App {
                 return;
             }
         };
+        let render = if name.is_empty() { self.render_to_cool() } else { None };
+        if let Some(r) = &render {
+            name = r.clone();
+        } else if dark {
+            return;
+        }
         if name.is_empty() {
             let Some(delay) = self.auto_session.as_ref().map(|s| s.delay_seconds) else {
                 self.sensor_status("Idle | sensor polling off");
@@ -468,7 +479,7 @@ impl App {
                 return;
             };
             if !self.cpu_state.ready(now, false, delay) {
-                self.auto_message(format!("Waiting {delay} seconds after last game before restore."));
+                self.auto_message(format!("Waiting {delay} seconds before restoring the CPU settings."));
                 return;
             }
             if self.active || self.releasing {
@@ -490,10 +501,18 @@ impl App {
             }
         }
         self.cpu_state.ready(now, true, self.saved.auto_profile.delay_seconds);
-        let cfg = game_profile(&name, &self.saved.auto_profile, &self.saved.game_profiles);
+        let cfg = match &render {
+            Some(_) => render_profile(&self.saved.auto_profile),
+            None => game_profile(&name, &self.saved.auto_profile, &self.saved.game_profiles),
+        };
         if let Err(e) = self.start_auto_session(&name, &cfg) {
             self.auto_message(format!("Auto blocked: {e}"));
             return;
+        }
+        if render.is_some() {
+            // Not a game: no report, no learning, no frames.
+            self.center.cooling = true;
+            self.report = None;
         }
         let s = self.auto_session.clone().expect("session");
         if !s.game.is_empty() {
@@ -545,8 +564,9 @@ impl App {
         if !self.session_verified {
             self.session_verified = true;
             logf!("Auto game profile verified: {}; game={name}", go_values(&s.target[..count]));
-            if s.notifications {
-                profile_notice(self, "Gaming mode active", &format!("{name}: {}. AC CPU settings verified.", cap_name(s.target[0])));
+            if s.notifications && !dark {
+                let title = if render.is_some() { "Cooling a render" } else { "Gaming mode active" };
+                profile_notice(self, title, &format!("{name}: {}. AC CPU settings verified.", cap_name(s.target[0])));
             }
         }
         self.center.last_verify = super::sys::mono_ms();
@@ -554,10 +574,12 @@ impl App {
             self.auto_message("CPU writes paused for this session.");
             return;
         }
-        self.for_frames(&pids);
-        if let Err(e) = self.adjust_session(now, &pids) {
-            self.auto_message(format!("Adaptive write failed: {e}"));
-            return;
+        if render.is_none() {
+            self.for_frames(&pids);
+            if let Err(e) = self.adjust_session(now, &pids) {
+                self.auto_message(format!("Adaptive write failed: {e}"));
+                return;
+            }
         }
         let s = self.auto_session.clone().expect("session");
         let v = [s.target[0], s.target[1], s.target[2]];
@@ -764,6 +786,7 @@ impl App {
         }
         self.close_windows_sensors();
         self.auto_session = None;
+        self.center.cooling = false;
         self.center.pid = 0;
         self.center.cpu_lock = false;
         self.center.invalidate();
@@ -1791,6 +1814,7 @@ impl App {
             return;
         }
         match then {
+            Then::Hibernate => self.gpu_hibernate(),
             Then::ResetGames => {
                 self.commit_games(DEFAULT_GAMES);
             }

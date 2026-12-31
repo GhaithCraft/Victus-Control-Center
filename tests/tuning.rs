@@ -72,14 +72,14 @@ fn old_settings_migrate_without_changes() {
         r#"{"AutoCPU":true,"GameNames":"rdr2.exe","HWiNFOChosen":true,"RTSSWithGames":false,"EndHiddenGameTools":true}"#,
     ));
     assert!(s.auto_cpu && s.hwinfo_chosen && s.end_hidden_tools && !s.rtss_games);
-    assert_eq!(s.prefs(GAME).fps, 90);
+    assert_eq!(s.prefs(GAME).fps, 120);
     assert!(!s.to_json().contains("GameTuning"));
     let mut p = s.prefs(GAME);
     p.set(Key::Generation, 3);
     p.tools = 2;
     s.tuning.insert(GAME.into(), p);
     assert_eq!(Settings::load(Some(&s.to_json())), s);
-    assert_eq!(s.prefs("other.exe"), Preferences::default());
+    assert_eq!(s.prefs("other.exe"), Preferences { fps: 120, ..Default::default() });
 }
 #[test]
 fn per_game_validation_rejects_bad_choices() {

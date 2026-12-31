@@ -54,6 +54,10 @@ fn in_front(pids: &[u32]) -> Option<bool> {
     (pid != 0).then(|| pid == pids[0])
 }
 impl App {
+    /// A listed game in front: with a controller, neither mouse nor keyboard moves.
+    pub(super) fn game_in_front(&self) -> bool {
+        !self.center.cooling && self.auto_session.is_some() && in_front(&self.tune.pids) == Some(true)
+    }
     pub(super) fn active_preferences(&self, name: &str) -> Preferences {
         if !self.tune.game.is_empty() && (name.is_empty() || self.tune.game == name) {
             self.tune.prefs
@@ -120,17 +124,23 @@ impl App {
             self.sync_tool_settings();
         }
     }
+    /// What NVIDIA App sets for a game; its global settings for one added since the last reading.
+    pub(super) fn nvidia(&self, game: &str) -> Option<crate::policy::nvidia::Nvidia> {
+        let read = &self.setup.nvidia;
+        read.get(game).or_else(|| read.get(crate::win::nvidia::OTHERS)).copied()
+    }
     /// The game's settings for play. Frames that NVIDIA App stops are no reason for more CPU speed
     /// or OMEN Performance, so its stricter limit becomes the goal.
     pub(super) fn play_prefs(&self, game: &str) -> Preferences {
         let mut p = self.saved.prefs(game);
-        if let Some(f) = self.setup.nvidia.get(game).and_then(|n| n.fps).filter(|_| p.multiple() == 1) {
-            p.fps = p.fps.min(f);
+        if p.multiple() == 1 {
+            let chosen = self.saved.tuning.get(game).map(|t| t.fps);
+            p.fps = crate::policy::nvidia::goal(chosen, self.nvidia(game).and_then(|n| n.fps), p.fps);
         }
         p
     }
     pub(super) fn suggestion(&self, game: &str) -> crate::policy::suggest::Verdict {
-        crate::policy::suggest::suggest(&self.reports, game, self.saved.prefs(game), self.setup.nvidia.get(game).copied())
+        crate::policy::suggest::suggest(&self.reports, game, self.saved.prefs(game), self.nvidia(game))
     }
     /// The last game played, when its goal has a better one.
     pub(super) fn better_goal(&self) -> Option<String> {
@@ -203,7 +213,7 @@ impl App {
             self.tune.game = name.into();
             self.tune.status_game = name.into();
             self.tune.prefs = self.play_prefs(name);
-            if self.tune.prefs.fps < self.saved.prefs(name).fps {
+            if self.tune.prefs.fps != self.saved.prefs(name).fps {
                 logf!("FPS control: {name} follows NVIDIA App's limit of {} FPS.", self.tune.prefs.fps);
             }
             self.tune.missing = 0;

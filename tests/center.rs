@@ -738,3 +738,37 @@ fn the_program_behind_a_load_is_named() {
         assert_eq!(s.rival().as_deref(), name);
     }
 }
+#[test]
+fn a_steady_render_is_cooled_and_a_game_comes_first() {
+    let at = 50_000;
+    let look = |cpu, game: u32| {
+        let mut s = Snapshot { at, seq: 9, ac: Some(true), front: Some(8), ..Default::default() };
+        attribute(&mut s, game, &[proc(7, FC5, 25.), proc(8, "blender.exe", cpu)], &[e(7, 1, 1, 88.)]);
+        s
+    };
+    let s = look(40., 0);
+    let blender = Some("blender.exe".to_string());
+    assert_eq!(s.render_to_cool(at, 40_000, None), blender);
+    // Moving a scene around, or a reading that is too old.
+    assert_eq!(s.render_to_cool(at, 45_000, None), None);
+    assert_eq!(s.render_to_cool(at, 0, None), None);
+    assert_eq!(s.render_to_cool(at + 13_000, 40_000, None), None);
+    // Readings come 5 to 10 s late: a long render must stay cooled between two of them.
+    assert_eq!(s.render_to_cool(at + 10_500, 0, Some("blender.exe")), blender);
+    // A render behind the window you use is cooled at once; FFmpeg waits as before.
+    let mut hidden = Snapshot { front: Some(3), ..s.clone() };
+    assert_eq!(hidden.render_to_cool(at, at, None), blender);
+    hidden.renderer.as_mut().unwrap().name = "ffmpeg.exe".into();
+    assert_eq!(hidden.render_to_cool(at, at, None), None);
+    // Two of twenty threads busy since it started 3 s ago.
+    assert_eq!(CpuTimes::since_start(100, 60_000_000, 30_000_100, 20), Some(10.));
+    assert_eq!(CpuTimes::since_start(0, 60_000_000, 30_000_100, 20), None);
+    // Blender open without a render, and a render beside a game.
+    assert_eq!(look(1., 0).render_to_cool(at, 40_000, None), None);
+    assert_eq!(look(40., 7).render_to_cool(at, 40_000, None), None);
+    // Blender hands over to FFmpeg: one session.
+    assert_eq!(s.render_to_cool(at, 0, Some("ffmpeg.exe")).as_deref(), Some("ffmpeg.exe"));
+    // One that only the user knows about, until it is unmarked.
+    let marked = Snapshot { marked: true, ..look(1., 0) };
+    assert_eq!(marked.render_to_cool(at, 0, None).as_deref(), Some("Render"));
+}

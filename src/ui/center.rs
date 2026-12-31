@@ -163,7 +163,7 @@ fn controls(p: &mut P, c: &Panel) {
         explain(p, RIGHT, y + 31., "Only if Victus did not notice it. A render is a video or 3D export, as in Blender.", MUTED);
     }
     if !c.options.managed() {
-        explain(p, LEFT, 544., "Choose Smart control to limit the game in the background, stay awake during a render and set a priority.", BODY);
+        explain(p, LEFT, 544., "Choose Smart control to limit the game in the background, look after renders and set a priority.", BODY);
         return;
     }
     p.toggle(rect(LEFT, 540., 420., 28.), "Lower FPS in the background", c.options.background_limit, Act::Btn(Btn::Center(A::Background)));
@@ -176,8 +176,8 @@ fn controls(p: &mut P, c: &Panel) {
     };
     let msg: String = msg;
     explain(p, LEFT, 571., &msg, tone);
-    p.toggle(rect(RIGHT, 540., 420., 28.), "Stay awake during a render", c.options.keep_render_awake, Act::Btn(Btn::Center(A::Work)));
-    explain(p, RIGHT, 571., "Windows does not sleep while a render runs on AC power.", MUTED);
+    p.toggle(rect(RIGHT, 540., 420., 28.), "Keep a render cool and awake", c.options.keep_render_awake, Act::Btn(Btn::Center(A::Work)));
+    explain(p, RIGHT, 571., "On AC power: no sleep, and the CPU at 3 GHz or less. A game keeps its own settings. Needs Auto CPU.", MUTED);
     label(p, LEFT, 606., 420., "Priority while playing", 13., TEXT);
     for (i, k) in [Priority::Game, Priority::Both, Priority::Render].into_iter().enumerate() {
         let kind = if k == c.options.priority { Kind::Accent } else { Kind::Normal };

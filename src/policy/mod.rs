@@ -19,6 +19,7 @@ pub mod tray_start;
 pub mod input_lock;
 #[cfg(test)]
 pub(crate) mod gorand;
+pub mod gpu_lock;
 pub mod guard_health;
 pub mod hwinfo_check;
 pub mod hwinfo_launch;
@@ -31,6 +32,7 @@ pub mod frame_stream;
 pub mod power;
 pub mod nvidia;
 pub mod protected;
+pub mod rest;
 pub mod rtss;
 pub mod sample;
 pub mod selection;

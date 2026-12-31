@@ -58,6 +58,8 @@ const BEAT_LIMIT: u64 = 5000;
 const REHOOK: u64 = 30_000;
 
 static LOCKING: AtomicBool = AtomicBool::new(false);
+/// The black layer alone, without the key lock (win::rest).
+static COVER: AtomicBool = AtomicBool::new(false);
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 static BEAT: AtomicU64 = AtomicU64::new(0);
@@ -121,7 +123,7 @@ unsafe fn sync_blackout(refresh: bool) {
     if h.is_null() {
         return;
     }
-    let want = locking();
+    let want = dark() && answers();
     if want && (!shown || refresh) {
         cover(h);
     } else if !want && shown {
@@ -173,9 +175,9 @@ fn blackout_run(tx: std::sync::mpsc::Sender<u32>) {
                 // Every 2 s back on top: a window that became topmost later would cover it.
                 ticks = ticks.wrapping_add(1);
                 sync_blackout(msg.message == WM_TIMER && ticks.is_multiple_of(8));
-                if !LOCKING.load(SeqCst) {
+                if !dark() {
                     let _gate = BL_GATE.lock().unwrap_or_else(|e| e.into_inner());
-                    if !LOCKING.load(SeqCst) {
+                    if !dark() {
                         if BL_THREAD.load(SeqCst) == me {
                             BL_THREAD.store(0, SeqCst);
                         }
@@ -197,8 +199,27 @@ fn blackout_run(tx: std::sync::mpsc::Sender<u32>) {
     }
 }
 
+fn answers() -> bool {
+    unsafe { GetTickCount64() }.saturating_sub(BEAT.load(SeqCst)) < BEAT_LIMIT
+}
+
 fn locking() -> bool {
-    LOCKING.load(SeqCst) && unsafe { GetTickCount64() }.saturating_sub(BEAT.load(SeqCst)) < BEAT_LIMIT
+    LOCKING.load(SeqCst) && answers()
+}
+
+fn dark() -> bool {
+    LOCKING.load(SeqCst) || COVER.load(SeqCst)
+}
+
+/// Shows or hides the black layer alone: your keys and mouse keep working.
+pub fn blacken(on: bool) {
+    COVER.store(on, SeqCst);
+    if on {
+        beat();
+        blackout_start();
+    } else {
+        blackout_sync();
+    }
 }
 
 /// Called by the window thread while a guard runs (every poll): proves it still answers.

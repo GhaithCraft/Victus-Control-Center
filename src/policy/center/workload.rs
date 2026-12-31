@@ -189,6 +189,11 @@ impl CpuTimes {
         let pct = total_100ns.checked_sub(t)? as f64 / (dt as f64 * 100. * threads as f64);
         (pct <= 101.).then_some(pct.min(100.))
     }
+    /// A program seen for the first time has no earlier reading: its average since it started.
+    pub fn since_start(born: u64, total_100ns: u64, wall_100ns: u64, threads: u32) -> Option<f64> {
+        let age = wall_100ns.checked_sub(born).filter(|&v| v > 0 && born != 0 && threads != 0)?;
+        Some((total_100ns as f64 * 100. / (age as f64 * threads as f64)).min(100.))
+    }
     pub fn prune(&mut self, ms: i64) {
         self.last.retain(|_, x| x.2 == ms);
     }
@@ -233,6 +238,29 @@ impl Snapshot {
             Load::Clear | Load::Unknown => None,
         }?;
         (!p.name.is_empty()).then(|| p.name.clone())
+    }
+    /// The render to cool (15.11.0). In the window you work in, a first look waits for 10 s of
+    /// steady work (`since`), so moving a scene around does not count. One behind it counts at
+    /// once (15.11.2): the CPU is hottest in a render's first seconds. FFmpeg always waits, as
+    /// other programs use it for a moment. `held` is the render already cooled, kept through a
+    /// change of renderer. One marked by the user counts at once.
+    pub fn render_to_cool(&self, now: i64, since: i64, held: Option<&str>) -> Option<String> {
+        // Sampled every 5 s and read a step later: a reading in use is up to 10 s old.
+        if self.seq == 0 || self.gap || !(0..12_000).contains(&(now - self.at)) || self.game.is_some() {
+            return None;
+        }
+        let found = match &self.renderer {
+            Some(p)
+                if held.is_some()
+                    || (self.front != Some(p.pid) && p.name != "ffmpeg.exe")
+                    || (since > 0 && self.at - since >= 10_000) =>
+            {
+                p.name.as_str()
+            }
+            _ if self.marked => "Render",
+            _ => return None,
+        };
+        Some(held.unwrap_or(found).to_string())
     }
     pub fn fresh(&self, now: i64) -> bool {
         self.seq != 0 && !self.gap && (0..=2600).contains(&(now - self.at))

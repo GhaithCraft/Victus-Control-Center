@@ -3,6 +3,15 @@
 const VSYNC_ON: u32 = 0x4781_4940;
 const POWER_MAX: u32 = 1;
 
+/// The goal of a session: the one you chose, unless NVIDIA App stops the game earlier. Without a
+/// choice it is NVIDIA App's limit, so that the two never pull apart.
+pub fn goal(chosen: Option<u32>, limit: Option<u32>, default: u32) -> u32 {
+    match (chosen, limit) {
+        (Some(c), Some(l)) => c.min(l),
+        (c, l) => c.or(l).unwrap_or(default),
+    }
+}
+
 /// The driver settings of one game: its own, or the global ones it follows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Nvidia {
@@ -30,5 +39,20 @@ impl Nvidia {
             Some(f) => (format!("NVIDIA App limits this game to {f} FPS. That fits the goal."), false),
             None => ("NVIDIA App sets no FPS limit for this game.".into(), false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::goal;
+
+    #[test]
+    fn the_goal_never_works_against_nvidia_app() {
+        assert_eq!(goal(None, None, 120), 120);
+        assert_eq!(goal(None, Some(144), 120), 144);
+        assert_eq!(goal(None, Some(60), 120), 60);
+        assert_eq!(goal(Some(90), Some(120), 120), 90);
+        assert_eq!(goal(Some(120), Some(60), 120), 60);
+        assert_eq!(goal(Some(100), None, 120), 100);
     }
 }

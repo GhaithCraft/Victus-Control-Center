@@ -426,6 +426,23 @@ pub struct NvFacts {
 }
 
 impl Nvml {
+    /// The graphics clock, reported power and why the clock is held down. Reading only.
+    pub fn clock_state(&self) -> Option<crate::policy::gpu_lock::Sample> {
+        if !self.ok {
+            return None;
+        }
+        let (mut clock, mut mw, mut reasons) = (0u32, 0u32, 0u64);
+        let at = &mut reasons as *mut u64 as usize;
+        unsafe {
+            // Older drivers know the reasons only under their first name.
+            let ok = self.call("nvmlDeviceGetClockInfo", &[self.h, 0, &mut clock as *mut u32 as usize]) == 0
+                && self.call("nvmlDeviceGetPowerUsage", &[self.h, &mut mw as *mut u32 as usize]) == 0
+                && (self.call("nvmlDeviceGetCurrentClocksEventReasons", &[self.h, at]) == 0
+                    || self.call("nvmlDeviceGetCurrentClocksThrottleReasons", &[self.h, at]) == 0);
+            ok.then_some(crate::policy::gpu_lock::Sample { clock_mhz: clock, watts: mw as f64 / 1000.0, reasons })
+        }
+    }
+
     /// The driver version, video memory and BAR1 sizes, and the PCIe link (the most it runs at
     /// and now). Reading only.
     pub fn setup_facts(&self) -> Result<NvFacts, String> {

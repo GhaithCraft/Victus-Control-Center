@@ -286,12 +286,20 @@ fn handle(app: &mut App, ev: Event) {
         Event::Timer(id) => match id {
             crate::win::omen::TIMER => app.omen_tick(),
             crate::win::center::TIMER => app.meter_tick(),
+            crate::win::center::TIMER_PICKUP => app.pickup_tick(),
+            crate::win::whatsapp::TIMER => app.whatsapp_tick(),
+            crate::win::gpu_lock::TIMER => app.gpu_tick(),
+            crate::win::rest::TIMER => app.rest_tick(),
             TIMER_FRAMES => app.frames_tick(),
             TIMER_TOOL_START => app.tool_start_tick(),
             TIMER_AUTO_CPU => app.auto_cpu_tick(),
             TIMER_TOOL_CLOSE => app.tool_close_tick(),
             TIMER_POLL => app.poll(),
             crate::win::app::TIMER_WAKE => app.wake_tick(),
+            crate::win::app::TIMER_SIGN_IN => {
+                app.kill_timer(crate::win::app::TIMER_SIGN_IN);
+                crate::win::sign_in::release("guard ended");
+            }
             TIMER_HWINFO_TEST => app.hwinfo_test_tick(),
             TIMER_REFRESH => app.refresh_tick(),
             TIMER_TRAY => tray_ready(app),
@@ -310,6 +318,7 @@ fn handle(app: &mut App, ev: Event) {
             if let Err(e) = app.finish_auto_session() {
                 logf!("Shutdown CPU recovery pending: {e}");
             }
+            app.rest_end("Windows shutdown", false);
             if app.active {
                 app.stop("Windows shutdown", false);
             }
@@ -329,6 +338,8 @@ fn handle(app: &mut App, ev: Event) {
             }
         }
         Event::TrayOpen => reveal(app),
+        // The question alone, without opening the window behind it.
+        Event::BalloonClick if app.gpu_ask() => {}
         Event::BalloonClick => {
             // The one that named a possible game opens the Games page, its name in the box.
             if app.games_balloon {
@@ -361,6 +372,7 @@ fn exit(app: &mut App) {
     }
     app.omen_exit(true);
     app.close_tools_on_exit(true);
+    app.rest_end("exit", false);
     let active = app.active;
     app.stop("exit", active);
     app.effects.push(Effect::Destroy);
@@ -467,6 +479,14 @@ fn act(app: &mut App, a: Act) {
             Btn::AuthorizeGuard => app.authorize_standby(),
             Btn::Test => app.begin(true),
             Btn::DisplayOff => app.begin(false),
+            Btn::RestTime(longer) => {
+                let was = app.saved.rest_minutes;
+                app.saved.rest_minutes = crate::policy::rest::step(was, longer);
+                if app.save_settings().is_err() {
+                    app.saved.rest_minutes = was;
+                }
+                app.rest_configure();
+            }
             Btn::Wake => app.manual_restore(),
             Btn::BrowseGame => app.effects.push(Effect::PickGame),
             Btn::RemoveGame => app.remove_game(),
@@ -499,6 +519,14 @@ fn act(app: &mut App, a: Act) {
             Tog::KeepAwake => app.toggle_saved(|s| &mut s.keep_awake, true),
             // Applies from the next guard.
             Tog::WakeShortcut => app.toggle_saved(|s| &mut s.wake_shortcut_only, false),
+            Tog::ScreenRest => {
+                app.toggle_saved(|s| &mut s.screen_rest, false);
+                app.rest_configure();
+            }
+            Tog::WhatsApp => {
+                app.toggle_saved(|s| &mut s.whatsapp_fast, false);
+                app.whatsapp_tick();
+            }
             Tog::AutoSleep => {
                 app.toggle_saved(|s| &mut s.auto_sleep, true);
                 app.authorize_standby();
@@ -607,6 +635,7 @@ fn view_of(a: &App) -> View {
         .unwrap_or_default();
     let session = a.auto_session.as_ref().map(|s| format!("{} · {}", s.game, forms::cap_name(s.target[0]))).unwrap_or_default();
     let cpu_title = match (&a.auto_session, a.applied) {
+        (Some(s), _) if a.center.cooling => format!("Render · {}", forms::cap_name(s.target[0])),
         (Some(s), _) => format!("Game session · {}", forms::cap_name(s.target[0])),
         (None, None) => "Not available".to_string(),
         (None, Some(_)) => String::new(),
@@ -650,7 +679,10 @@ fn view_of(a: &App) -> View {
         guard_active: a.active,
         devices: a.device_labels(),
         keep_awake: a.saved.keep_awake,
+        whatsapp_fast: a.saved.whatsapp_fast,
         wake_shortcut: a.saved.wake_shortcut_only,
+        screen_rest: a.saved.screen_rest,
+        rest_minutes: a.saved.rest_minutes,
         auto_sleep: a.saved.auto_sleep,
         standby_ready: a.standby.is_some(),
         control_mode: a.saved.center.mode,
@@ -722,7 +754,7 @@ fn view_of(a: &App) -> View {
             Some(g) if a.ui.page() == Page::Tuning => a.suggestion(g),
             _ => Default::default(),
         },
-        nvidia: selected.and_then(|g| a.setup.nvidia.get(g).copied()),
+        nvidia: selected.and_then(|g| a.nvidia(g)),
         review: if a.ui.page() == Page::Review {
             crate::policy::tuning::review(&a.reports, selected.map(|s| s.as_str()).unwrap_or(""), crate::win::sys::utc_offset_min())
         } else {
@@ -936,6 +968,7 @@ fn reveal(app: &mut App) {
         _ => {}
     }
     app.set_timer(TIMER_REFRESH, 2000);
+    app.gpu_ask();
 }
 
 /// Closing the window hides it in the notification area. Without the icon there the window
@@ -1127,7 +1160,8 @@ fn raw_input(kind: u32, device: HANDLE) {
     APP.with(|a| {
         let Ok(mut g) = a.try_borrow_mut() else { return };
         let Some(app) = g.as_mut() else { return };
-        if !app.active || !app.raw_input || !app.seen_off {
+        let resting = app.rest.since.is_some();
+        if !app.raw_input || !(resting || app.active && app.seen_off) {
             return;
         }
         let keyboard = match kind {
@@ -1151,7 +1185,12 @@ fn raw_input(kind: u32, device: HANDLE) {
             let changed = explains_wake(app.changed_at, now);
             input_source(keyboard, ident, known, arrived, changed, now)
         };
-        app.input_from(source);
+        if resting {
+            let changed = explains_wake(app.changed_at, crate::win::sys::mono_ms());
+            app.rest_input(source, changed);
+        } else {
+            app.input_from(source);
+        }
     });
 }
 
@@ -1836,10 +1875,18 @@ pub fn run(mut app: App, auto_start: bool) {
             UpdateWindow(hwnd);
         }
         dispatch_with(|app| {
+            if !app.center.readonly {
+                app.set_timer(crate::win::whatsapp::TIMER, crate::win::whatsapp::EVERY);
+                app.whatsapp_tick();
+            }
+            if crate::win::power::on_ac() {
+                app.gpu_check("at the start");
+            }
             if app.saved.center.mode != crate::policy::center::Mode::Safe {
                 app.hwinfo_act(HwinfoEvent::AppStart);
             }
             app.configure_standby();
+            app.rest_configure();
             app.locate_tools();
             app.restore_limit();
             app.open_meter();
@@ -1875,6 +1922,8 @@ pub fn run(mut app: App, auto_start: bool) {
             if app.active {
                 let _ = std::fs::write(app.session_dir.join("release"), "release");
             }
+            crate::win::sign_in::release("program closing");
+            app.whatsapp.release();
             windows_sys::Win32::System::Power::SetThreadExecutionState(windows_sys::Win32::System::Power::ES_CONTINUOUS);
             if app.notify != 0 {
                 UnregisterPowerSettingNotification(app.notify);

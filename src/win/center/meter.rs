@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::sync::{mpsc, Arc, Mutex};
 use windows_sys::Win32::{
     Foundation::FILETIME,
-    System::{Diagnostics::ToolHelp::*, Power::*, Threading::*},
+    System::{Diagnostics::ToolHelp::*, Power::*, SystemInformation::GetSystemTimeAsFileTime, Threading::*},
     UI::WindowsAndMessaging::*,
 };
 
@@ -72,6 +72,11 @@ fn processes(clock: &mut CpuTimes, ms: i64, threads: u32) -> Option<Vec<Process>
                 if let Some((born, value)) = times(pid) {
                     p.born = born;
                     p.cpu = clock.measure(pid, born, value, ms, threads);
+                    if p.cpu.is_none() && p.render() {
+                        let mut t: FILETIME = std::mem::zeroed();
+                        GetSystemTimeAsFileTime(&mut t);
+                        p.cpu = CpuTimes::since_start(born, value, ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64, threads);
+                    }
                 }
                 processes.push(p);
             }

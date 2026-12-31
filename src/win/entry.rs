@@ -87,6 +87,7 @@ pub fn main() {
         let r = device::worker_mutex().and_then(|lock| {
             let r = device::recover_pending();
             crate::win::display_off::restore("emergency restore");
+            crate::win::sign_in::release("emergency restore");
             drop(lock);
             r
         });
@@ -122,6 +123,7 @@ pub fn main() {
     // the instance lock held: a running instance may be guarding with it.
     crate::win::display_off::restore("left by an earlier run");
     crate::win::display_off::repair();
+    crate::win::sign_in::release("left by an earlier run");
     let saved = Settings::load(std::fs::read_to_string(root.join("settings.json")).ok().as_deref());
     let types = match power::read_cpu_sets() {
         Ok(entries) => classify_cores(&entries),

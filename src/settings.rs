@@ -45,6 +45,9 @@ pub struct Settings {
     pub tuning: BTreeMap<String, crate::policy::tuning::Preferences>,
     #[serde(rename = "KeepAwake")]
     pub keep_awake: bool,
+    /// WhatsApp stays responsive while the PC is busy (win::whatsapp).
+    #[serde(rename = "WhatsAppResponsive")]
+    pub whatsapp_fast: bool,
     #[serde(rename = "AutoSleep")]
     pub auto_sleep: bool,
     #[serde(rename = "AutoCPU")]
@@ -78,6 +81,11 @@ pub struct Settings {
     /// Only Ctrl+Alt+F9 / F12 wake the screen during a display guard (12.0.5); 11.x ignores it.
     #[serde(rename = "WakeShortcutOnly")]
     pub wake_shortcut_only: bool,
+    /// The screen goes off by itself after this many minutes without mouse or keyboard (15.11.0).
+    #[serde(rename = "ScreenRest")]
+    pub screen_rest: bool,
+    #[serde(rename = "ScreenRestMinutes")]
+    pub rest_minutes: u32,
     /// Programs the app has named as possible games in a notification (12.8.0): each once.
     #[serde(rename = "SuggestedGames")]
     pub suggested_games: Vec<String>,
@@ -100,6 +108,7 @@ impl Default for Settings {
             omen_tap: false,
             tuning: BTreeMap::new(),
             keep_awake: true,
+            whatsapp_fast: true,
             auto_sleep: true,
             auto_cpu: false,
             game_names: DEFAULT_GAMES.into(),
@@ -113,6 +122,8 @@ impl Default for Settings {
             hwinfo_path: String::new(),
             hwinfo_chosen: false,
             wake_shortcut_only: true,
+            screen_rest: false,
+            rest_minutes: crate::policy::rest::DEFAULT_MINUTES,
             suggested_games: Vec::new(),
             game_paths: BTreeMap::new(),
         }
@@ -140,6 +151,9 @@ impl Settings {
         }
         if !valid_hwinfo_start(s.hwinfo_start) {
             s.hwinfo_start = HWINFO_MANUAL;
+        }
+        if !(1..=240).contains(&s.rest_minutes) {
+            s.rest_minutes = crate::policy::rest::DEFAULT_MINUTES;
         }
         s
     }
@@ -210,7 +224,8 @@ impl Settings {
         Ok(())
     }
     pub fn prefs(&self, name: &str) -> crate::policy::tuning::Preferences {
-        self.tuning.get(name).copied().unwrap_or_default()
+        // 120 only for a game without saved choices; a saved entry without a goal still means 90.
+        self.tuning.get(name).copied().unwrap_or(crate::policy::tuning::Preferences { fps: 120, ..Default::default() })
     }
     pub fn game_tools(&self) -> crate::policy::game_tools::Flags {
         [self.hwinfo_start == HWINFO_WITH_GAMES, self.rtss_games, self.afterburner_games]
@@ -279,6 +294,8 @@ mod tests {
         assert!(s.auto_cpu && s.keep_awake && s.game_names == DEFAULT_GAMES);
         // 12.0.5: a file without the field (11.x, 12.0.0 to 12.0.4) wakes only with the shortcut.
         assert!(s.wake_shortcut_only);
+        assert_eq!((s.screen_rest, s.rest_minutes), (false, 15));
+        assert_eq!(Settings::load(Some(r#"{"ScreenRestMinutes":0}"#)).rest_minutes, 15);
         // An invalid global profile is reset, invalid game profiles dropped, odd start modes fixed.
         let s = Settings::load(Some(
             r#"{ "AutoProfile": { "Cap": 1234 }, "GameProfiles": { "a.exe": { "Cap": 1 }, "b.exe": { "Cap": 3300 } }, "HWiNFOStart": 7 }"#,

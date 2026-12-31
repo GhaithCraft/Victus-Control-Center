@@ -316,9 +316,36 @@ pub fn game_profile(name: &str, global: &AutoProfileConfig, overrides: &BTreeMap
     *overrides.get(name).filter(|c| c.valid()).unwrap_or(global)
 }
 
+/// A render's CPU cap in MHz (15.11.0).
+pub const RENDER_CAP: u32 = 3000;
+
+/// The profile while a render runs: the global one, held at `RENDER_CAP` or lower. Fixed, as the
+/// adaptive engine needs a game and HWiNFO. A pause between two frames must not end it.
+pub fn render_profile(global: &AutoProfileConfig) -> AutoProfileConfig {
+    let low = |cap: u32| if cap < 2800 { RENDER_CAP } else { cap.min(RENDER_CAP) };
+    AutoProfileConfig {
+        cap: low(global.cap),
+        class1_cap: if global.class1_cap == 0 { 0 } else { low(global.class1_cap) },
+        adaptive: false,
+        epp_assist: 0,
+        delay_seconds: global.delay_seconds.max(20),
+        ..*global
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_render_is_held_lower_and_steady() {
+        for (cap, class1, want) in [(3500, 0, (3000, 0)), (2800, 3500, (2800, 3000)), (0, 1, (3000, 3000))] {
+            let g = AutoProfileConfig { cap, class1_cap: class1, delay_seconds: 5, ..default_auto_profile() };
+            let r = render_profile(&g);
+            assert!(r.valid() && !r.adaptive && r.delay_seconds == 20);
+            assert_eq!((r.cap, r.class1_cap), want);
+        }
+    }
 
     #[test]
     fn auto_config_defaults() {

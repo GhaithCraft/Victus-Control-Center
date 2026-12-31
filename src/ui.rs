@@ -95,6 +95,8 @@ pub enum Btn {
     AuthorizeGuard,
     Test,
     DisplayOff,
+    /// The time before the screen goes off by itself: longer, or shorter.
+    RestTime(bool),
     Wake,
     BrowseGame,
     RemoveGame,
@@ -126,7 +128,9 @@ pub enum Btn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tog {
     KeepAwake,
+    WhatsApp,
     WakeShortcut,
+    ScreenRest,
     AutoSleep,
     AutoCpu,
     Omen,
@@ -259,7 +263,10 @@ pub struct View {
     pub guard_active: bool,
     pub devices: Vec<String>,
     pub keep_awake: bool,
+    pub whatsapp_fast: bool,
     pub wake_shortcut: bool,
+    pub screen_rest: bool,
+    pub rest_minutes: u32,
     pub auto_sleep: bool,
     pub standby_ready: bool,
     pub control_mode: crate::policy::center::Mode,
@@ -1052,7 +1059,7 @@ fn guard(p: &mut P, v: &View) {
     );
     p.para(
         rect(c.x + 74.0, c.y + 78.0, c.w - 94.0, 34.0),
-        "Windows does not sleep while the guard has the screen off; your work goes on.",
+        "Windows does not sleep or ask for sign-in while the guard has the screen off; your work goes on.",
         11.5,
         MUTED,
     );
@@ -1105,9 +1112,22 @@ fn guard(p: &mut P, v: &View) {
         Align::Left,
     );
 
-    let c = rect(X0, 564.0, CW, 136.0);
+    let c = rect(X0, 564.0, 444.0, 136.0);
     p.card(c, "STATUS");
-    p.para(rect(c.x + 20.0, c.y + 40.0, c.w - 40.0, 84.0), v.guard_state.clone(), 13.5, TEXT);
+    p.para(rect(c.x + 20.0, c.y + 38.0, c.w - 40.0, 90.0), v.guard_state.clone(), 12.5, TEXT);
+
+    let c = rect(X0 + 460.0, 564.0, 444.0, 136.0);
+    p.card(c, "WHEN YOU ARE AWAY");
+    p.toggle(rect(c.x + 20.0, c.y + 34.0, c.w - 40.0, 28.0), "Turn the screen off by itself", v.screen_rest, Act::Toggle(Tog::ScreenRest));
+    p.para(
+        rect(c.x + 74.0, c.y + 62.0, c.w - 94.0, 34.0),
+        "Your work goes on. Only touching the mouse, touchpad or keyboard wakes it, not the charger or a device.",
+        11.5,
+        MUTED,
+    );
+    p.text(rect(c.x + 74.0, c.y + 101.0, 196.0, 28.0), format!("After {} min without touch", v.rest_minutes), 12.5, true, TEXT, Align::Left);
+    p.button(rect(c.x + 280.0, c.y + 100.0, 68.0, 28.0), "Shorter", Kind::Normal, Act::Btn(Btn::RestTime(false)));
+    p.button(rect(c.x + 356.0, c.y + 100.0, 68.0, 28.0), "Longer", Kind::Normal, Act::Btn(Btn::RestTime(true)));
 }
 
 fn field(p: &mut P, v: &View, f: Field, x: f32, y: f32, w: f32) {
@@ -1800,10 +1820,20 @@ fn system(p: &mut P, v: &View) {
     p.button(rect(c.x + 160.0, y, 180.0, 38.0), "Save as my setup", save, Act::Btn(Btn::SaveSetup));
     p.para(rect(c.x + 356.0, y - 4.0, c.w - 376.0, 48.0), v.setup_note.clone(), 11.5, BODY);
 
-    let c = rect(X0, 578.0, CW, 122.0);
+    let c = rect(X0, 578.0, 380.0, 122.0);
+    p.card(c, "WHATSAPP");
+    p.toggle(rect(c.x + 20.0, c.y + 36.0, c.w - 40.0, 32.0), "Keep WhatsApp fast", v.whatsapp_fast, Act::Toggle(Tog::WhatsApp));
+    p.para(
+        rect(c.x + 74.0, c.y + 70.0, c.w - 94.0, 40.0),
+        "WhatsApp does not wait while the PC is busy. During a game, the game comes first.",
+        11.5,
+        MUTED,
+    );
+
+    let c = rect(X0 + 396.0, 578.0, CW - 396.0, 122.0);
     p.card(c, "THIS PROGRAM");
-    p.text(rect(c.x + 20.0, c.y + 40.0, c.w - 40.0, 22.0), v.own_use.clone(), 13.5, true, TEXT, Align::Left);
-    p.para(rect(c.x + 20.0, c.y + 68.0, c.w - 40.0, 44.0), v.own_note.clone(), 11.5, MUTED);
+    p.text(rect(c.x + 20.0, c.y + 38.0, c.w - 40.0, 22.0), v.own_use.clone(), 13.0, true, TEXT, Align::Left);
+    p.para(rect(c.x + 20.0, c.y + 62.0, c.w - 40.0, 54.0), v.own_note.clone(), 11.0, MUTED);
 }
 
 fn events(p: &mut P, v: &View) {
@@ -1830,7 +1860,10 @@ pub mod tests {
             guard_state: "Ready: 1 external USB mouse interface(s) detected automatically. No selection needed.".into(),
             devices: vec![r"HID\VID_046D&PID_C077\7&2A3B4C5D&0&0000".into()],
             keep_awake: true,
+            whatsapp_fast: true,
             wake_shortcut: true,
+            screen_rest: true,
+            rest_minutes: 15,
             auto_sleep: true,
             hotkeys_ok: true,
             auto_cpu: true,
@@ -1946,7 +1979,11 @@ pub mod tests {
             Act::Btn(Btn::DisplayOff),
             Act::Btn(Btn::Wake),
             Act::Toggle(Tog::KeepAwake),
+            Act::Toggle(Tog::WhatsApp),
             Act::Toggle(Tog::WakeShortcut),
+            Act::Toggle(Tog::ScreenRest),
+            Act::Btn(Btn::RestTime(true)),
+            Act::Btn(Btn::RestTime(false)),
             Act::Toggle(Tog::AutoSleep),
             Act::Toggle(Tog::AutoCpu),
             Act::Btn(Btn::BrowseGame),

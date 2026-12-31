@@ -8,7 +8,7 @@ Guard* and works in Arabic and English.
 
 **[العربية](README.ar.md)** · [Download](https://github.com/GhaithCraft/Victus-Control-Center/releases) · [Detailed guide](docs/GUIDE.md) · [Changelog](CHANGELOG.md)
 
-![Version 15.7.1](https://img.shields.io/badge/version-15.7.1-22e3ff)
+![Version 15.11.2](https://img.shields.io/badge/version-15.11.2-22e3ff)
 ![Windows 10 and 11, 64-bit](https://img.shields.io/badge/Windows-10%20%7C%2011%20(64--bit)-0078D6)
 ![Written in Rust](https://img.shields.io/badge/written%20in-Rust-b7410e)
 ![Arabic and English](https://img.shields.io/badge/languages-Arabic%20%7C%20English-ff3da5)
@@ -17,19 +17,18 @@ Guard* and works in Arabic and English.
 
 <sub>Every screenshot here is drawn by the app's own renderer with sample data.</sub>
 
-## New in 15.2
+## New in 15.11
 
-- **The frame limit works again (15.2.1).** Victus sets a game's limit in RTSS and puts the old
-  one back after the session. The 30 FPS background limit works with it.
-- **Your tools close again after a game.** HWiNFO, RTSS and MSI Afterburner had stayed open
-  since 15.0. Only a copy that Victus started is closed.
-- **They start quietly.** Their windows are hidden as they open and wait in the notification
-  area. A window can still flash for a fraction of a second.
-- **The library shows each game's own icon**, read from its executable.
-- **A new neon look** on every page, with the pages and controls where they were.
-
-Closing and hiding the tools, and the frame limit, need Windows to elevate your account without a consent prompt.
-[How that works](docs/GUIDE.md#game-tools-and-quiet-start).
+- **The screen turns off by itself while you are away.** After 15 minutes without mouse or keyboard, or
+  the time you set, the screen goes off and your work goes on. Only touching the mouse, touchpad or
+  keyboard is meant to wake it. Off by default.
+- **Renders run cooler.** While Blender, Cycles, V-Ray or FFmpeg renders, Victus holds the CPU at 3 GHz
+  and gives your settings back afterwards. On the test laptop the hottest core reached 98 °C without it
+  and 63 °C with it, once it had started.
+- **Finds a graphics card stuck after a charger replug** and offers to hibernate, which fixed it on the
+  test laptop.
+- **WhatsApp stays responsive** while the CPU is busy.
+- **The FPS goal follows NVIDIA App's limit**, or 120 FPS when there is none.
 
 ## Features
 
@@ -105,7 +104,7 @@ More pages: [CPU power](docs/images/cpu-power.png) · [Game tuning](docs/images/
 
 ## Install
 
-1. Download `VictusPointerGuardV15_7_1_Setup.exe` from
+1. Download `VictusPointerGuardV15_11_2_Setup.exe` from
    [Releases](https://github.com/GhaithCraft/Victus-Control-Center/releases).
 2. Compare its SHA-256 with `SHA256SUMS.txt`. The installer is not signed, so Windows may warn
    about an unknown publisher.

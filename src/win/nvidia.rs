@@ -115,9 +115,13 @@ impl Drop for Session {
     }
 }
 
+/// Stands for every game without a reading yet: no program has this name, so the driver answers
+/// with the global profile.
+pub const OTHERS: &str = "all other games";
+
 pub fn read(games: &[String]) -> Result<BTreeMap<String, Nvidia>, String> {
     let s = Session::open()?;
-    games.iter().map(|g| Ok((g.clone(), s.game(g)?))).collect()
+    games.iter().chain([&OTHERS.to_string()]).map(|g| Ok((g.clone(), s.game(g)?))).collect()
 }
 
 #[cfg(test)]

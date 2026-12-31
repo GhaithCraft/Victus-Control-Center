@@ -9,6 +9,8 @@ use crate::{logf, store::write_atomic};
 use std::collections::VecDeque;
 
 pub const TIMER: usize = 14;
+/// Picks up a slow reading soon after it was asked for, so a new render is cooled at once.
+pub const TIMER_PICKUP: usize = 19;
 #[derive(Default)]
 pub(super) struct Runtime {
     worker: Option<meter::Worker>,
@@ -41,6 +43,8 @@ pub(super) struct Runtime {
     pub job_peak: f64,
     pub last_render: i64,
     pub cpu_lock: bool,
+    /// The running CPU session is a render's, not a game's.
+    pub cooling: bool,
 }
 impl Runtime {
     pub fn invalidate(&mut self) {
@@ -79,7 +83,7 @@ impl App {
     pub(super) fn center_timer(&mut self) {
         let next = if !self.saved.center.collecting() {
             0
-        } else if self.auto_session.is_some() || self.center.latest.game.is_some() || self.center.marked {
+        } else if (self.auto_session.is_some() && !self.center.cooling) || self.center.latest.game.is_some() || self.center.marked {
             1000
         } else {
             5000
@@ -113,14 +117,7 @@ impl App {
             self.center.pid = id;
         }
     }
-    pub(super) fn meter_tick(&mut self) {
-        if !self.saved.center.collecting() {
-            return;
-        }
-        let now = mono_ms();
-        if self.center.worker.is_none() {
-            self.center.worker = meter::Worker::spawn();
-        }
+    fn collect_readings(&mut self, now: i64) {
         let pending = self.center.worker.as_ref().map(|w| w.take()).unwrap_or_default();
         for mut m in pending {
             if m.epoch != self.center.epoch {
@@ -192,6 +189,16 @@ impl App {
             }
             self.center.latest = m;
         }
+    }
+    pub(super) fn meter_tick(&mut self) {
+        if !self.saved.center.collecting() {
+            return;
+        }
+        let now = mono_ms();
+        if self.center.worker.is_none() {
+            self.center.worker = meter::Worker::spawn();
+        }
+        self.collect_readings(now);
         let req = meter::Request {
             at: now,
             epoch: self.center.epoch,
@@ -206,6 +213,16 @@ impl App {
         }
         self.center_timer();
         self.workload_controls(now);
+        if self.center.interval > 1000 && self.auto_session.is_none() {
+            self.set_timer(TIMER_PICKUP, 500);
+        }
+    }
+    pub(super) fn pickup_tick(&mut self) {
+        self.kill_timer(TIMER_PICKUP);
+        self.collect_readings(mono_ms());
+        if self.auto_session.is_none() && self.render_to_cool().is_some() {
+            self.auto_cpu_tick();
+        }
     }
     pub(super) fn record_frames(&mut self) {
         if !self.saved.center.collecting() {
@@ -279,6 +296,15 @@ impl App {
                 lab.reset();
             }
         }
+    }
+    /// The render whose CPU speed is held now, when no listed game runs.
+    pub(super) fn render_to_cool(&self) -> Option<String> {
+        let o = self.saved.center;
+        if !(o.managed() && o.keep_render_awake) {
+            return None;
+        }
+        let held = self.auto_session.as_ref().filter(|_| self.center.cooling).map(|s| s.game.as_str());
+        self.center.latest.render_to_cool(mono_ms(), self.center.last_render, held)
     }
     fn workload_controls(&mut self, now: i64) {
         let o = self.saved.center;
@@ -590,6 +616,7 @@ impl App {
         }
         if old.mode == Mode::Safe || next.mode == Mode::Safe {
             self.configure_standby();
+            self.rest_configure();
         }
         self.center_timer();
         self.update_auto_timer();

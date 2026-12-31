@@ -3,6 +3,84 @@
 Every version of Victus Control Center, newest first. Each one installs over the one
 before it, keeping settings, game library and logs.
 
+## 15.11.2 • A render is cooled from its first seconds
+
+- A render behind the window you use, such as one another program started, is cooled as soon as it is
+  seen, within about 10 seconds instead of 20. The CPU is hottest in the first seconds. In the window you
+  work in, and for FFmpeg, the 10 seconds of steady work still apply.
+
+## 15.11.1 • A long render stays cooled
+
+- In 15.11.0 the CPU limit went back after about 20 seconds although the render was still running, and
+  then came again. It now stays until the render ends.
+
+## 15.11.0 • The screen rests while you are away, and a cooler CPU while a render runs
+
+- New, and separate from the display guard: **Turn the screen off by itself** (Device & protection, Sleep
+  guard). After 15 minutes without mouse or keyboard, or the time you set from 1 to 120 minutes, the
+  screen goes off and your work goes on. Touching the mouse, touchpad or keyboard wakes it. The charger
+  and devices do not. It needs no administrator permission and switches no mouse off. Off by default.
+- It waits while a program asks Windows to keep the screen on, such as a video, or a listed game is in
+  front.
+- While it is on, Windows' own shorter screen and sleep times do not apply, on battery too.
+
+- While Blender, Cycles, V-Ray or FFmpeg renders and no listed game runs, Victus holds the CPU at
+  3 GHz, or at your global cap if that is lower. It starts after 10 seconds of steady work and gives
+  the earlier CPU settings back at least 20 seconds after the render ends. AC power only.
+- A listed game keeps its own settings: starting one during a render switches to the game's profile.
+- For another program, turn on "A render is running now".
+- It needs Auto CPU and Smart control. The switch "Stay awake during a render" is now "Keep a render
+  cool and awake" and covers both.
+- In a short test render on the CPU, the cap cut CPU power from 48 W to 36 W and made the render about
+  15% slower.
+
+## 15.10.2 • The FPS goal follows yours, and no false mouse warning
+
+- A game without its own goal now follows the Max Frame Rate in NVIDIA App, or 120 FPS when there is
+  none. It was 90. Goals you chose stay as they are.
+- NVIDIA App's limit is read again when you add a game and when you plug in the charger, because
+  NVIDIA App can hold another limit on battery.
+- After the PC shut down during the display guard, the next start asked for administrator permission
+  and said "Recovery pending" although the mouse already worked. It now checks the mouse first.
+- The event log no longer gets a line for every process WhatsApp starts.
+
+## 15.10.1 • Lighting switch removed
+
+- 15.10.0 had a switch that ran OMEN Light Studio in Windows' efficiency mode. A longer comparison
+  showed no clear saving, so it is gone. Everything else is as in 15.9.1.
+
+## 15.9.1 • The graphics card notice asks directly
+
+- The notification now asks whether to fix the card. Clicking it opens only the Yes/No question, in
+  front, without opening the Victus window.
+
+## 15.9.0 • Finds a graphics card stuck after a replug
+
+- After you plug the charger back in, the RTX 4060 can stay at 210 MHz with a wrong power reading,
+  and games are very slow until a restart. Victus now checks for five minutes after the charger is
+  plugged in, after a resume and at its start, and shows a notification if the card is stuck.
+- Click the notification, or open Victus, and it offers to **hibernate**. On the test laptop that
+  fixed the card and kept every program open. Victus never hibernates without your Yes.
+- If the card is stuck again right after that, Victus advises a restart.
+- This repairs the fault. It does not prevent it: the cause is not known yet.
+
+## 15.8.0 • WhatsApp stays fast on a busy PC
+
+- **Keep WhatsApp fast** (System page, on by default). WhatsApp in the background can run at the
+  lowest priority in Windows' efficiency mode, and then waits whenever something heavy runs.
+  Victus keeps it above normal work and out of efficiency mode, all day and not only in games.
+- During a listed game WhatsApp stays at normal priority, so the game comes first.
+- Other programs are not slowed down or closed. Nothing is installed in Windows, and the first
+  values come back when you switch it off or exit Victus.
+
+## 15.7.2 • Display off is only the screen
+
+- Windows no longer asks for sign-in after **Turn display off**. On Modern Standby laptops it
+  locked the session once the screen had been off for the time set under "If you've been away"
+  (15 minutes on the test laptop), although the PC never slept. Victus turns that off during the guard and
+  puts your setting back afterwards.
+- A real sleep during the guard still locks the PC. So does Win+L.
+
 ## 15.7.1 • Control modes that explain themselves
 
 - Activity shows the control modes from the most automatic to off, each with what it does. "V14

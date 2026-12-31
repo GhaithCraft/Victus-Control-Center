@@ -1,8 +1,8 @@
 # Development
 
-## 15.7.1 build and checks
+## 15.11.2 build and checks
 
-15.7.1 was built on Windows with the `x86_64-pc-windows-gnu` toolchain and Python:
+15.11.2 was built on Windows with the `x86_64-pc-windows-gnu` toolchain and Python:
 `tools/build-windows.ps1` draws the icon, builds the program, uninstaller and installer, and
 puts the results in `dist`. Use a short folder path; a long one can stop cargo with "path not
 found".
@@ -34,7 +34,38 @@ found".
   The 78/85 °C start and 83/90 °C stop limits (GPU/CPU), the 4 W and 3% gains and the hitch and
   throttling margins are chosen, not measured. In recorded Red Dead sessions Performance gave 7 to
   10 W and 2 to 6% more clock, and the CPU throttled in two of four sessions against one of ten.
-- Not checked yet: a game session with 15.7.1, a hitch from a switch during play, and the installer.
+- In six recorded guards on the laptop, Windows locked the session 900 or 901 s after the display went off,
+  which is its `DelayLockInterval`. winlogon.exe reads that value from the registry each time. 15.7.2 sets
+  it to never during a guard; a guard of more than 15 minutes with it is not checked yet.
+- Tried and removed: efficiency mode for OMEN Light Studio's two programs. Eight alternating 18 s phases
+  gave 23.1 W package power with it and 24.2 W without, at 34 and 36% CPU use: no clear saving. An
+  earlier 9 W difference came from two 15 s rounds with unequal load.
+- Keep WhatsApp fast: with 40 busy processes on 20 threads, an 8 ms job took at worst 3080 ms at
+  Idle priority in efficiency mode, 116 ms at Normal in efficiency mode, 44 ms at Normal and 8 ms
+  at Above normal. `cargo run --locked --example whatsapp_check -- 15` raised the nine processes of
+  the real WhatsApp within 0.1 s, held them and put every value back. WhatsApp itself was not timed
+  under a real heavy load.
+- Stuck graphics card: on 2026-12-28, minutes after a replug, the RTX 4060 (driver 621.47) stayed at 210 MHz
+  at up to 100% load, reported 88 to 94 W at 46 °C and kept SwPowerCap set. Ctrl+Win+Shift+B did not
+  help, nor did restarting the device or a 14 s sleep. Hibernation did, three times out of three. The
+  fault came with 2 of 6 recorded charger changes. The rule is tested on those readings;
+  `cargo run --locked --example gpu_check` reads the live card. 15.9.0 found the
+  real fault about 25 s after each replug. The hibernation button has not been used on it yet.
+- Render cap (2026-12-31, i7-13700H, Blender 5.3.1, other programs busy): Cycles on the CPU used 48 W without a
+  cap and 36 W at 3 GHz, with 48 and 41 frames in 7 s. A second capped phase was far slower, at 18 W, for an
+  unknown reason. The speed cost on the graphics card was not settled, and no temperatures were read.
+- Render on the card: with 1080p Cycles frames, the RTX 4060 often started at 780 MHz and climbed slowly
+  (8.6 to 9.3 s a frame), and sometimes ran at 2610 MHz from the start (6.7 s). The Windows process
+  priority class (EcoQoS) made no steady difference. The cause is not proven.
+- `win/rest.rs` (screen off while away) has its own state, timer and power request. Its rules and request
+  are tested. On the test laptop the screen went off after 1 minute and the mouse woke it. Plugging the
+  charger while it is off has not been tried.
+- 15.11.0 on a real 35 s render set 3000 MHz after 23 s and gave the settings back 7 s after its end: the
+  readings were taken as too old and the 20 s had begun during the render. Fixed in 15.11.1.
+- 15.11.2 on a real Cycles scene on the card (hidden Blender, 45 s, HWiNFO, other programs running): the cap
+  came within 10 s. After it the hottest core stayed at or below 63 C in two runs; without the cap it
+  reached 98 C. 11 and 12 frames with it, 10 without.
+- Not checked yet: a render of several minutes with 15.11.2, a game session with 15.11.2, a hitch from a switch during play, and the installer.
 
 README and guide screenshots come from the native preview, with sample data:
 `cargo run --locked --example preview -- native:PAGE[:ar]:icons out.png 1.25`.

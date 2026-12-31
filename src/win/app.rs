@@ -70,6 +70,7 @@ pub const TIMER_TRAY: usize = 9;
 pub const TIMER_TOOL_CLOSE: usize = 10;
 pub const TIMER_FRAMES: usize = 12;
 pub const TIMER_TOOL_START: usize = 11;
+pub const TIMER_SIGN_IN: usize = 15;
 
 /// Questions whose answer continues a command.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +80,7 @@ pub enum Then {
     Profile(crate::ui::Btn, Option<String>, ProfileForm),
     TestHwinfo,
     OpenReport(PathBuf),
+    Hibernate,
 }
 
 /// Work that must run after the current message, outside the program state: dialogs and
@@ -161,6 +163,8 @@ pub struct App {
     pub raw_input: bool,
     /// You pressed a key, used the touchpad or a device that was connected before the guard.
     pub user_input_off: bool,
+    /// Screen off by itself while you are away; apart from the guard.
+    pub rest: crate::win::rest::Rest,
     /// Raw input devices present when the guard was armed (None: not known; then every device
     /// counts as present, as in 12.0.1).
     pub raw_known: Option<HashSet<isize>>,
@@ -219,6 +223,8 @@ pub struct App {
     pub ac_line: Option<bool>,
     // auto_cpu_windows.go
     pub game_names: BTreeSet<String>,
+    pub whatsapp: crate::win::whatsapp::Keeper,
+    pub gpu_lock: crate::win::gpu_lock::Watch,
     pub(super) game_icons: std::collections::BTreeMap<String, String>,
     pub cpu_state: AutoCpuState,
     pub cpu_notice: AutoNoticeState,
@@ -349,6 +355,7 @@ impl App {
             targets_found: None,
             raw_input: false,
             user_input_off: false,
+            rest: Default::default(),
             raw_known: None,
             raw_arrived: HashMap::new(),
             raw_devices: HashMap::new(),
@@ -376,6 +383,8 @@ impl App {
             logged: HashSet::new(),
             ac_line: None,
             game_names: BTreeSet::new(),
+            whatsapp: Default::default(),
+            gpu_lock: Default::default(),
             game_icons: Default::default(),
             cpu_state: AutoCpuState::default(),
             cpu_notice: AutoNoticeState::default(),
@@ -691,8 +700,13 @@ impl App {
     /// Called only by Windows' suspend notification; never requests sleep itself.
     pub fn on_suspend(&mut self) {
         logf!("Windows suspend notification");
+        self.rest_end("Windows suspend", false);
         match suspend_action(self.active, self.protected_sleep, self.saved.auto_sleep) {
             SuspendAction::ReleaseDisplay => {
+                // The PC really sleeps: it asks for sign-in, as Windows would have.
+                if crate::win::sign_in::release("Windows suspend") && unsafe { windows_sys::Win32::System::Shutdown::LockWorkStation() } == 0 {
+                    logf!("The session could not be locked before sleep: {}", last_error_text());
+                }
                 self.stop("Windows suspend; display guard released", false);
                 return;
             }
@@ -756,6 +770,7 @@ impl App {
             self.stop("toggle", true);
             return;
         }
+        self.rest_end("the display guard starts", false);
         if !self.sync_sleep_policy() {
             fail(self, "Cannot clear previous power request. Restart the guard before proceeding.");
             return;
@@ -853,6 +868,8 @@ impl App {
         self.off_rechecked_at = None;
         self.session_dir = dir;
         self.active = true;
+        // Its request to keep the screen on must not hold this guard's screen on.
+        self.rest_configure();
         self.protected_sleep = protected;
         let now = mono_ms();
         if protected {
@@ -1120,6 +1137,10 @@ impl App {
         input_lock::stop();
         self.input_locked = false;
         display_off::restore("guard ended");
+        // Once the screen is on again: Windows must not count the time it was off.
+        if !self.set_timer(TIMER_SIGN_IN, 5000) {
+            crate::win::sign_in::release("guard ended");
+        }
         if !self.guard_note.is_empty() {
             let note = std::mem::take(&mut self.guard_note);
             self.alert(note);
@@ -1164,6 +1185,7 @@ impl App {
         self.worker_restoring = false;
         self.release_since = None;
         self.off_rechecked_at = None;
+        self.rest_configure();
     }
 
     pub fn manual_restore(&mut self) {
@@ -1172,6 +1194,12 @@ impl App {
             return;
         }
         self.wake_screen("manual release");
+        // A restart ends the disable, so usually only the record is left: no administrator needed.
+        if !guard_process::privileged() && journal_present() && quick_recover("restore") {
+            self.refresh();
+            self.state("Ready. No pending disabled mouse.");
+            return;
+        }
         if !guard_process::privileged() && journal_present() {
             match guard_process::recovery() {
                 Err(e) => self.state(io_text(&e)),
@@ -1267,6 +1295,7 @@ impl App {
 
     /// WM_POWERBROADCAST PBT_POWERSETTINGCHANGE for the display: 0 off, 1 on, 2 dimmed.
     pub fn on_display(&mut self, v: u32) {
+        self.rest_display(v);
         // The same state again answers a new registration (see poll): not logged again.
         if !self.display_known || v != self.display_value {
             logf!("Display state: {v}");
@@ -1413,6 +1442,10 @@ impl App {
                 Ok(note) => {
                     logf!("Display off through Windows' display timeout (this PC uses Modern Standby, where turning it off directly puts it to sleep): {note}");
                     self.idle_off_since = Some(now);
+                    if self.saved.keep_awake {
+                        self.kill_timer(TIMER_SIGN_IN);
+                        crate::win::sign_in::hold();
+                    }
                     self.sync_sleep_policy();
                     return;
                 }
@@ -1467,6 +1500,11 @@ impl App {
         self.raw_devices.clear();
         self.raw_arrived.clear();
         self.raw_known = None;
+    }
+
+    /// The keyboards and mice you have now; any other is connected later.
+    pub fn know_raw_devices(&mut self) {
+        self.raw_known = raw_device_list();
     }
 
     /// Registers (or removes) device notifications for every interface class while a display
@@ -1544,6 +1582,9 @@ impl App {
     /// A device arrived or left (WM_DEVICECHANGE). While a guard is armed, `notice` names it:
     /// (arrival, device interface path).
     pub fn on_device_change(&mut self, notice: Option<(bool, String)>) {
+        if self.rest.since.is_some() {
+            self.changed_at = Some(mono_ms());
+        }
         if self.active && !self.protected_sleep {
             if let Some((arrival, name)) = &notice {
                 let id = crate::policy::selection::instance_id_from_interface(name).unwrap_or_else(|| name.clone());
@@ -1567,7 +1608,7 @@ impl App {
 
     /// WM_INPUT_DEVICE_CHANGE: a keyboard or mouse connected or removed, by raw input handle.
     pub fn raw_device_change(&mut self, arrival: bool, h: isize) {
-        if !self.active || !self.raw_input {
+        if !(self.active || self.rest.since.is_some()) || !self.raw_input {
             return;
         }
         if arrival {
@@ -1597,8 +1638,20 @@ impl App {
     /// PBT_APMPOWERSTATUSCHANGE: the charger plugged in or out, or the battery level changed.
     pub fn power_status_changed(&mut self, ac: bool) {
         let previous = self.ac_line.replace(ac);
+        if self.rest.since.is_some() && previous != Some(ac) {
+            self.changed_at = Some(mono_ms());
+        }
         if previous != Some(ac) {
             self.meter_transition();
+            if ac {
+                self.gpu_check("on the charger");
+                // NVIDIA App can hold another limit on battery.
+                if previous.is_some() && self.auto_session.is_none() {
+                    self.check_setup();
+                }
+            } else {
+                self.gpu_check_stop();
+            }
             if !ac && self.saved.center.managed() {
                 self.sync_omen(Some(""));
                 self.restore_limit();
@@ -1620,6 +1673,9 @@ impl App {
     pub fn on_power(&mut self, wp: u32) {
         if matches!(wp, 4 | 7 | 18) {
             self.meter_transition();
+        }
+        if wp == 18 && crate::win::power::on_ac() {
+            self.gpu_check("after a resume");
         }
         if matches!(wp, 7 | 18) && self.auto_session.is_none() {
             self.check_setup();
