@@ -1,6 +1,6 @@
 # Detailed guide
 
-How each part of Victus Control Center 15.11.2 works, and the rules it follows. For a short
+How each part of Victus Control Center 15.12.1 works, and the rules it follows. For a short
 overview read the [README](../README.md); for what changed in each version read the
 [changelog](../CHANGELOG.md). An [Arabic guide](GUIDE-AR.md) covers the everyday steps.
 
@@ -128,20 +128,25 @@ up a slow connection or WhatsApp's own servers.
 
 ![The Games page](images/games.png)
 
-### A cooler CPU while a render runs (new in 15.11.0)
+### A cooler CPU during heavy work (renders in 15.11.0, any program in 15.12.0)
 
-With Auto CPU and **Smart control** on, **Keep a render cool and awake** (Overview, Activity) holds the
-CPU at 3 GHz while Blender, Cycles, V-Ray or FFmpeg renders, or at your global cap if that is lower. It also
-keeps Windows awake.
+With Auto CPU and **Smart control** on, **Keep heavy work cool** (Overview, Activity) holds the CPU at
+2.6 GHz during a render or other heavy work behind the window you use. A render also keeps Windows awake.
 
-- A render behind the window you use is cooled within about 10 seconds. In the window you work in, and
-  for FFmpeg, it starts after 10 seconds of steady work, so moving a scene around does not count. It ends at least
-  20 seconds after the render does, and your earlier CPU settings return, also after a crash.
+- **Renders** are Blender, Cycles, V-Ray and FFmpeg. One behind the window you use is cooled within about
+  10 seconds. In the window you work in, and for FFmpeg, it starts after 10 seconds of steady work, so
+  moving a scene around does not count.
+- **Other work** counts when programs behind your window use 35% of the CPU or more, on average over three
+  readings (10 to 15 seconds). The notification names the program that uses most.
+- It waits while the window you use needs 15% of the CPU or more itself, such as a game that is not in
+  your list.
+- Your earlier CPU settings return at least 20 seconds after the work ends, also after a crash.
 - A listed game comes first and keeps its own settings.
-- The cap holds for the whole CPU, so other programs slow down too. Nothing changes on battery.
-- A render on the CPU gets slower: about 15% in a short test, with CPU power down from 48 W to 36 W.
-  Rendering on the graphics card (Cycles, OptiX) is much faster.
-- It works with the screen off too. If the render ends in the dark, your CPU settings return after the
+- The limit holds for the whole CPU, so other programs slow down too. Nothing changes on battery.
+- A CPU at 97 °C slows itself down, so the limit can cost little: hidden browsers did the same work at
+  2.6 GHz as without a limit, at 66 °C instead of 84 °C on average. Work that does not heat the CPU that
+  far gets slower.
+- It works with the screen off too. If the work ends in the dark, your CPU settings return after the
   screen is on again.
 
 ### Adaptive thermal engine (opt-in)

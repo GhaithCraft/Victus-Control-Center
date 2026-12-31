@@ -176,8 +176,8 @@ fn controls(p: &mut P, c: &Panel) {
     };
     let msg: String = msg;
     explain(p, LEFT, 571., &msg, tone);
-    p.toggle(rect(RIGHT, 540., 420., 28.), "Keep a render cool and awake", c.options.keep_render_awake, Act::Btn(Btn::Center(A::Work)));
-    explain(p, RIGHT, 571., "On AC power: no sleep, and the CPU at 3 GHz or less. A game keeps its own settings. Needs Auto CPU.", MUTED);
+    p.toggle(rect(RIGHT, 540., 420., 28.), "Keep heavy work cool", c.options.keep_render_awake, Act::Btn(Btn::Center(A::Work)));
+    explain(p, RIGHT, 571., "On AC power: 2.6 GHz during a render or heavy background work, and no sleep in a render. Needs Auto CPU.", MUTED);
     label(p, LEFT, 606., 420., "Priority while playing", 13., TEXT);
     for (i, k) in [Priority::Game, Priority::Both, Priority::Render].into_iter().enumerate() {
         let kind = if k == c.options.priority { Kind::Accent } else { Kind::Normal };

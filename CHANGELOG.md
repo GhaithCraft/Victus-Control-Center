@@ -3,6 +3,23 @@
 Every version of Victus Control Center, newest first. Each one installs over the one
 before it, keeping settings, game library and logs.
 
+## 15.12.1 • The CPU limit ends with the work
+
+- In 15.12.0 the limit could stay after heavy work had ended, because a quiet PC with many programs open
+  still uses 13 to 19% of the CPU. The work now counts as over below 25%.
+
+## 15.12.0 • Any heavy background work is cooled, not only a render
+
+- Victus now notices heavy work behind the window you use, whatever program does it: hidden browsers
+  that run tests, a build, an export. After 10 to 15 seconds it holds the CPU at 2.6 GHz, and the
+  notification names the program. Your settings return about 20 to 35 seconds after the work ends.
+- The limit during a render is now 2.6 GHz too. At 3 GHz a load on every core still reached 98 °C.
+- In a test with hidden browsers, the hottest core averaged 66 °C at 2.6 GHz and 84 °C without a limit,
+  for the same amount of work.
+- It leaves the CPU alone while the window you use needs it, such as a game that is not in your list.
+- The switch is now called "Keep heavy work cool". It needs AC power, Auto CPU and Smart control, and
+  only a render keeps Windows awake, as before.
+
 ## 15.11.2 • A render is cooled from its first seconds
 
 - A render behind the window you use, such as one another program started, is cooled as soon as it is

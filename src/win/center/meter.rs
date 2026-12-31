@@ -39,6 +39,16 @@ pub(super) fn focus() -> Option<u32> {
     }
     (pid != 0).then_some(pid)
 }
+fn ticks(t: FILETIME) -> u64 {
+    ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64
+}
+/// The CPU's (idle, total) time so far; Windows counts idle time in the kernel's.
+fn system_times() -> Option<(u64, u64)> {
+    unsafe {
+        let (mut i, mut k, mut u): (FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
+        (GetSystemTimes(&mut i, &mut k, &mut u) != 0).then(|| (ticks(i), ticks(k) + ticks(u)))
+    }
+}
 fn times(id: u32) -> Option<(u64, u64)> {
     unsafe {
         let h = Handle::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id))?;
@@ -46,8 +56,7 @@ fn times(id: u32) -> Option<(u64, u64)> {
         if GetProcessTimes(h.0, &mut c, &mut e, &mut k, &mut u) == 0 {
             return None;
         }
-        let v = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
-        Some((v(c), v(k) + v(u)))
+        Some((ticks(c), ticks(k) + ticks(u)))
     }
 }
 pub(super) fn same_process(id: u32, stamp: u64) -> bool {
@@ -67,15 +76,18 @@ fn processes(clock: &mut CpuTimes, ms: i64, threads: u32) -> Option<Vec<Process>
                 let mut p = Process {
                     pid,
                     name,
+                    parent: entry.th32ParentProcessID,
                     ..Default::default()
                 };
                 if let Some((born, value)) = times(pid) {
                     p.born = born;
                     p.cpu = clock.measure(pid, born, value, ms, threads);
+                    let mut t: FILETIME = std::mem::zeroed();
+                    GetSystemTimeAsFileTime(&mut t);
+                    let first = || CpuTimes::since_start(born, value, ticks(t), threads);
+                    p.recent = p.cpu.or_else(first).unwrap_or(0.);
                     if p.cpu.is_none() && p.render() {
-                        let mut t: FILETIME = std::mem::zeroed();
-                        GetSystemTimeAsFileTime(&mut t);
-                        p.cpu = CpuTimes::since_start(born, value, ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64, threads);
+                        p.cpu = first();
                     }
                 }
                 processes.push(p);
@@ -98,6 +110,8 @@ pub(super) struct Sampler {
     epoch: u64,
     previous: i64,
     miss: u32,
+    system: Option<(u64, u64)>,
+    heavy: Heavy,
 }
 impl Sampler {
     pub fn read(&mut self, r: Request) -> Snapshot {
@@ -107,6 +121,8 @@ impl Sampler {
             self.gpu = None;
             self.cpu = CpuTimes::default();
             self.detector = Detector::default();
+            self.system = None;
+            self.heavy = Heavy::default();
             self.epoch = r.epoch;
         }
         self.seq += 1;
@@ -148,6 +164,12 @@ impl Sampler {
             vec![]
         };
         attribute(&mut s, game, &processes, &eng);
+        let now = system_times();
+        if let Some(((i, t), (i0, t0))) = now.zip(self.system).filter(|(a, b)| a.1 > b.1) {
+            let busy = 100. - 100. * i.saturating_sub(i0) as f64 / (t - t0) as f64;
+            s.heavy = self.heavy.update(&processes, front, busy);
+        }
+        self.system = now;
         s.gap = expired
             || at - r.at > 1600
             || mono_ms() - at > 1500

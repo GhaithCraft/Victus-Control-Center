@@ -96,6 +96,11 @@ pub struct Process {
     pub gpu: Option<f64>,
     pub adapter: String,
     pub engine: String,
+    #[serde(skip)]
+    pub parent: u32,
+    /// `cpu`, or the average since its start for a program seen for the first time.
+    #[serde(skip)]
+    pub recent: f64,
 }
 impl Process {
     pub fn render(&self) -> bool {
@@ -199,6 +204,52 @@ impl CpuTimes {
     }
 }
 
+/// Heavy work behind the window you use, whatever program does it (15.12.0): hidden browsers under
+/// test, a build, an export. Judged on three readings, so a program that opens does not count.
+#[derive(Debug, Default)]
+pub struct Heavy {
+    recent: Vec<f64>,
+    on: Option<String>,
+}
+impl Heavy {
+    /// `total`: the CPU's use in percent; `front`: the program of the window you use. A program
+    /// and its own child processes count together, so your browser and a hidden one stay apart.
+    pub fn update(&mut self, processes: &[Process], front: Option<u32>, total: f64) -> Option<String> {
+        let by_pid: HashMap<u32, &Process> = processes.iter().map(|p| (p.pid, p)).collect();
+        let root = |mut p: u32| {
+            for _ in 0..16 {
+                match by_pid.get(&p).and_then(|x| by_pid.get(&x.parent).filter(|y| y.name == x.name && y.pid != p)) {
+                    Some(up) => p = up.pid,
+                    None => break,
+                }
+            }
+            p
+        };
+        let front = front.map(root);
+        let (mut own, mut names) = (0., HashMap::<&str, f64>::new());
+        for p in processes {
+            if front == Some(root(p.pid)) {
+                own += p.recent;
+            } else {
+                *names.entry(&p.name).or_default() += p.recent;
+            }
+        }
+        if self.recent.len() == 3 {
+            self.recent.remove(0);
+        }
+        self.recent.push((total - own).max(0.));
+        let mean = self.recent.iter().sum::<f64>() / self.recent.len() as f64;
+        // The window you use needs the CPU itself, such as a game that is not in the list. A quiet
+        // PC with its usual programs open can use up to 20%, so the work is over below 25%.
+        if own >= 15. || mean < 25. {
+            self.on = None;
+        } else if self.on.is_none() && self.recent.len() == 3 && mean >= 35. {
+            self.on = names.into_iter().max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(a.0))).map(|(n, _)| n.to_string());
+        }
+        self.on.clone()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Snapshot {
@@ -218,6 +269,8 @@ pub struct Snapshot {
     pub gap: bool,
     pub other_cpu: f64,
     pub ac: Option<bool>,
+    #[serde(skip)]
+    pub heavy: Option<String>,
 }
 impl Snapshot {
     pub fn redact(&mut self) {
@@ -258,7 +311,7 @@ impl Snapshot {
                 p.name.as_str()
             }
             _ if self.marked => "Render",
-            _ => return None,
+            _ => self.heavy.as_deref()?,
         };
         Some(held.unwrap_or(found).to_string())
     }

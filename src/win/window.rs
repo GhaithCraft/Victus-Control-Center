@@ -635,7 +635,7 @@ fn view_of(a: &App) -> View {
         .unwrap_or_default();
     let session = a.auto_session.as_ref().map(|s| format!("{} · {}", s.game, forms::cap_name(s.target[0]))).unwrap_or_default();
     let cpu_title = match (&a.auto_session, a.applied) {
-        (Some(s), _) if a.center.cooling => format!("Render · {}", forms::cap_name(s.target[0])),
+        (Some(s), _) if a.center.cooling => format!("Cooling · {}", forms::cap_name(s.target[0])),
         (Some(s), _) => format!("Game session · {}", forms::cap_name(s.target[0])),
         (None, None) => "Not available".to_string(),
         (None, Some(_)) => String::new(),

@@ -565,7 +565,7 @@ impl App {
             self.session_verified = true;
             logf!("Auto game profile verified: {}; game={name}", go_values(&s.target[..count]));
             if s.notifications && !dark {
-                let title = if render.is_some() { "Cooling a render" } else { "Gaming mode active" };
+                let title = if render.is_some() { "Cooling heavy work" } else { "Gaming mode active" };
                 profile_notice(self, title, &format!("{name}: {}. AC CPU settings verified.", cap_name(s.target[0])));
             }
         }

@@ -316,16 +316,16 @@ pub fn game_profile(name: &str, global: &AutoProfileConfig, overrides: &BTreeMap
     *overrides.get(name).filter(|c| c.valid()).unwrap_or(global)
 }
 
-/// A render's CPU cap in MHz (15.11.0).
-pub const RENDER_CAP: u32 = 3000;
+/// The CPU cap in MHz during a render or other heavy work. 3000 left a load on every core at
+/// 91 to 98 C; 2600 held it at 66 C with no less work done, as a CPU at 97 C slows itself (15.12.0).
+pub const RENDER_CAP: u32 = 2600;
 
-/// The profile while a render runs: the global one, held at `RENDER_CAP` or lower. Fixed, as the
+/// The profile while a render runs: the global one, held at `RENDER_CAP`. Fixed, as the
 /// adaptive engine needs a game and HWiNFO. A pause between two frames must not end it.
 pub fn render_profile(global: &AutoProfileConfig) -> AutoProfileConfig {
-    let low = |cap: u32| if cap < 2800 { RENDER_CAP } else { cap.min(RENDER_CAP) };
     AutoProfileConfig {
-        cap: low(global.cap),
-        class1_cap: if global.class1_cap == 0 { 0 } else { low(global.class1_cap) },
+        cap: RENDER_CAP,
+        class1_cap: 0,
         adaptive: false,
         epp_assist: 0,
         delay_seconds: global.delay_seconds.max(20),
@@ -339,11 +339,12 @@ pub(crate) mod tests {
 
     #[test]
     fn a_render_is_held_lower_and_steady() {
-        for (cap, class1, want) in [(3500, 0, (3000, 0)), (2800, 3500, (2800, 3000)), (0, 1, (3000, 3000))] {
+        for (cap, class1) in [(3500, 0), (2800, 3500), (0, 1)] {
             let g = AutoProfileConfig { cap, class1_cap: class1, delay_seconds: 5, ..default_auto_profile() };
             let r = render_profile(&g);
-            assert!(r.valid() && !r.adaptive && r.delay_seconds == 20);
-            assert_eq!((r.cap, r.class1_cap), want);
+            let s = new_auto_session(&r, [0, 0, 2, 0, 0]);
+            assert!(s.valid() && !r.adaptive && r.delay_seconds == 20);
+            assert_eq!(s.target[..2], [2600, 2600]);
         }
     }
 

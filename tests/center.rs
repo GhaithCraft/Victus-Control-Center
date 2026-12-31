@@ -739,6 +739,34 @@ fn the_program_behind_a_load_is_named() {
     }
 }
 #[test]
+fn heavy_work_behind_your_window_is_cooled_whatever_its_name() {
+    let p = |pid, parent, name: &str, recent| Process { pid, parent, name: name.into(), recent, ..Default::default() };
+    // Your browser in front, and a hidden one started by node with its own children.
+    let list = |own| [p(1, 0, "chrome.exe", own), p(2, 1, "chrome.exe", 1.), p(5, 0, "node.exe", 2.), p(6, 5, "chrome.exe", 9.), p(7, 6, "chrome.exe", 60.)];
+    let chrome = Some("chrome.exe".to_string());
+    let mut h = Heavy::default();
+    assert_eq!(h.update(&list(1.), Some(2), 75.), None);
+    assert_eq!(h.update(&list(1.), Some(2), 75.), None);
+    assert_eq!(h.update(&list(1.), Some(2), 75.), chrome);
+    // A short pause between two tests keeps it; the end does not.
+    assert_eq!(h.update(&list(1.), Some(2), 10.), chrome);
+    h.update(&list(1.), Some(2), 8.);
+    assert_eq!(h.update(&list(1.), Some(2), 8.), None);
+    // Back to a quiet PC's own 19%: the work is over.
+    let mut h = Heavy::default();
+    let quiet: Vec<bool> = [75., 75., 75., 19., 19., 19.].into_iter().map(|t| h.update(&list(1.), Some(2), t).is_some()).collect();
+    assert_eq!(quiet, [false, false, true, true, true, false]);
+    // The window you use does the work, such as a game that is not in the list.
+    let mut h = Heavy::default();
+    assert!((0..5).all(|_| h.update(&list(30.), Some(2), 90.).is_none()));
+    // One burst is not steady work.
+    let mut h = Heavy::default();
+    assert!([5., 90., 5., 5.].into_iter().all(|t| h.update(&list(1.), Some(2), t).is_none()));
+    let s = Snapshot { at: 9, seq: 1, heavy: chrome.clone(), ..Default::default() };
+    assert_eq!(s.render_to_cool(9, 0, None), chrome);
+    assert_eq!(Snapshot { game: Some(proc(7, FC5, 25.)), ..s }.render_to_cool(9, 0, None), None);
+}
+#[test]
 fn a_steady_render_is_cooled_and_a_game_comes_first() {
     let at = 50_000;
     let look = |cpu, game: u32| {

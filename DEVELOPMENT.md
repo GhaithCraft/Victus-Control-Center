@@ -1,8 +1,8 @@
 # Development
 
-## 15.11.2 build and checks
+## 15.12.1 build and checks
 
-15.11.2 was built on Windows with the `x86_64-pc-windows-gnu` toolchain and Python:
+15.12.1 was built on Windows with the `x86_64-pc-windows-gnu` toolchain and Python:
 `tools/build-windows.ps1` draws the icon, builds the program, uninstaller and installer, and
 puts the results in `dist`. Use a short folder path; a long one can stop cargo with "path not
 found".
@@ -65,7 +65,14 @@ found".
 - 15.11.2 on a real Cycles scene on the card (hidden Blender, 45 s, HWiNFO, other programs running): the cap
   came within 10 s. After it the hottest core stayed at or below 63 C in two runs; without the cap it
   reached 98 C. 11 and 12 frames with it, 10 without.
-- Not checked yet: a render of several minutes with 15.11.2, a game session with 15.11.2, a hitch from a switch during play, and the installer.
+- The same laptop under headless Chrome test suites, three 14 s windows of a changing load. Mean of the hottest
+  core, package power, and the sum of the threads' effective clocks (work done): no cap 84 C, 38 W, 25.5;
+  2800 MHz 73 C, 24 W, 25.5; 2600 MHz 66 C, 21 W, 26.0. With every core busy, 3000 MHz stayed at 91 to 98 C.
+- 15.12.0 on the same laptop, with 12 hidden busy processes: the limit came 8 s after the load, and the hottest
+  core went from 98 C to 52 to 78 C.
+- 15.12.1 installed there, with a 30 s load of the same kind: the limit came 7 s after the load at 97 C, the core
+  then stayed at 53 to 66 C, and the settings came back 49 s after the load while other programs used 30%.
+- Not checked yet: a render of several minutes with 15.12.1, a game session with 15.12.1, a hitch from a switch during play, and the installer.
 
 README and guide screenshots come from the native preview, with sample data:
 `cargo run --locked --example preview -- native:PAGE[:ar]:icons out.png 1.25`.
